@@ -6,15 +6,26 @@ Usage: python3 tests/bench.py [--runs 40] [--app NAME ...]
 
 import argparse
 import os
+import shutil
 import statistics
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-BIN = Path(os.environ.get("BIN_DIR", str(Path.home() / ".local" / "bin")))
+DEFAULT_BIN = Path.home() / ".local" / "bin"
 CASE_BUDGET_SEC = 6.0
 CALL_TIMEOUT_SEC = 8.0
+
+
+def resolve_bin(name: str) -> str:
+    bin_env = os.environ.get("BIN_DIR")
+    if bin_env:
+        return str(Path(bin_env) / name)
+    found = shutil.which(name)
+    if found:
+        return found
+    return str(DEFAULT_BIN / name)
 
 
 def bench(name: str, cmd: list[str], runs: int) -> None:
@@ -36,7 +47,7 @@ def main() -> int:
     ap.add_argument("--runs", type=int, default=40)
     ap.add_argument("--app", action="append", help="app to inspect (default: Finder and Safari)")
     args = ap.parse_args()
-    safari, ax = str(BIN / "safari-ctl"), str(BIN / "mac-ax-ctl")
+    safari, ax, chrome = resolve_bin("safari-ctl"), resolve_bin("mac-ax-ctl"), resolve_bin("chrome-ctl")
     print(f"load {os.getloadavg()[0]:.1f}, times in ms")
     bench("spawn floor (true)", ["/usr/bin/true"], args.runs)
     bench("safari-ctl daemon status", [safari, "daemon", "status"], args.runs)
@@ -45,7 +56,7 @@ def main() -> int:
     bench("mac-ax-ctl doctor", [ax, "doctor"], args.runs)
     for app in args.app or ["Finder", "Safari"]:
         bench(f"mac-ax-ctl inspect {app}", [ax, "inspect", app, "--limit", "25"], args.runs)
-    bench("chrome-ctl status, no Chrome", [str(BIN / "chrome-ctl"), "--port", "1", "status"], args.runs)
+    bench("chrome-ctl status, no Chrome", [chrome, "--port", "1", "status"], args.runs)
     return 0
 
 

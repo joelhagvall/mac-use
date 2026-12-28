@@ -4,7 +4,8 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="${BUILD_DIR:-$DIR/build}"
 BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 SHARE_DIR="${SHARE_DIR:-$HOME/.local/share/mac-use}"
-MAC_USE_VERSION="${MAC_USE_VERSION:-0.1.0}"
+DEFAULT_VERSION="$(tr -d ' \t\r\n' < "$DIR/VERSION")"
+MAC_USE_VERSION="${MAC_USE_VERSION:-$DEFAULT_VERSION}"
 
 mkdir -p "$BUILD_DIR"
 

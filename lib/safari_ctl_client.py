@@ -14,8 +14,10 @@ import os
 import select
 import shutil
 import socket
+import stat
 import struct
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,8 +85,41 @@ def _is_readonly(args: tuple[str, ...]) -> bool:
         if cmd == "daemon" and len(args) >= 2 and args[1] != "status":
             return False
         return True
-    if cmd == "net" and len(args) >= 2 and args[1] == "read":
-        return True
+    if cmd == "net":
+        pos: list[str] = []
+        has_win = False
+        has_tab = False
+        clear_after = False
+        after_dd = False
+        i = 1
+        while i < len(args):
+            a = args[i]
+            if not after_dd and a == "--":
+                after_dd = True
+                i += 1
+                continue
+            if not after_dd and a in ("--max", "--filter", "--window", "--tab"):
+                if a == "--window":
+                    has_win = True
+                elif a == "--tab":
+                    has_tab = True
+                i += 2
+                continue
+            if not after_dd and a == "--clear":
+                clear_after = True
+                i += 1
+                continue
+            if not after_dd and a == "--capture-bodies":
+                i += 1
+                continue
+            if not after_dd and a.startswith("-"):
+                return False
+            pos.append(a)
+            i += 1
+        if clear_after:
+            return False
+        action = pos[0] if ((has_win or has_tab) and len(pos) >= 1) else (pos[1] if len(pos) >= 2 else "")
+        return action == "read"
     return False
 
 
@@ -153,7 +188,41 @@ class SafariCtlClient:
             self._version_stamp = ""
         return self._version_stamp
 
+    def _verify_socket_dir(self, *, require_sock: bool = False) -> None:
+        uid = os.getuid()
+        try:
+            st_dir = os.lstat(self.sock_dir)
+        except FileNotFoundError:
+            if require_sock:
+                raise
+            return
+        if not stat.S_ISDIR(st_dir.st_mode):
+            raise SafariCtlError(f"Refusing non-directory socket dir: {self.sock_dir}", 2)
+        if st_dir.st_uid != uid:
+            raise SafariCtlError(f"Refusing socket dir owned by uid {st_dir.st_uid}: {self.sock_dir}", 2)
+        if (st_dir.st_mode & 0o077) != 0:
+            raise SafariCtlError(f"Refusing overly permissive socket dir mode {oct(st_dir.st_mode & 0o777)}: {self.sock_dir}", 2)
+        if require_sock:
+            st_sock = os.lstat(self.sock_path)
+            if not stat.S_ISSOCK(st_sock.st_mode):
+                raise SafariCtlError(f"Refusing non-socket path: {self.sock_path}", 2)
+            if st_sock.st_uid != uid:
+                raise SafariCtlError(f"Refusing socket owned by uid {st_sock.st_uid}: {self.sock_path}", 2)
+
+    @staticmethod
+    def _verify_peer_uid(sock: socket.socket) -> None:
+        if sys.platform != "darwin":
+            return
+        # macOS SOL_LOCAL (0) / LOCAL_PEERCRED (0x001) returns struct xucred (76 bytes): cr_version (u32), cr_uid (u32), ...
+        raw = sock.getsockopt(0, 0x001, 76)
+        if len(raw) < 8:
+            raise SafariCtlError("Short LOCAL_PEERCRED reply", 2)
+        cr_version, cr_uid = struct.unpack_from("=II", raw, 0)
+        if cr_version != 0 or cr_uid != os.getuid():
+            raise SafariCtlError(f"Refusing safari-ctld peer uid {cr_uid} (ver {cr_version})", 2)
+
     def _start_daemon(self) -> None:
+        self._verify_socket_dir(require_sock=False)
         env = os.environ.copy()
         env["SAFARI_CTL_SOCK_DIR"] = str(self.sock_dir)
         if self.runtime_path.is_file():
@@ -180,9 +249,11 @@ class SafariCtlClient:
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             if self.sock_path.exists():
+                self._verify_socket_dir(require_sock=True)
                 probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 try:
                     probe.connect(str(self.sock_path))
+                    self._verify_peer_uid(probe)
                     probe.close()
                     return
                 except OSError:
@@ -203,10 +274,13 @@ class SafariCtlClient:
             return self._sock
         last_err: OSError | None = None
         for attempt in range(2):
+            self._verify_socket_dir(require_sock=False)
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(self.timeout)
             try:
+                self._verify_socket_dir(require_sock=True)
                 s.connect(str(self.sock_path))
+                self._verify_peer_uid(s)
                 self._sock = s
                 self.connect_count += 1
                 return s
@@ -215,6 +289,9 @@ class SafariCtlClient:
                 last_err = exc
                 if attempt == 0:
                     self._start_daemon()
+            except SafariCtlError:
+                s.close()
+                raise
         raise SafariCtlError(f"Cannot connect to safari-ctld at {self.sock_path}: {last_err}", 2)
 
     def _exchange(self, args: tuple[str, ...], stdin_data: str, cwd: str) -> tuple[int, int, str, str]:

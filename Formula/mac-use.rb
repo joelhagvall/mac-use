@@ -6,7 +6,7 @@ class MacUse < Formula
   license "MIT"
   head "https://github.com/joelhagvall/mac-use.git", branch: "main"
 
-  depends_on :macos
+  depends_on macos: :sequoia
 
   def install
     ENV["BUILD_DIR"] = buildpath/"build"

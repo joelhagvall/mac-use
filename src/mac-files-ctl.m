@@ -49,7 +49,7 @@ static NSArray<NSString *> *writeTagsVerified(NSURL *url, NSArray<NSString *> *t
 }
 
 #ifndef MAC_USE_VERSION
-#define MAC_USE_VERSION "0.1.0"
+#define MAC_USE_VERSION "dev"
 #endif
 
 static void printUsage(void) {
@@ -153,8 +153,9 @@ int main(int argc, char **argv) {
             for (NSString *p in paths) {
                 NSURL *u = [NSURL fileURLWithPath:p];
                 NSMutableArray *next = [NSMutableArray array];
+                NSString *tagLower = tag.lowercaseString;
                 for (NSString *t in readTagsOrFail(u)) {
-                    if (![t isEqualToString:tag]) [next addObject:t];
+                    if (![t.lowercaseString isEqualToString:tagLower]) [next addObject:t];
                 }
                 NSArray *finalTags = writeTagsVerified(u, next);
                 [out addObject:@{@"path": p, @"tags": finalTags}];

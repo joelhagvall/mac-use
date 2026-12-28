@@ -25,10 +25,17 @@ static NSString *truncateUnicodeSafe(NSString *s, NSUInteger maxUnits) {
     return [s substringToIndex:end];
 }
 
-static NSString *readStdinIfPiped(void) {
+static NSString *readStdinIfPiped(BOOL *invalidUtf8Out) {
+    if (invalidUtf8Out) *invalidUtf8Out = NO;
     if (isatty(STDIN_FILENO)) return @"";
     NSData *d = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
-    return d.length ? ([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"") : @"";
+    if (!d.length) return @"";
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!s) {
+        if (invalidUtf8Out) *invalidUtf8Out = YES;
+        return nil;
+    }
+    return s;
 }
 
 static NSString *frontmostAppName(void) {
@@ -37,7 +44,7 @@ static NSString *frontmostAppName(void) {
 }
 
 #ifndef MAC_USE_VERSION
-#define MAC_USE_VERSION "0.1.0"
+#define MAC_USE_VERSION "dev"
 #endif
 
 static void printUsage(void) {
@@ -77,21 +84,30 @@ int main(int argc, char **argv) {
         NSMutableArray<NSString *> *unlessFront = [NSMutableArray array];
         BOOL hookMode = NO, dryRun = NO, stopFlags = NO;
 
+        NSString * (^utf8Arg)(const char *, const char *) = ^NSString *(const char *raw, const char *label) {
+            NSString *s = [NSString stringWithUTF8String:raw];
+            if (!s) {
+                fprintf(stderr, "{\"ok\":false,\"error\":\"Invalid UTF-8 in %s\"}\n", label);
+                exit(1);
+            }
+            return s;
+        };
+
         for (int i = 1; i < argc; i++) {
-            NSString *a = [NSString stringWithUTF8String:argv[i]];
+            NSString *a = utf8Arg(argv[i], "argument");
             if (!stopFlags && [a isEqualToString:@"--"]) { stopFlags = YES; continue; }
             if (!stopFlags && [a isEqualToString:@"--title"]) {
                 if (i + 1 >= argc) { fputs("{\"ok\":false,\"error\":\"--title requires a value\"}\n", stderr); return 1; }
-                title = [NSString stringWithUTF8String:argv[++i]];
+                title = utf8Arg(argv[++i], "--title");
             } else if (!stopFlags && [a isEqualToString:@"--subtitle"]) {
                 if (i + 1 >= argc) { fputs("{\"ok\":false,\"error\":\"--subtitle requires a value\"}\n", stderr); return 1; }
-                subtitle = [NSString stringWithUTF8String:argv[++i]];
+                subtitle = utf8Arg(argv[++i], "--subtitle");
             } else if (!stopFlags && [a isEqualToString:@"--sound"]) {
                 if (i + 1 >= argc) { fputs("{\"ok\":false,\"error\":\"--sound requires a value\"}\n", stderr); return 1; }
-                sound = [NSString stringWithUTF8String:argv[++i]];
+                sound = utf8Arg(argv[++i], "--sound");
             } else if (!stopFlags && [a isEqualToString:@"--unless-frontmost"]) {
                 if (i + 1 >= argc) { fputs("{\"ok\":false,\"error\":\"--unless-frontmost requires a value\"}\n", stderr); return 1; }
-                NSString *raw = [NSString stringWithUTF8String:argv[++i]];
+                NSString *raw = utf8Arg(argv[++i], "--unless-frontmost");
                 for (NSString *part in [raw componentsSeparatedByString:@","]) {
                     NSString *tr = [[part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] lowercaseString];
                     if (tr.length > 0) [unlessFront addObject:tr];
@@ -111,19 +127,32 @@ int main(int argc, char **argv) {
         }
 
         if (hookMode) {
-            NSString *raw = [readStdinIfPiped() stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            BOOL badStdin = NO;
+            NSString *stdinText = readStdinIfPiped(&badStdin);
+            if (badStdin) {
+                NSError *jErr = nil;
+                NSString *err = jsonStrChecked(@{@"ok": @NO, @"error": @"Hook stdin is not valid UTF-8"}, &jErr);
+                fputs((err ?: @"{\"ok\":false,\"error\":\"Hook stdin is not valid UTF-8\"}").UTF8String, stderr);
+                fputc('\n', stderr);
+                return 1;
+            }
+            NSString *raw = [stdinText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if ([title isEqualToString:@"Agent"]) title = @"Claude Code";
             if (raw.length > 0) {
                 NSDictionary *p = [NSJSONSerialization JSONObjectWithData:[raw dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
                 if ([p isKindOfClass:[NSDictionary class]]) {
-                    NSString *ev = p[@"hook_event_name"] ?: @"Stop";
-                    NSString *cwd = p[@"cwd"] ? [[NSString stringWithFormat:@"%@", p[@"cwd"]] lastPathComponent] : @"";
+                    id evObj = p[@"hook_event_name"];
+                    NSString *ev = [evObj isKindOfClass:[NSString class]] ? (NSString *)evObj : @"Stop";
+                    id cwdObj = p[@"cwd"];
+                    NSString *cwd = ([cwdObj isKindOfClass:[NSString class]] && [(NSString *)cwdObj length] > 0) ? [(NSString *)cwdObj lastPathComponent] : @"";
                     if (cwd.length > 0 && subtitle.length == 0) subtitle = cwd;
-                    if (p[@"message"]) {
-                        NSString *m = [NSString stringWithFormat:@"%@", p[@"message"]];
-                        [message setString:truncateUnicodeSafe(m, 140)];
+                    id msgObj = p[@"message"];
+                    id titleObj = p[@"title"];
+                    if ([msgObj isKindOfClass:[NSString class]] && [(NSString *)msgObj length] > 0) {
+                        [message setString:truncateUnicodeSafe((NSString *)msgObj, 140)];
                     } else if ([ev isEqualToString:@"Notification"]) {
-                        [message setString:[NSString stringWithFormat:@"%@", p[@"title"] ?: @"Needs your attention"]];
+                        NSString *nt = ([titleObj isKindOfClass:[NSString class]] && [(NSString *)titleObj length] > 0) ? (NSString *)titleObj : @"Needs your attention";
+                        [message setString:truncateUnicodeSafe(nt, 140)];
                     } else {
                         [message setString:@"Done, waiting for you"];
                     }

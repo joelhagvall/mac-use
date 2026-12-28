@@ -311,7 +311,7 @@ static void spawn_daemon(const char *daemon_path) {
 
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
 
     char *argv[] = {(char *)daemon_path, (char *)"--daemon", NULL};
     pid_t pid = 0;
@@ -357,12 +357,28 @@ static int is_readonly_cmd(int argc, char **argv) {
         return 1;
     }
     if (strcmp(c, "net") == 0) {
-        int has_read = 0, has_clear = 0;
+        const char *pos0 = NULL, *pos1 = NULL;
+        int npos = 0, has_win = 0, has_tab = 0, has_clear = 0, after_dd = 0;
         for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "read") == 0) has_read = 1;
-            else if (strcmp(argv[i], "--clear") == 0) has_clear = 1;
+            const char *a = argv[i];
+            if (!after_dd && strcmp(a, "--") == 0) { after_dd = 1; continue; }
+            if (!after_dd && (strcmp(a, "--max") == 0 || strcmp(a, "--filter") == 0 ||
+                              strcmp(a, "--window") == 0 || strcmp(a, "--tab") == 0)) {
+                if (strcmp(a, "--window") == 0) has_win = 1;
+                else if (strcmp(a, "--tab") == 0) has_tab = 1;
+                i++;
+                continue;
+            }
+            if (!after_dd && strcmp(a, "--clear") == 0) { has_clear = 1; continue; }
+            if (!after_dd && strcmp(a, "--capture-bodies") == 0) continue;
+            if (!after_dd && a[0] == '-') return 0;
+            if (npos == 0) pos0 = a;
+            else if (npos == 1) pos1 = a;
+            npos++;
         }
-        if (has_read && !has_clear) return 1;
+        if (has_clear) return 0;
+        const char *action = (has_win || has_tab) ? pos0 : pos1;
+        if (action && strcmp(action, "read") == 0) return 1;
     }
     return 0;
 }

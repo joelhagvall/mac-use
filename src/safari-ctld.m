@@ -137,7 +137,7 @@ static NSString *executablePath(void) {
 }
 
 #ifndef MAC_USE_VERSION
-#define MAC_USE_VERSION "0.1.0"
+#define MAC_USE_VERSION "dev"
 #endif
 #ifndef DEFAULT_SHARE_DIR
 #define DEFAULT_SHARE_DIR ""
@@ -3339,20 +3339,48 @@ static NSString *usageText(void) {
     @"Refs:   Run `snapshot` to assign @e1, @e2, ... (Shadow DOM + same-origin iframe aware), then pass @eN to click/fill/select/press/scroll/upload.";
 }
 
+static BOOL fillResultHasUnverified(NSDictionary *r) {
+    if (![r isKindOfClass:[NSDictionary class]]) return NO;
+    for (NSString *mapKey in @[@"filled", @"checked"]) {
+        id m = r[mapKey];
+        if ([m isKindOfClass:[NSDictionary class]]) {
+            for (id k in (NSDictionary *)m) {
+                id entry = ((NSDictionary *)m)[k];
+                if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"verified"] isEqual:@NO]) {
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+static BOOL receiptHasUnverified(NSArray *arr) {
+    if (![arr isKindOfClass:[NSArray class]]) return NO;
+    for (id item in arr) {
+        if ([item isKindOfClass:[NSDictionary class]] && fillResultHasUnverified((NSDictionary *)item)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static NSString *buildFastInlineReadJS(NSInteger maxChars, NSString *needFullTok) {
-    // Zero-injection 1-AE H7-safe inline reader: uses already-loaded v7 runtime if present,
-    // falls back to full runtime whenever any contenteditable element exists (for full H7 redaction
-    // including forward <label for> and Shadow DOM), otherwise extracts text with zero 60 KB injection.
+    // Zero-injection 1-AE H7-safe inline reader: uses already-loaded v7 runtime (matching gRuntimeBuild) if present,
+    // falls back to full runtime whenever any contenteditable, role="textbox", or select element exists (for full H7 redaction
+    // including forward <label for> and Shadow DOM), otherwise extracts surrogate-safe text with zero 60 KB injection.
     return [NSString stringWithFormat:
         @"(() => {"
         @"const max=%ld;"
-        @"if(window.__sctl&&window.__sctl.v===7&&window.__sctl.read)return window.__sctl.read({max,links:false,forms:false,buttons:false});"
-        @"if(document.body&&document.body.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i]'))return %@;"
-        @"const raw=document.body?(document.body.innerText||document.body.textContent||''):'';"
+        @"if(window.__sctl&&window.__sctl.v===7&&window.__sctl.build===%@&&window.__sctl.read)return window.__sctl.read({max,links:false,forms:false,buttons:false});"
+        @"if(document.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i],[role=\"textbox\" i],select'))return %@;"
+        @"const fix=(s)=>{let o='',l=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF){if(i+1<s.length){const n=s.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF){i++;continue;}}o+=s.slice(l,i)+'\\uFFFD';l=i+1;}else if(c>=0xDC00&&c<=0xDFFF){o+=s.slice(l,i)+'\\uFFFD';l=i+1;}}return l?o+s.slice(l):s;};"
+        @"const cut=(s,m)=>{if(s.length<=m)return fix(s);let e=m;if(e>0){const c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}return fix(s.slice(0,e));};"
+        @"const raw=document.body?(document.body.innerText||''):'';"
         @"const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
-        @"return JSON.stringify({ok:true,url:location.href,title:document.title,readyState:document.readyState,textLength:text.length,text:text.slice(0,max),truncated:text.length>max});"
+        @"return JSON.stringify(Object.assign(Object.create(null),{ok:true,url:location.href,title:fix(document.title||''),readyState:document.readyState,textLength:text.length,text:cut(text,max),truncated:text.length>max}));"
         @"})()",
-        (long)maxChars, jsonStringLiteral(needFullTok)];
+        (long)maxChars, jsonStringLiteral(gRuntimeBuild), jsonStringLiteral(needFullTok)];
 }
 
 // MARK: - click --snapshot: settle detection + snapshot on the clicked tab
@@ -4906,7 +4934,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 NSString *clickExpr = [NSString stringWithFormat:@"window.__sctl.click(%@, %@, %@, \"\", false, {})",
                     jsonStringLiteral(clickQuery), clickCss ? @"true" : @"false", allowSubmit ? @"true" : @"false"];
                 compoundCall = [NSString stringWithFormat:
-                    @"(()=>{%@const f=JSON.parse(%@);if(!f.ok)return JSON.stringify(f);const c=JSON.parse(%@);f.click=c;if(!c.ok){f.ok=false;if(c.blocked)f.blocked=true;if(c.reason)f.reason=c.reason;}return JSON.stringify(f);})()",
+                    @"(()=>{%@const ss=window.__sctl.safeStringify||JSON.stringify;const f=JSON.parse(%@);if(!f.ok)return ss(f);const uv=Object.values(f.filled||{}).some(x=>x&&x.verified===false)||Object.values(f.checked||{}).some(x=>x&&x.verified===false);if(uv){f.ok=false;f.error='UNVERIFIED_ASYNC_CHECK';return ss(f);}const c=JSON.parse(%@);f.click=c;if(!c.ok){f.ok=false;if(c.blocked)f.blocked=true;if(c.reason)f.reason=c.reason;}return ss(f);})()",
                     arm, fillExpr, clickExpr];
             } else {
                 compoundCall = [NSString stringWithFormat:@"(()=>{%@return %@;})()", arm, fillExpr];
@@ -4951,7 +4979,10 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             }
             if (wantSnapshot && compact && [parsed[@"snapshot"] isKindOfClass:[NSDictionary class]] && [parsed[@"snapshot"][@"compact"] isKindOfClass:[NSString class]]) {
                 NSString *ct = (NSString *)parsed[@"snapshot"][@"compact"];
-                if (![parsed[@"settled"] boolValue]) ct = [@"[unsettled]\n" stringByAppendingString:ct];
+                NSMutableArray<NSString *> *tags = [NSMutableArray array];
+                if (![parsed[@"settled"] boolValue]) [tags addObject:@"[unsettled]"];
+                if (fillResultHasUnverified(parsed)) [tags addObject:@"[unverified-async-check]"];
+                if (tags.count > 0) ct = [NSString stringWithFormat:@"%@\n%@", [tags componentsJoinedByString:@" "], ct];
                 return [CmdResult ok:ct];
             }
             return [CmdResult ok:jsonEncode(parsed, YES)];
@@ -5233,7 +5264,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             NSArray *subReceipt = [cr[@"receipt"] isKindOfClass:[NSArray class]] ? cr[@"receipt"] : @[];
             if (![cr[@"ok"] boolValue]) {
                 int rc = cr[@"exitCode"] ? [cr[@"exitCode"] intValue] : 3;
-                return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": cr[@"failedStep"] ?: @0, @"steps": subReceipt, @"receipt": subReceipt}, NO) code:rc];
+                NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": cr[@"failedStep"] ?: @0, @"steps": subReceipt, @"receipt": subReceipt} mutableCopy];
+                if (cr[@"error"]) failObj[@"error"] = cr[@"error"];
+                return [CmdResult rawErr:jsonEncode(failObj, NO) code:rc];
             }
             NSString *obsUrl = nil;
             if (subReceipt.count > 0 && [subReceipt.lastObject isKindOfClass:[NSDictionary class]]) {
@@ -5278,7 +5311,10 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if ([snap isKindOfClass:[NSDictionary class]]) {
                     if (compact && !batchHasDataStep && [snap[@"compact"] isKindOfClass:[NSString class]]) {
                         NSString *ct = (NSString *)snap[@"compact"];
-                        if (![resp[@"settled"] boolValue]) ct = [@"[unsettled]\n" stringByAppendingString:ct];
+                        NSMutableArray<NSString *> *tags = [NSMutableArray array];
+                        if (![resp[@"settled"] boolValue]) [tags addObject:@"[unsettled]"];
+                        if (receiptHasUnverified(subReceipt)) [tags addObject:@"[unverified-async-check]"];
+                        if (tags.count > 0) ct = [NSString stringWithFormat:@"%@\n%@", [tags componentsJoinedByString:@" "], ct];
                         return [CmdResult ok:ct];
                     }
                     resp[@"snapshot"] = snap;
@@ -5360,7 +5396,18 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if ([subReceipt isKindOfClass:[NSArray class]]) [receipt addObjectsFromArray:subReceipt];
                 if (![cr[@"ok"] boolValue]) {
                     int rc = cr[@"exitCode"] ? [cr[@"exitCode"] intValue] : 3;
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": cr[@"failedStep"] ?: @(i), @"steps": receipt, @"receipt": receipt}, NO) code:rc];
+                    NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": cr[@"failedStep"] ?: @(i), @"steps": receipt, @"receipt": receipt} mutableCopy];
+                    if (cr[@"error"]) failObj[@"error"] = cr[@"error"];
+                    return [CmdResult rawErr:jsonEncode(failObj, NO) code:rc];
+                }
+                if (j < steps.count && subReceipt.count > 0) {
+                    id lastStep = subReceipt.lastObject;
+                    NSString *nextOp = [steps[j][@"op"] isKindOfClass:[NSString class]] ? steps[j][@"op"] : @"";
+                    if ([lastStep isKindOfClass:[NSDictionary class]] && [lastStep[@"op"] isEqualToString:@"fill"] &&
+                        fillResultHasUnverified((NSDictionary *)lastStep) &&
+                        ![nextOp isEqualToString:@"wait"]) {
+                        return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"error": @"UNVERIFIED_ASYNC_CHECK", @"failedStep": @(j - 1), @"steps": receipt, @"receipt": receipt}, NO) code:3];
+                    }
                 }
                 if (chunkMutating) {
                     pendingNavPrevUrl = nil;
@@ -5642,6 +5689,12 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if (![r[@"ok"] boolValue]) {
                     return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt}, NO) code:3];
                 }
+                if (!s[@"verify"] && i + 1 < steps.count && fillResultHasUnverified(r)) {
+                    NSString *nextOp = [steps[i + 1][@"op"] isKindOfClass:[NSString class]] ? steps[i + 1][@"op"] : @"";
+                    if (![nextOp isEqualToString:@"wait"]) {
+                        return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"error": @"UNVERIFIED_ASYNC_CHECK", @"failedStep": @(i), @"steps": receipt, @"receipt": receipt}, NO) code:3];
+                    }
+                }
             } else if ([op isEqualToString:@"select"]) {
                 NSString *ctrl = s[@"ref"] ?: s[@"target"] ?: s[@"selector"] ?: @"";
                 BOOL isCss = isStrictJsonTrue(s[@"css"]) || (s[@"selector"] != nil && s[@"ref"] == nil);
@@ -5868,7 +5921,10 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             if ([snap isKindOfClass:[NSDictionary class]]) {
                 if (compact && !batchHasDataStep && [snap[@"compact"] isKindOfClass:[NSString class]]) {
                     NSString *ct = (NSString *)snap[@"compact"];
-                    if (![resp[@"settled"] boolValue]) ct = [@"[unsettled]\n" stringByAppendingString:ct];
+                    NSMutableArray<NSString *> *tags = [NSMutableArray array];
+                    if (![resp[@"settled"] boolValue]) [tags addObject:@"[unsettled]"];
+                    if (receiptHasUnverified(receipt)) [tags addObject:@"[unverified-async-check]"];
+                    if (tags.count > 0) ct = [NSString stringWithFormat:@"%@\n%@", [tags componentsJoinedByString:@" "], ct];
                     return [CmdResult ok:ct];
                 }
                 resp[@"snapshot"] = snap;
@@ -6196,7 +6252,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                         BOOL isCss = isStrictJsonTrue(t[@"css"]) && ![clickQ hasPrefix:@"@e"];
                         NSString *clkExpr = [NSString stringWithFormat:@"window.__sctl.click(%@, %@, %@, \"\", false, {})",
                             jsonStringLiteral(clickQ), isCss ? @"true" : @"false", stepAllow ? @"true" : @"false"];
-                        base = [NSString stringWithFormat:@"(()=>{%@const f=JSON.parse(%@);if(!f.ok)return JSON.stringify(f);const c=JSON.parse(%@);f.click=c;if(!c.ok){f.ok=false;if(c.blocked)f.blocked=true;if(c.reason)f.reason=c.reason;}return JSON.stringify(f);})()",
+                        base = [NSString stringWithFormat:@"(()=>{%@const ss=window.__sctl.safeStringify||JSON.stringify;const f=JSON.parse(%@);if(!f.ok)return ss(f);const uv=Object.values(f.filled||{}).some(x=>x&&x.verified===false)||Object.values(f.checked||{}).some(x=>x&&x.verified===false);if(uv){f.ok=false;f.error='UNVERIFIED_ASYNC_CHECK';return ss(f);}const c=JSON.parse(%@);f.click=c;if(!c.ok){f.ok=false;if(c.blocked)f.blocked=true;if(c.reason)f.reason=c.reason;}return ss(f);})()",
                             wantSnap ? settleArmJS() : @"", fillExpr, clkExpr];
                     } else if (wantSnap) {
                         base = [NSString stringWithFormat:@"(()=>{%@return %@;})()", settleArmJS(), fillExpr];

@@ -2107,8 +2107,12 @@ try {
     throw new Error('Coalesced batch submit guard abort failed: ' + JSON.stringify(cb));
   }
 
-  // 8. press + stale ref + deep read + password redaction in read --forms
-  const prKey = await call('press', 'Enter', '#f_name', { meta: true, shift: true }, false);
+  // 8. press + form-Enter/CR guard + stale ref + deep read + password redaction in read --forms
+  const prFormBlk = await call('press', 'Enter', '#f_name', {}, false);
+  if (prFormBlk.ok !== false || prFormBlk.reason !== 'SUBMIT_GUARD') throw new Error('Form Enter press bypassed SUBMIT_GUARD: ' + JSON.stringify(prFormBlk));
+  const prCrBlk = await call('press', '\r', '#btn_sub', {}, false);
+  if (prCrBlk.ok !== false || prCrBlk.reason !== 'SUBMIT_GUARD') throw new Error('CR press bypassed SUBMIT_GUARD: ' + JSON.stringify(prCrBlk));
+  const prKey = await call('press', 'Enter', '#f_name', { meta: true, shift: true }, true);
   if (!prKey.ok || (await evalJs('window._keys[0].meta')) !== true) throw new Error('Press failed');
   await evalJs("document.getElementById('shadow-host').shadowRoot.getElementById('sh_btn').remove()");
   const stale = await call('click', shBtnRef.ref, false, false, '', false, {});
@@ -2400,6 +2404,23 @@ def free_port():
         return s.getsockname()[1]
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def _temp_chrome_dir(prefix: str):
+    """Python 3.9-compatible temp dir for Chrome --user-data-dir that tolerates dying helper flush races (Errno 66)."""
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield d
+    finally:
+        for _ in range(5):
+            shutil.rmtree(d, ignore_errors=True)
+            if not os.path.exists(d):
+                break
+            time.sleep(0.05)
+
+
 def test_chrome_hostile_replies():
     """chrome-ctl must turn any broken reply into rc 2 with a JSON error: no crash, no hang, no non-loopback connection."""
     import base64
@@ -2565,7 +2586,7 @@ def test_chrome_cdp_live():
     cdp_port = free_port()
     cdp = ChromeCli(cdp_port)
 
-    with tempfile.TemporaryDirectory(prefix="chrome-cdp-test-") as prof:
+    with _temp_chrome_dir("chrome-cdp-test-") as prof:
         url = f"http://127.0.0.1:{http_port}/"
         proc = subprocess.Popen(
             [
@@ -2717,7 +2738,7 @@ def test_chrome_cdp_live():
 
     # launch --headless with READ-ONLY shareDir (simulates Homebrew Cellar pkgshare) and separate stateDir
     with tempfile.TemporaryDirectory(prefix="chrome-ro-share-") as ro_share, \
-         tempfile.TemporaryDirectory(prefix="chrome-state-") as state_dir:
+         _temp_chrome_dir("chrome-state-") as state_dir:
         shutil.copy2(RUNTIME_JS, os.path.join(ro_share, "safari-runtime.js"))
         os.chmod(ro_share, 0o555)
         try:
@@ -4904,7 +4925,7 @@ def test_chrome_settle_modes_and_wait_until() -> str:
     u1 = f"http://127.0.0.1:{hport}/page1"
     u2 = f"http://127.0.0.1:{hport}/page2"
 
-    with tempfile.TemporaryDirectory(prefix="cctl-settle-") as td:
+    with _temp_chrome_dir("cctl-settle-") as td:
         ch = subprocess.Popen(
             [chrome_app, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
              f"--remote-debugging-port={cport}", f"--user-data-dir={td}/prof", u1],
@@ -4985,7 +5006,7 @@ def test_chrome_settle_modes_and_wait_until() -> str:
 
                 # G4 + C9 + C13: empty iframe <script>, hidden ShadowRoot child, closed <dialog>, display:none-ancestor shadow host, and display:none iframe body MUST NOT match; visibility:visible override + unhidden MUST match
                 for hidden_needle in ("SCRIPT_ONLY_999", "HIDDEN_SHADOW_999", "CLOSED_DLG_999", "ANCESTOR_HIDDEN_999", "BODY_HIDDEN_999"):
-                    r_hid = call(["click", "/page1", "#sw", "--css", "--wait-until", hidden_needle, "--timeout", "0.10"])
+                    r_hid = call(["click", "/page1", "#sw", "--css", "--wait-until", hidden_needle, "--timeout", "0.25"])
                     assert r_hid["exit"] == 3 and json.loads(r_hid["stdout"]).get("timeout") is True, (hidden_needle, r_hid)
                 r_vo = call(["click", "/page1", "#sw", "--css", "--wait-until", "VIS_OVERRIDE_OK", "--timeout", "1"])
                 assert r_vo["exit"] == 0 and json.loads(r_vo["stdout"])["verified"] is True, r_vo
@@ -5001,7 +5022,7 @@ def test_chrome_settle_modes_and_wait_until() -> str:
                 assert r_ifr["exit"] == 0 and json.loads(r_ifr["stdout"])["verified"] is True, r_ifr
 
                 # --wait-until timeout fails cleanly with exit 3 and timeout: true
-                r_to = call(["click", "/page1", "#sw", "--css", "--wait-until", "NEVER_PRESENT_999", "--timeout", "0.15", "--snapshot", "--compact"])
+                r_to = call(["click", "/page1", "#sw", "--css", "--wait-until", "NEVER_PRESENT_999", "--timeout", "0.25", "--snapshot", "--compact"])
                 assert r_to["exit"] == 3, r_to
                 obj_to = json.loads(r_to["stdout"])
                 assert obj_to["ok"] is False and obj_to["timeout"] is True, obj_to
@@ -5041,6 +5062,7 @@ def test_chrome_settle_modes_and_wait_until() -> str:
 
 def test_cli_hygiene_and_version_contract():
     """Verify uniform --version, side-effect-free subcommand --help, unknown-flag exit 1, and English hook copy across all 6 CLIs."""
+    expected_version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
     tools = [
         ("safari-ctl", SAFARI_BIN),
         ("chrome-ctl", CHROME_CTL_BIN),
@@ -5053,7 +5075,7 @@ def test_cli_hygiene_and_version_contract():
         p_ver, _ = run([bin_path, "--version"])
         assert p_ver.returncode == 0, (name, p_ver.returncode, p_ver.stdout, p_ver.stderr)
         v = json.loads(p_ver.stdout)
-        assert v.get("ok") is True and v.get("tool") == name and v.get("version") == "0.1.0", (name, v)
+        assert v.get("ok") is True and v.get("tool") == name and v.get("version") == expected_version, (name, expected_version, v)
 
         p_help, _ = run([bin_path, "--help"])
         assert p_help.returncode == 0 and name in p_help.stdout.lower(), (name, p_help.returncode, p_help.stdout)
@@ -5177,7 +5199,495 @@ def test_cli_hygiene_and_version_contract():
     p_hk2, _ = run([NOTIFY_BIN, "--hook", "--dry-run"], input_text='{"hook_event_name":"Notification"}')
     assert p_hk2.returncode == 0, p_hk2.stderr
     assert json.loads(p_hk2.stdout)["message"] == "Needs your attention", p_hk2.stdout
-    return "6/6 --version=0.1.0 + side-effect-free --help + unknown-flag rc=1 + English hook copy ok"
+    return f"6/6 --version={expected_version} + side-effect-free --help + unknown-flag rc=1 + English hook copy ok"
+
+
+def test_v011_adversarial_regressions():
+    """Lock in all Swarm 1/2/3 adversarial findings: URL encoding, surrogates, SUBMIT_GUARD, redaction, false-ok, alert, clip/notify/files/client security, Prototype.js, cloexec."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    # 1. mac-notify invalid UTF-8 CLI arg and non-string/null hook JSON must never crash (no SIGABRT/134, no <null>)
+    p_n_bad_utf8 = subprocess.run(
+        [os.fsencode(NOTIFY_BIN), b"--dry-run", b"\xff\xfe"],
+        capture_output=True,
+        timeout=10,
+    )
+    assert p_n_bad_utf8.returncode == 1, (p_n_bad_utf8.returncode, p_n_bad_utf8.stderr)
+    assert json.loads(p_n_bad_utf8.stderr.decode("utf-8")).get("ok") is False
+
+    p_n_hook_types, _ = run(
+        [NOTIFY_BIN, "--hook", "--dry-run"],
+        input_text='{"hook_event_name":123,"cwd":456,"message":null,"title":true}',
+    )
+    assert p_n_hook_types.returncode == 0, (p_n_hook_types.returncode, p_n_hook_types.stderr)
+    hk_obj = json.loads(p_n_hook_types.stdout)
+    assert "<null>" not in p_n_hook_types.stdout and hk_obj.get("ok") is True and isinstance(hk_obj.get("message"), str), hk_obj
+
+    p_n_hook_bad_utf8 = subprocess.run(
+        [NOTIFY_BIN, "--hook", "--dry-run"],
+        input=b"\xff\xfe",
+        capture_output=True,
+        timeout=10,
+    )
+    assert p_n_hook_bad_utf8.returncode == 1 and json.loads(p_n_hook_bad_utf8.stderr.decode("utf-8")).get("ok") is False
+
+    # 2. clip-ctl set-html - and --text reject invalid UTF-8 with exit 1 BEFORE touching pasteboard
+    p_clip_bad = subprocess.run(
+        [CLIP_BIN, "set-html", "-"],
+        input=b"\xff\xfe",
+        capture_output=True,
+        timeout=10,
+    )
+    assert p_clip_bad.returncode == 1, (p_clip_bad.returncode, p_clip_bad.stdout, p_clip_bad.stderr)
+    assert json.loads(p_clip_bad.stderr.decode("utf-8")).get("ok") is False
+    p_clip_bad_txt = subprocess.run(
+        [os.fsencode(CLIP_BIN), b"set-html", b"<b>x</b>", b"--text", b"\xff\xfe"],
+        capture_output=True,
+        timeout=10,
+    )
+    assert p_clip_bad_txt.returncode == 1 and json.loads(p_clip_bad_txt.stderr.decode("utf-8")).get("ok") is False
+
+    # 3. mac-files-ctl tags-rm is case-insensitive (matches tags-find)
+    with tempfile.TemporaryDirectory(prefix="mac-files-tags-") as td_tags:
+        f_tag = Path(td_tags) / "sample.txt"
+        f_tag.write_text("hello", encoding="utf-8")
+        p_ta, _ = run([FILES_BIN, "tags-add", "Red", str(f_tag)])
+        assert p_ta.returncode == 0, p_ta.stderr
+        p_tr, _ = run([FILES_BIN, "tags-rm", "red", str(f_tag)])
+        assert p_tr.returncode == 0, p_tr.stderr
+        p_tg, _ = run([FILES_BIN, "tags-get", str(f_tag)])
+        assert p_tg.returncode == 0 and json.loads(p_tg.stdout)[0].get("tags") == [], (p_tg.stdout, p_tg.stderr)
+
+    # 4. chrome-ctl --port "" rejects empty port explicitly (never silently falls back to 9222)
+    p_empty_port, _ = run([CHROME_CTL_BIN, "--port", "", "status"])
+    assert p_empty_port.returncode == 2 and json.loads(p_empty_port.stderr).get("ok") is False, (p_empty_port.returncode, p_empty_port.stdout, p_empty_port.stderr)
+
+    # 5. SafariCtlClient: net <target> <action> argument order + --clear non-readonly + symlink / 0777 sock_dir rejected
+    lib_dir = str(REPO_ROOT / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import safari_ctl_client as scc
+
+    assert scc._is_readonly(("net", "active", "read")) is True
+    assert scc._is_readonly(("net", "--filter", "api", "active", "read")) is True
+    assert scc._is_readonly(("net", "--window", "1", "--tab", "1", "read")) is True
+    assert scc._is_readonly(("net", "--tab", "1", "read")) is True
+    assert scc._is_readonly(("net", "--window", "1", "read")) is True
+    assert scc._is_readonly(("net", "--window", "1", "clear", "read")) is False
+    assert scc._is_readonly(("net", "--tab", "1", "stop")) is False
+    assert scc._is_readonly(("net", "active", "read", "--clear")) is False
+    assert scc._is_readonly(("net", "read", "clear")) is False
+    assert scc._is_readonly(("net", "read", "stop")) is False
+    assert scc._is_readonly(("net", "active", "start")) is False
+    with tempfile.TemporaryDirectory(prefix="sctl-sec-") as td_sec:
+        real_d = Path(td_sec) / "real"
+        real_d.mkdir(mode=0o700)
+        sym_d = Path(td_sec) / "sym"
+        sym_d.symlink_to(real_d)
+        try:
+            scc.SafariCtlClient(sock_dir=sym_d)._verify_socket_dir()
+            raise AssertionError("symlinked sock_dir was not rejected")
+        except scc.SafariCtlError:
+            pass
+        wide_d = Path(td_sec) / "wide"
+        wide_d.mkdir()
+        os.chmod(wide_d, 0o777)
+        try:
+            scc.SafariCtlClient(sock_dir=wide_d)._verify_socket_dir()
+            raise AssertionError("0777 sock_dir was not rejected")
+        except scc.SafariCtlError:
+            pass
+
+    # 6. tests/bench.py resolve_bin falls back to shutil.which AND main() runs end-to-end without NameError (G1)
+    tests_dir = str(REPO_ROOT / "tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import bench as bench_mod
+
+    with tempfile.TemporaryDirectory(prefix="bench-which-") as td_bin:
+        for tool_name in ("fake-mac-use-tool", "safari-ctl", "mac-ax-ctl", "chrome-ctl"):
+            fake_tool = Path(td_bin) / tool_name
+            fake_tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_tool, 0o755)
+        old_path = os.environ.get("PATH", "")
+        old_bin_dir = os.environ.pop("BIN_DIR", None)
+        try:
+            os.environ["PATH"] = f"{td_bin}:{old_path}"
+            resolved = bench_mod.resolve_bin("fake-mac-use-tool")
+            assert Path(resolved) == Path(td_bin) / "fake-mac-use-tool", resolved
+            p_bmain = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tests" / "bench.py"), "--runs", "1", "--app", "Finder"],
+                env={**os.environ, "PATH": f"{td_bin}:{old_path}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert p_bmain.returncode == 0 and "chrome-ctl status" in p_bmain.stdout, (p_bmain.returncode, p_bmain.stdout, p_bmain.stderr)
+        finally:
+            os.environ["PATH"] = old_path
+            if old_bin_dir is not None:
+                os.environ["BIN_DIR"] = old_bin_dir
+
+    # 7. ctl-client spawn_daemon closes inherited extra fds (POSIX_SPAWN_CLOEXEC_DEFAULT) using daemon restart so a live daemon is spawned (G11)
+    with tempfile.TemporaryDirectory(prefix="sctl-cloexec-") as td_ce:
+        os.chmod(td_ce, 0o700)
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_inheritable(w_fd, True)
+            p_ce = subprocess.run(
+                [SAFARI_BIN, "daemon", "restart"],
+                env={**os.environ, "SAFARI_CTL_SOCK_DIR": td_ce},
+                pass_fds=(w_fd,),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert p_ce.returncode == 0, p_ce.stderr
+            p_st = subprocess.run(
+                [SAFARI_BIN, "daemon", "status"],
+                env={**os.environ, "SAFARI_CTL_SOCK_DIR": td_ce},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            st_obj = json.loads(p_st.stdout)
+            assert st_obj.get("running") is True and isinstance(st_obj.get("pid"), int) and st_obj["pid"] > 0, st_obj
+            os.close(w_fd)
+            w_fd = -1
+            # If the spawned live daemon inherited w_fd, reading r_fd would block instead of returning EOF immediately!
+            import select as _sel
+            ready, _, _ = _sel.select([r_fd], [], [], 1.0)
+            assert ready == [r_fd], "spawned safari-ctld inherited extra fd from ctl-client!"
+            assert os.read(r_fd, 16) == b""
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            os.close(r_fd)
+            subprocess.run([SAFARI_BIN, "daemon", "stop"], env={**os.environ, "SAFARI_CTL_SOCK_DIR": td_ce}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+    # 8. Headless Chrome CDP regressions: B1 URL query, S1 emoji surrogate truncation, S2 SUBMIT_GUARD,
+    #    Swarm 1 B1 + S3 redaction, S4 false-ok, S5 alert() auto-dismiss, S9 Prototype.js toJSON
+    chrome = os.environ.get("CHROME_BIN") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if not os.path.exists(chrome):
+        if os.environ.get("CI"):
+            raise AssertionError("Google Chrome not found (required when CI=1)")
+        return "native + client + cloexec regressions ok (Chrome absent)"
+
+    echo_paths = []
+    emoji_btn = ("a" * 89) + "\U0001f525" + "tail"
+    emoji_val = ("v" * 99) + "\U0001f680" + "end"
+    html_main = f"""<!doctype html><html><head><title>v011 Lab</title></head><body>
+      <button id="btn_emoji" type="button">{emoji_btn}</button>
+      <input id="inp_emoji" type="text" value="{emoji_val}" />
+      <button id="icon_img" type="button" onclick="window._gHits=(window._gHits||0)+1"><img alt="Delete account" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" /></button>
+      <button id="icon_title" type="button" onclick="window._gHits=(window._gHits||0)+1"><img alt="Icon" title="Delete" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" /></button>
+      <button id="icon_aria" type="button" onclick="window._gHits=(window._gHits||0)+1"><span aria-label="Delete"></span></button>
+      <button id="icon_svg" type="button" onclick="window._gHits=(window._gHits||0)+1"><svg width="10" height="10"><title>Delete</title></svg></button>
+      <div role="button" id="split_pay" onclick="window._gHits=(window._gHits||0)+1"><div>Total 5</div><div>Pay</div><input type="hidden" value="x" /></div>
+      <div role="button" id="block_span_pay" onclick="window._gHits=(window._gHits||0)+1"><span style="display:block">Total 5</span><span style="display:block">Pay</span><input type="hidden" value="x" /></div>
+      <div role="button" id="flex_span_pay" style="display:flex" onclick="window._gHits=(window._gHits||0)+1"><span>Total 5</span><span>Pay</span><input type="hidden" value="x" /></div>
+      <div role="button" id="inline_span_pay" onclick="window._gHits=(window._gHits||0)+1"><span>Pay</span><span>500 kr</span><input type="hidden" value="x" /></div>
+      <div role="button" id="inline_pub" onclick="window._gHits=(window._gHits||0)+1"><span>Pub</span>lish<input type="hidden" value="x" /></div>
+      <label for="chk_inline_del"><u>D</u>elete</label><input id="chk_inline_del" type="checkbox" />
+      <label for="inp_inline_kort">Kort<span>nummer</span></label><input id="inp_inline_kort" type="text" value="5555-SECRET-INLINE-KORT" />
+      <label for="cb_split_pay"><span><u>P</u>ay</span><span>500 kr</span></label><input id="cb_split_pay" name="cb_split_pay" type="checkbox" />
+      <button id="async_sw" type="button" role="switch" aria-checked="false" onclick="const b=this; queueMicrotask(() => b.setAttribute('aria-checked', b.getAttribute('aria-checked')==='true' ? 'false' : 'true'));">Async Switch</button>
+      <button id="mixed_chk" type="button" role="checkbox" aria-checked="mixed">Mixed Check</button>
+      <button id="mixed_cycle_chk" type="button" role="checkbox" aria-checked="mixed" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked')==='mixed' ? 'true' : 'false');">Mixed Cycle</button>
+      <button id="mixed_guard_chk" type="button" role="checkbox" aria-checked="mixed" onclick="window._mgClicks=(window._mgClicks||0)+1; this.setAttribute('aria-checked', this.getAttribute('aria-checked')==='mixed' ? 'true' : 'false'); this.textContent='Delete';">Mixed Guard</button>
+      <button id="mixed_dis_chk" type="button" role="checkbox" aria-checked="mixed" aria-disabled="true">Mixed Disabled</button>
+      <select id="sel_cc_exp" name="exp_m" autocomplete="cc-exp-month"><option id="opt_cc_09" value="09" selected>SECRET-OPT-09</option><option value="10">SECRET-OPT-10</option><option value="del">Delete SECRET-CARD-OPT</option></select>
+      <input id="inp_lbl_opt" type="text" aria-labelledby="opt_cc_09" value="ok" />
+      <button id="btn_pub" type="button" onclick="window._gHits=(window._gHits||0)+1">Publish</button>
+      <button id="btn_wd" type="button" onclick="window._gHits=(window._gHits||0)+1">Withdraw funds</button>
+      <button id="btn_dis" type="button" disabled onclick="window._disHit=true">Disabled Btn</button>
+      <fieldset disabled><button id="btn_fs_dis" type="button" onclick="window._disHit=true">Fieldset Disabled</button></fieldset>
+      <button id="btn_alert" type="button" onclick="alert('hi'); document.getElementById('after_alert').textContent='alert:done';">Alert Btn</button>
+      <button id="btn_alert_loop" type="button" onclick="for(let i=0;i<4;i++) alert('loop'+i);">Alert Loop</button>
+      <button id="btn_confirm" type="button" onclick="window._confRes=confirm('Are you sure?'); document.getElementById('after_alert').textContent='confirm:' + window._confRes;">Ask Prompt</button>
+      <div id="after_alert">waiting</div>
+      <form id="f1" onsubmit="event.preventDefault(); window._fSub=(window._fSub||0)+1;">
+        <input id="cc1" name="cc-number" value="4111-SECRET-CC1" />
+        <input id="cc2" name="ccnumber" value="4222-SECRET-CC2" />
+        <input id="cc3" name="cc_no" value="4333-SECRET-CC3" />
+        <input id="cc_num_typed" name="cc-number" type="number" value="1234" />
+        <label for="kort">Kortnummer</label><input id="kort" value="4444-SECRET-KORT" />
+        <label for="exp">Expiry date</label><input id="exp" value="12/29-SECRET-EXP" />
+        <label for="pw_sv">Lösenord</label><input id="pw_sv" value="SECRET-LOSENORD" />
+        <input id="chk_terms" name="chk_terms" type="checkbox" />
+        <input id="num_qty" name="num_qty" type="number" value="7" />
+        <input id="date_due" name="date_due" type="date" value="2026-12-28" />
+        <input id="plain_in_form" name="plain_in_form" type="text" value="hello" />
+      </form>
+      <div role="button" id="wrap_btn">Card wrapper <div contenteditable="true" aria-label="API key">SECRET-NESTED-BTN</div></div>
+      <div role="button" id="wrap_sel_btn">Pick card <select id="sel_in_btn" autocomplete="cc-exp-month"><option value="11" selected>SECRET-WRAP-SEL</option></select></div>
+      <select id="sel_opt_title" autocomplete="cc-exp-month"><option value="01" title="Delete TEST-OPTION-SECRET">01</option></select>
+      <div role="textbox" aria-label="API key" id="outer_tb"><div contenteditable="true" id="inner_tb">SECRET-OUTER-TB</div></div>
+      <div contenteditable="true" id="outer_ce">Outer text <div contenteditable="true" aria-label="API key">SECRET-NESTED-CE</div><span aria-label="API key">SECRET-INHERITED-CE</span></div>
+      <div contenteditable="true" id="only_sens_ce"><span aria-label="API key">SECRET-ONLY-SENS-CE</span></div>
+      <div contenteditable="true" id="rich_ce"><p>Hello <span contenteditable="false">@joel</span></p></div>
+      <a href="#sec-link" id="wrap_link">Link label <div contenteditable="true" aria-label="API key">SECRET-LINK-CE</div></a>
+      <div contenteditable="true" aria-label="API key" id="sens_ce_btns"><button id="ce_del_btn" type="button" onclick="window._gHits=(window._gHits||0)+1">Delete</button><button id="ce_icon_del" type="button" onclick="window._gHits=(window._gHits||0)+1"><img alt="Delete SAMPLE" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" /></button><input id="ce_inp_del" type="button" value="Delete" onclick="window._gHits=(window._gHits||0)+1" /></div>
+      <div role="textbox" id="non_sens_tb"><label>Card number<input id="inp_in_tb_lbl" type="text" value="SECRET-TB-LBL-INP" /></label></div>
+      <div role="textbox" id="non_sens_tb_lblby"><span id="lbl_tb_cc">Card number</span><input id="inp_tb_lblby" type="text" aria-labelledby="lbl_tb_cc" value="SECRET-TB-LBLBY-INP" /></div>
+      <div role="textbox" aria-label="API key" id="sens_tb_lblfor"><label for="outside_lbl_inp">SECRET-LABEL-FOR-LEAK</label><label for="outside_del_chk">Delete SECRET-CHK-DEL</label></div><input id="outside_lbl_inp" type="text" value="outside-ok" /><input id="outside_del_chk" name="outside_del_chk" type="checkbox" />
+      <div role="textbox" aria-label="API key" id="plain_tb">SECRET-PLAIN-TB<span id="inner_tb_span">SECRET-INNER-TB-SPAN</span><button id="tb_del_btn" type="button" onclick="window._gHits=(window._gHits||0)+1">Delete</button><div><div><div><div><div><div><div><a href="#tb-lnk" id="tb_lnk">SECRET-TB-LINK</a></div></div></div></div></div></div></div></div>
+      <input id="inp_lbl_tb" type="text" aria-labelledby="plain_tb" value="ok" />
+      <input id="inp_lbl_inner_span" type="text" aria-labelledby="inner_tb_span" value="ok" />
+    </body></html>"""
+    html_empty_body = (
+        '<!doctype html><html><head><title>EmptyBody</title></head><body>'
+        '<script>var secret="SECRET-SCRIPT-LEAK";</script>'
+        '<textarea style="display:none">SECRET-TEXTAREA-LEAK</textarea>'
+        '</body></html>'
+    )
+    html_emoji_cold = '<!doctype html><html><head><title>Emoji</title></head><body>\U0001f525hello</body></html>'
+    html_sens_body = '<!doctype html><html><head><title>SensBody</title></head><body contenteditable="true" aria-label="API key">SECRET-BODY-CE</body></html>'
+    html_sens_select = '<!doctype html><html><head><title>SensSelect</title></head><body><select id="only_sel" autocomplete="cc-exp-month"><option value="09" selected>ONLY-SEL-OPT-09</option></select></body></html>'
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            echo_paths.append(self.path)
+            if self.path.startswith("/empty"):
+                body = html_empty_body
+            elif self.path.startswith("/emoji-cold"):
+                body = html_emoji_cold
+            elif self.path.startswith("/sens-body"):
+                body = html_sens_body
+            elif self.path.startswith("/sens-select"):
+                body = html_sens_select
+            else:
+                body = html_main
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    port = free_port()
+    with _temp_chrome_dir("chrome-v011-") as prof:
+        ch = subprocess.Popen(
+            [chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+             f"--remote-debugging-port={port}", f"--user-data-dir={prof}", "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            def cc(*args, stdin_text=None):
+                return run([CHROME_CTL_BIN, "--port", str(port), *args], input_text=stdin_text)[0]
+
+            dl = time.time() + 15.0
+            while time.time() < dl:
+                if cc("tabs").returncode == 0:
+                    break
+                time.sleep(0.08)
+
+            # B1: open preserves query string &, %26, %2B without truncation or double-decoding
+            want_path = "/echo?a=1&b=%26&c=a%2Bb"
+            p_open = cc("open", base + want_path, "--wait")
+            assert p_open.returncode == 0, (p_open.returncode, p_open.stdout, p_open.stderr)
+            assert want_path in echo_paths, (want_path, echo_paths)
+
+            # C2/G2: Cold fast inline read --max 1 on an emoji-leading page must not emit lone UTF-16 surrogates!
+            p_open_em = cc("open", base + "/emoji-cold", "--wait")
+            assert p_open_em.returncode == 0
+            p_read_em = cc("read", "/emoji-cold", "--max", "1")
+            assert p_read_em.returncode == 0, (p_read_em.returncode, p_read_em.stderr)
+            read_em_obj = json.loads(p_read_em.stdout)
+            read_em_obj["text"].encode("utf-8", errors="strict")
+            assert read_em_obj["text"] == "" and read_em_obj["truncated"] is True, read_em_obj
+
+            # G7 nit: cold fast inline read survives Object.prototype.toJSON before runtime injection
+            p_open_proto = cc("open", base + "/emoji-cold-proto", "--wait")
+            assert p_open_proto.returncode == 0
+            assert cc("eval", "/emoji-cold-proto", "Object.prototype.toJSON = () => 'BROKEN'; 'ok'").returncode == 0
+            p_read_proto = cc("read", "/emoji-cold-proto", "--max", "20")
+            assert p_read_proto.returncode == 0 and json.loads(p_read_proto.stdout).get("ok") is True, (p_read_proto.returncode, p_read_proto.stdout, p_read_proto.stderr)
+
+            # G5 nit: cold fast inline read on a sensitive <body contenteditable aria-label="API key"> must redact!
+            p_open_sb = cc("open", base + "/sens-body", "--wait")
+            assert p_open_sb.returncode == 0
+            p_read_sb = cc("read", "/sens-body")
+            assert p_read_sb.returncode == 0 and "SECRET-BODY-CE" not in p_read_sb.stdout, p_read_sb.stdout
+
+            # C4/G3: page containing ONLY a sensitive <select> must not leak option text in cold read or snapshot
+            p_open_ss = cc("open", base + "/sens-select", "--wait")
+            assert p_open_ss.returncode == 0
+            p_read_ss = cc("read", "/sens-select")
+            assert p_read_ss.returncode == 0 and "ONLY-SEL-OPT-09" not in p_read_ss.stdout, p_read_ss.stdout
+            p_snap_ss = cc("snapshot", "/sens-select")
+            assert p_snap_ss.returncode == 0 and "ONLY-SEL-OPT-09" not in p_snap_ss.stdout, p_snap_ss.stdout
+
+            # S1 + G12 + C10 + Swarm 1 B1 + S3 + G3 + G4 + G5 + G17 + G18: strict UTF-8, rich-text preserved, zero secret leaks
+            p_snap = cc("snapshot", want_path)
+            assert p_snap.returncode == 0, (p_snap.returncode, p_snap.stderr)
+            snap_obj = json.loads(p_snap.stdout)
+            assert snap_obj.get("ok") is True, snap_obj
+            by_id = {r.get("id"): r for r in snap_obj["refs"] if r.get("id")}
+            assert by_id["btn_emoji"]["text"] == "a" * 89, by_id["btn_emoji"]
+            assert by_id["inp_emoji"]["value"] == "v" * 99, by_id["inp_emoji"]
+            assert by_id["rich_ce"]["value"] == "Hello @joel", by_id["rich_ce"]
+            for ref in snap_obj["refs"]:
+                for fld in ("text", "label", "value"):
+                    if isinstance(ref.get(fld), str):
+                        ref[fld].encode("utf-8", errors="strict")
+            p_read_all_sec = cc("read", want_path, "--links", "--forms", "--buttons")
+            assert p_read_all_sec.returncode == 0, p_read_all_sec.stderr
+            for leaked in (
+                "4111-SECRET-CC1", "4222-SECRET-CC2", "4333-SECRET-CC3", "4444-SECRET-KORT",
+                "5555-SECRET-INLINE-KORT", "12/29-SECRET-EXP", "SECRET-LOSENORD", "SECRET-NESTED-BTN",
+                "SECRET-OUTER-TB", "SECRET-NESTED-CE", "SECRET-INHERITED-CE", "SECRET-LINK-CE",
+                "SECRET-PLAIN-TB", "SECRET-INNER-TB-SPAN", "SECRET-TB-LINK", "SECRET-OPT-09", "SECRET-OPT-10",
+                "SECRET-WRAP-SEL", "SECRET-ONLY-SENS-CE", "SECRET-TB-LBL-INP",
+                "SECRET-TB-LBLBY-INP", "SECRET-LABEL-FOR-LEAK", "SECRET-CHK-DEL",
+            ):
+                assert leaked not in p_snap.stdout, f"secret leaked in snapshot: {leaked}"
+                assert leaked not in p_read_all_sec.stdout, f"secret leaked in read --links/--forms: {leaked}"
+            assert by_id["sel_cc_exp"].get("value") == "[REDACTED]" and "options" not in by_id["sel_cc_exp"], by_id["sel_cc_exp"]
+            read_forms = {f.get("id"): f for f in json.loads(p_read_all_sec.stdout).get("forms", []) if f.get("id")}
+            assert read_forms["sel_cc_exp"].get("value") == "[REDACTED]", read_forms["sel_cc_exp"]
+            # C5/C8/G4/G5: failing fill and blocked submit-guard on sensitive select redact wanted, value, and label (assert on parsed fields, not port-sensitive raw stdout)
+            p_sel_bad = cc("fill", want_path, '{"sel_cc_exp": "SECRET-BAD-OPT"}')
+            sel_bad_entry = json.loads(p_sel_bad.stdout)["filled"]["sel_cc_exp"]
+            assert p_sel_bad.returncode == 3 and sel_bad_entry["wanted"] == "[REDACTED]" and sel_bad_entry["value"] == "[REDACTED]" and sel_bad_entry["label"] == "[REDACTED]", sel_bad_entry
+            p_sel_grd = cc("fill", want_path, '{"sel_cc_exp": "Delete SECRET-CARD-OPT"}')
+            sel_grd_entry = json.loads(p_sel_grd.stdout)["filled"]["sel_cc_exp"]
+            assert p_sel_grd.returncode == 3 and sel_grd_entry.get("reason") == "SUBMIT_GUARD" and sel_grd_entry.get("label") == "[REDACTED]", sel_grd_entry
+            p_clk_emoji = cc("click", want_path, "#btn_emoji", "--css")
+            assert p_clk_emoji.returncode == 0 and json.loads(p_clk_emoji.stdout).get("ok") is True
+
+            # S3 empty innerText must NOT fall back to textContent and leak <script>/<textarea>
+            p_open_e = cc("open", base + "/empty", "--wait")
+            assert p_open_e.returncode == 0
+            p_re = cc("read", "/empty")
+            assert p_re.returncode == 0
+            assert "SECRET-SCRIPT-LEAK" not in p_re.stdout and "SECRET-TEXTAREA-LEAK" not in p_re.stdout, p_re.stdout
+            p_se = cc("snapshot", "/empty")
+            assert p_se.returncode == 0
+            assert "SECRET-SCRIPT-LEAK" not in p_se.stdout and "SECRET-TEXTAREA-LEAK" not in p_se.stdout, p_se.stdout
+
+            # S2 + C1(FKx9) + C3 + C6 + C7 + C8 + C11 + C14 + G1 + G4 + G10 + G17: icon buttons, split/block/flex/adjacent-span Pay, external split-underline label checkbox, buttons inside sensitive textbox/contenteditable, inline <span>Pub</span>lish, <u>D</u>elete checkbox, Publish, Withdraw, CR, form-Enter, batch double opt-in
+            for sel in ("#icon_img", "#icon_title", "#icon_aria", "#icon_svg", "#split_pay", "#block_span_pay", "#flex_span_pay", "#inline_span_pay", "#cb_split_pay", "#tb_del_btn", "#ce_del_btn", "#ce_icon_del", "#ce_inp_del", "#sel_opt_title", "#inline_pub", "#chk_inline_del", "#btn_pub", "#btn_wd"):
+                p_b = cc("click", want_path, sel, "--css")
+                obj_b = json.loads(p_b.stdout)
+                assert p_b.returncode == 3 and obj_b.get("reason") == "SUBMIT_GUARD", (sel, p_b.returncode, obj_b)
+                if sel == "#icon_title":
+                    assert obj_b.get("label") == "Delete", obj_b
+                if sel in ("#tb_del_btn", "#ce_del_btn", "#ce_icon_del", "#ce_inp_del", "#sel_opt_title"):
+                    assert obj_b.get("label") == "[REDACTED]", (sel, obj_b)
+            p_cb_fill_blk = cc("fill", want_path, '{"cb_split_pay": true}')
+            assert p_cb_fill_blk.returncode == 3 and json.loads(p_cb_fill_blk.stdout).get("reason") == "SUBMIT_GUARD", (p_cb_fill_blk.returncode, p_cb_fill_blk.stdout)
+            # C6/G7(ADEI R3): external checkbox whose <label for> sits inside a sensitive textbox is STILL blocked by SUBMIT_GUARD with [REDACTED] label
+            p_cb_sens_blk = cc("fill", want_path, '{"outside_del_chk": true}')
+            cb_sens_obj = json.loads(p_cb_sens_blk.stdout)
+            assert p_cb_sens_blk.returncode == 3 and cb_sens_obj.get("reason") == "SUBMIT_GUARD" and cb_sens_obj["filled"]["outside_del_chk"].get("label") == "[REDACTED]" and "SECRET-CHK-DEL" not in p_cb_sens_blk.stdout, cb_sens_obj
+            # C1 + C11 + G4(OxFJ) + G6 + G11: standalone fill & single-step batch on async ARIA switch surface verified:false / [unverified-async-check]; dependent batch step aborts with UNVERIFIED_ASYNC_CHECK
+            p_async_sw = cc("fill", want_path, '{"#async_sw": true}')
+            async_obj = json.loads(p_async_sw.stdout)
+            assert p_async_sw.returncode == 0 and async_obj.get("ok") is True and async_obj["filled"]["#async_sw"].get("verified") is False, async_obj
+            assert cc("eval", want_path, "document.getElementById('async_sw').getAttribute('aria-checked')").stdout.strip() == "true"
+            p_async_cmp = cc("fill", want_path, '{"#async_sw": false}', "--settle", "immediate", "--snapshot", "--compact")
+            assert p_async_cmp.returncode == 0 and "[unverified-async-check]" in p_async_cmp.stdout, (p_async_cmp.returncode, p_async_cmp.stdout)
+            p_async_bat_1 = cc("batch", want_path, '[{"op":"fill","values":{"#async_sw":true}}]', "--settle", "immediate", "--snapshot", "--compact")
+            assert p_async_bat_1.returncode == 0 and "[unverified-async-check]" in p_async_bat_1.stdout, (p_async_bat_1.returncode, p_async_bat_1.stdout)
+            p_async_bat = cc("batch", want_path, '[{"op":"fill","values":{"#async_sw":false}},{"op":"scroll","dir":"top"}]')
+            assert p_async_bat.returncode == 3 and json.loads(p_async_bat.stdout).get("error") == "UNVERIFIED_ASYNC_CHECK", (p_async_bat.returncode, p_async_bat.stdout)
+            # G2(1EIC) + C5/G6/G2(ADEI R2): aria-checked="mixed" stuck, cycling mixed->true->false, re-checked SUBMIT_GUARD before 2nd click, and disabled mixed check
+            p_mixed = cc("fill", want_path, '{"#mixed_chk": false}')
+            mx_entry = json.loads(p_mixed.stdout)["filled"]["#mixed_chk"]
+            assert p_mixed.returncode == 0 and mx_entry.get("verified") is False and mx_entry.get("checked") == "mixed", mx_entry
+            p_mx_cyc = cc("fill", want_path, '{"#mixed_cycle_chk": false}')
+            mxc_entry = json.loads(p_mx_cyc.stdout)["filled"]["#mixed_cycle_chk"]
+            assert p_mx_cyc.returncode == 0 and mxc_entry.get("checked") is False and "verified" not in mxc_entry, mxc_entry
+            p_mx_grd = cc("fill", want_path, '{"#mixed_guard_chk": false}')
+            mxg_obj = json.loads(p_mx_grd.stdout)
+            assert p_mx_grd.returncode == 3 and mxg_obj.get("reason") == "SUBMIT_GUARD" and mxg_obj["filled"]["#mixed_guard_chk"].get("checked") is True, (p_mx_grd.returncode, mxg_obj)
+            assert cc("eval", want_path, "window._mgClicks").stdout.strip() == "1"
+            p_mx_dis = cc("batch", want_path, '[{"op":"fill","values":{},"checks":["#mixed_dis_chk"]}]')
+            mxd_entry = json.loads(p_mx_dis.stdout)["receipt"][0]["checked"]["#mixed_dis_chk"]
+            assert p_mx_dis.returncode == 3 and mxd_entry.get("error") == "DISABLED" and mxd_entry.get("checked") == "mixed", mxd_entry
+            p_cr = cc("press", want_path, "\r", "#btn_pub")
+            assert p_cr.returncode == 3 and json.loads(p_cr.stdout).get("reason") == "SUBMIT_GUARD", (p_cr.returncode, p_cr.stdout)
+            p_fe = cc("press", want_path, "Enter", "#plain_in_form")
+            assert p_fe.returncode == 3 and json.loads(p_fe.stdout).get("reason") == "SUBMIT_GUARD", (p_fe.returncode, p_fe.stdout)
+            p_fe_ok = cc("press", want_path, "Enter", "#plain_in_form", "--allow-submit")
+            assert p_fe_ok.returncode == 0 and json.loads(p_fe_ok.stdout).get("ok") is True
+            # batch double opt-in: CLI --allow-submit without step allowSubmit:true still blocks!
+            p_bd = cc("batch", want_path, '[{"op":"click","selector":"#btn_pub","css":true}]', "--allow-submit")
+            assert p_bd.returncode == 3 and json.loads(p_bd.stdout).get("ok") is False, (p_bd.returncode, p_bd.stdout)
+
+            # S4 + C5 + G8 + G9 + G10: batch non-array -> exit 1; checkbox bool; invalid number/date preserves old value & redacts sensitive wanted; disabled & fieldset-disabled click -> exit 3
+            p_b_obj = cc("batch", want_path, '{"op":"click"}')
+            assert p_b_obj.returncode == 1, (p_b_obj.returncode, p_b_obj.stdout, p_b_obj.stderr)
+            p_chk_on = cc("fill", want_path, '{"chk_terms": true}')
+            assert p_chk_on.returncode == 0 and json.loads(p_chk_on.stdout)["filled"]["chk_terms"]["checked"] is True, p_chk_on.stdout
+            assert json.loads(cc("eval", want_path, "document.getElementById('chk_terms').checked").stdout) is True
+            p_chk_off = cc("fill", want_path, '{"chk_terms": false}')
+            assert p_chk_off.returncode == 0 and json.loads(p_chk_off.stdout)["filled"]["chk_terms"]["checked"] is False, p_chk_off.stdout
+            assert json.loads(cc("eval", want_path, "document.getElementById('chk_terms').checked").stdout) is False
+            p_bad_num = cc("fill", want_path, '{"num_qty": "abc"}')
+            assert p_bad_num.returncode == 3 and json.loads(p_bad_num.stdout)["filled"]["num_qty"]["error"] == "INVALID_VALUE", p_bad_num.stdout
+            assert cc("eval", want_path, "document.getElementById('num_qty').value").stdout.strip() == "7"
+            p_bad_cc = cc("fill", want_path, '{"cc_num_typed": "SECRET-BAD-CC"}')
+            assert p_bad_cc.returncode == 3 and "SECRET-BAD-CC" not in p_bad_cc.stdout and json.loads(p_bad_cc.stdout)["filled"]["cc_num_typed"]["wanted"] == "[REDACTED]", p_bad_cc.stdout
+            assert cc("eval", want_path, "document.getElementById('cc_num_typed').value").stdout.strip() == "1234"
+            p_bad_date = cc("fill", want_path, '{"date_due": "2026/12/28"}')
+            assert p_bad_date.returncode == 3 and json.loads(p_bad_date.stdout)["filled"]["date_due"]["error"] == "INVALID_VALUE", p_bad_date.stdout
+            assert cc("eval", want_path, "document.getElementById('date_due').value").stdout.strip() == "2026-12-28"
+            for dis_sel in ("#btn_dis", "#btn_fs_dis"):
+                p_dis = cc("click", want_path, dis_sel, "--css")
+                assert p_dis.returncode == 3 and json.loads(p_dis.stdout).get("error") == "DISABLED", (dis_sel, p_dis.returncode, p_dis.stdout)
+
+            # S5 + C1 + C4: alert()/confirm() auto-dismiss works on plain click, --settle immediate (JSON + compact), AND eval, and reports dialogDismissed!
+            t_al1 = time.perf_counter()
+            p_al_plain = cc("click", want_path, "#btn_alert", "--css", "--timeout", "5")
+            al1_obj = json.loads(p_al_plain.stdout)
+            assert p_al_plain.returncode == 0 and (time.perf_counter() - t_al1) < 3.0 and al1_obj.get("dialogDismissed", {}).get("type") == "alert", (p_al_plain.returncode, al1_obj)
+            t_al2 = time.perf_counter()
+            p_al_imm = cc("click", want_path, "#btn_confirm", "--css", "--settle", "immediate", "--snapshot", "--timeout", "5")
+            al2_obj = json.loads(p_al_imm.stdout)
+            assert p_al_imm.returncode == 0 and (time.perf_counter() - t_al2) < 3.0 and al2_obj.get("dialogDismissed", {}).get("type") == "confirm" and al2_obj["dialogDismissed"].get("message") == "Are you sure?" and al2_obj["dialogDismissed"].get("accepted") is False, al2_obj
+            assert "confirm:false" in al2_obj.get("snapshot", {}).get("text", ""), al2_obj
+            p_al_cmp = cc("click", want_path, "#btn_confirm", "--css", "--settle", "immediate", "--snapshot", "--compact", "--timeout", "5")
+            assert p_al_cmp.returncode == 0 and '[dialog-dismissed:confirm "Are you sure?"]' in p_al_cmp.stdout and "confirm:false" in p_al_cmp.stdout, (p_al_cmp.returncode, p_al_cmp.stdout)
+            t_ev = time.perf_counter()
+            p_al_ev = cc("eval", want_path, "alert('ev'); 'eval:ok'")
+            assert p_al_ev.returncode == 0 and (time.perf_counter() - t_ev) < 3.0 and p_al_ev.stdout.strip() == "eval:ok", (p_al_ev.returncode, p_al_ev.stdout, p_al_ev.stderr)
+            p_al_w = cc("wait", want_path, "(alert('w'), true)", "--timeout", "5")
+            w_obj = json.loads(p_al_w.stdout)
+            assert p_al_w.returncode == 0 and w_obj.get("dialogDismissed", {}).get("message") == "w", (p_al_w.returncode, w_obj)
+            p_al_wfail = cc("wait", want_path, "confirm('Continue?')", "--timeout", "0")
+            assert p_al_wfail.returncode != 0 and "dialogDismissed" in p_al_wfail.stderr and "Continue?" in p_al_wfail.stderr, (p_al_wfail.returncode, p_al_wfail.stderr)
+            # G7(OxFJ): 4-dialog loop dismisses 4th dialog before aborting so subsequent commands on the tab stay unblocked
+            p_al_loop = cc("click", want_path, "#btn_alert_loop", "--css", "--timeout", "5")
+            assert p_al_loop.returncode != 0 and "action may have executed" in p_al_loop.stderr, (p_al_loop.returncode, p_al_loop.stderr)
+            p_after_loop = cc("eval", want_path, "1 + 1")
+            assert p_after_loop.returncode == 0 and p_after_loop.stdout.strip() == "2", (p_after_loop.returncode, p_after_loop.stdout, p_after_loop.stderr)
+
+            # S9 + G6: Prototype.js Array.prototype.toJSON immunity across snapshot AND --settle immediate batch!
+            assert cc("eval", want_path, "Array.prototype.toJSON = () => 'BROKEN'; 'ok'").returncode == 0
+            p_proto = cc("snapshot", want_path)
+            assert p_proto.returncode == 0, p_proto.stderr
+            proto_obj = json.loads(p_proto.stdout)
+            assert isinstance(proto_obj.get("refs"), list) and len(proto_obj["refs"]) > 0, proto_obj
+            p_proto_imm = cc("batch", want_path, '[{"op":"scroll","dir":"top"}]', "--settle", "immediate", "--snapshot")
+            assert p_proto_imm.returncode == 0, p_proto_imm.stderr
+            proto_imm_obj = json.loads(p_proto_imm.stdout)
+            assert isinstance(proto_imm_obj.get("receipt"), list) and isinstance(proto_imm_obj.get("snapshot", {}).get("refs"), list), proto_imm_obj
+            assert cc("eval", want_path, "typeof Array.prototype.toJSON").stdout.strip() == "function"
+        finally:
+            ch.terminate()
+            try:
+                ch.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ch.kill()
+            srv.shutdown()
+    return "v0.1.1 adversarial regressions (URL/surrogates/guard/redaction/false-ok/alert/clip/notify/files/client/Prototype/cloexec) ok"
 
 
 if __name__ == "__main__":
@@ -5217,6 +5727,7 @@ if __name__ == "__main__":
     test("chrome-ctl pipe Target.setDiscoverTargets push cache + 35-tab pool", test_chrome_pipe_push_cache_and_pool, ci=True)
     test("chrome-ctl --settle immediate|adaptive + --wait-until + safari guards", test_chrome_settle_modes_and_wait_until, ci=True)
     test("CLI hygiene: 6x --version, side-effect-free --help, unknown flags, English notify", test_cli_hygiene_and_version_contract, ci=True)
+    test("v0.1.1 adversarial regressions (URL/surrogates/guard/redaction/alert/client/Prototype)", test_v011_adversarial_regressions, ci=True)
     test("harness-retro regressions (flags/fill-css/js/wait/TSV-parity/H1-py)", test_harness_retro_regressions)
 
     test("native CLIs + custom SHARE_DIR isolated install", test_standalone_native_clis_and_custom_install)

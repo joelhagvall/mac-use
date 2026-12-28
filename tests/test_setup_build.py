@@ -82,6 +82,7 @@ class TestBuildAndSetup(unittest.TestCase):
 
     def test_packaging_docs_and_privacy_hygiene(self) -> None:
         for rel in (
+            "VERSION",
             "LICENSE",
             "skills/mac-use/SKILL.md",
             "SECURITY.md",
@@ -95,6 +96,8 @@ class TestBuildAndSetup(unittest.TestCase):
         ):
             self.assertTrue((REPO / rel).is_file(), f"missing {rel}")
         self.assertFalse((REPO / "SKILL.md").exists(), "SKILL.md must live in skills/mac-use/SKILL.md, not repo root")
+        ver_str = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertRegex(ver_str, r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$", f"invalid VERSION: {ver_str!r}")
 
         self.assertIn("MIT License", (REPO / "LICENSE").read_text(encoding="utf-8"))
         skill = (REPO / "skills" / "mac-use" / "SKILL.md").read_text(encoding="utf-8")
@@ -129,8 +132,15 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertIn("prompt injection", readme.lower())
         self.assertIn("INSTALL=1 ./build.sh", setup)
         self.assertIn("INSTALL=1 ./build.sh", readme)
+        self.assertIn('export PATH="$HOME/.local/bin:$PATH"', readme)
+        self.assertIn("chrome-ctl open https://example.com --snapshot --compact", readme)
+        self.assertNotIn("available from the first stable release", readme)
+        self.assertNotIn("available from the first stable release", setup)
         self.assertIn("Settings -> Developer -> Allow JavaScript from Apple Events", setup)
         self.assertIn("mac-ax-ctl doctor", setup)
+        import math
+        skill_toks = math.ceil((REPO / "skills" / "mac-use" / "SKILL.md").stat().st_size / 4)
+        self.assertIn(f"**{skill_toks:,} tokens**", readme)
 
         m = re.search(r"```markdown\n(## Native macOS automation \(mac-use\).*?)\n```", setup, re.DOTALL)
         self.assertIsNotNone(m, "SETUP.md must contain a fenced markdown rule block for agents")
@@ -269,7 +279,7 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertRegex(hero, rf"(?<![\d.,]){cli_ratio}x faster than Vercel's `agent-browser` CLI-to-CLI on four-tab snapshots\b")
         self.assertRegex(hero, rf"(?<![\d.,]){pipe_t6_ratio}x in persistent `pipe` mode\b")
         self.assertRegex(hero, rf"(?<![\d.,]){tok_pct}% fewer output tokens than Chrome DevTools MCP on click-and-diff\b")
-        self.assertRegex(hero, rf"(?<![\d.,]){snap_tok_pct}% snapshot-vs-snapshot\b")
+        self.assertRegex(hero, rf"(?<![\d.,]){snap_tok_pct}% `--interactive` compact snapshot vs full accessibility tree\b")
 
         def fmt_ms(v: float) -> str:
             return f"{v:.2f}"
@@ -311,7 +321,7 @@ class TestBuildAndSetup(unittest.TestCase):
                     self.assertRegex(plain, rf"(?<![\d.,]){re.escape(fmt_ms(m['p50_ms']))} ms\b", (label, tk))
                     self.assertRegex(plain, rf"(?<![\d.,]){re.escape(fmt_tok(m['tokens_est']))} tok\b", (label, tk))
 
-        tail_sec = readme.split("## 1,000-repetition", 1)[1].split("## Independent holdout", 1)[0]
+        tail_sec = readme.split("## 1,000-repetition", 1)[1].split("## Additional 3-site holdout", 1)[0]
         tail_col_runners = [
             ("chrome_ctl_pipe",),
             ("raw_cdp_same_js", "raw_cdp"),
@@ -338,7 +348,7 @@ class TestBuildAndSetup(unittest.TestCase):
                     want = " / ".join(fmt_ms(m[pk]) for pk in ("p50_ms", "p95_ms", "p99_ms", "p999_ms"))
                     self.assertEqual(plain, want, (tk, rkey))
 
-        hold_sec = readme.split("## Independent holdout", 1)[1].split("## Where competitors win", 1)[0]
+        hold_sec = readme.split("## Additional 3-site holdout", 1)[1].split("## Where competitors win", 1)[0]
         hold_hkeys = ["H1_shadow_spa", "H2_hn_live", "H3_pydocs_live"]
         for rkey, label in (
             ("chrome_ctl_pipe", "chrome-ctl pipe"), ("chrome_ctl_cli", "chrome-ctl` CLI"),
@@ -376,7 +386,7 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertIn(f'`T0` `eval("1")` (`{p_tup(t0_t["browser_ai"])}` vs `{p_tup(t0_t["chrome_ctl_pipe"])} ms` at 1,000 runs)', lat_bai)
         self.assertIn(
             f"`T1` list 5 tabs (`{p_tup(t1_t['browser_ai'])}` vs `{p_tup(t1_t['chrome_ctl_pipe'])} ms` at 1,000 runs; "
-            f"`{p_tup(t1_c['browser_ai'])}` vs `{p_tup(t1_c['chrome_ctl_pipe'])} ms` at 100 runs)",
+            f"`{p_tup(t1_c['browser_ai'], ('p50_ms', 'p95_ms', 'p99_ms'))}` vs `{p_tup(t1_c['chrome_ctl_pipe'], ('p50_ms', 'p95_ms', 'p99_ms'))} ms` p50/p95/p99 at 100 runs)",
             lat_bai,
         )
 
@@ -386,16 +396,16 @@ class TestBuildAndSetup(unittest.TestCase):
         t3b_c = comp["tasks"]["T3b_wiki_budget150"]
         h2_h, h3_h = hold["tasks"]["H2_hn_live"], hold["tasks"]["H3_pydocs_live"]
         self.assertIn(
-            f"`T6` 4 parallel tabs across `p50/p95/p99/p99.9` (`{p_tup(t6_t['raw_cdp_same_js'])}` vs `{p_tup(t6_t['chrome_ctl_pipe'])} ms` at 1,000 runs; "
-            f"`{p_tup(t6_c['raw_cdp_same_js'])}` vs `{p_tup(t6_c['chrome_ctl_pipe'])} ms` at 100 runs",
+            f"`T6` 4 parallel tabs (`{p_tup(t6_t['raw_cdp_same_js'])}` vs `{p_tup(t6_t['chrome_ctl_pipe'])} ms` p50/p95/p99/p99.9 at 1,000 runs; "
+            f"`{p_tup(t6_c['raw_cdp_same_js'], ('p50_ms', 'p95_ms', 'p99_ms'))}` vs `{p_tup(t6_c['chrome_ctl_pipe'], ('p50_ms', 'p95_ms', 'p99_ms'))} ms` p50/p95/p99 at 100 runs",
             lat_cdp,
         )
         self.assertIn(f"`T2` p95 (`{fmt_ms(t2_t['raw_cdp_same_js']['p95_ms'])}` vs `{fmt_ms(t2_t['chrome_ctl_pipe']['p95_ms'])} ms` at 1,000 runs)", lat_cdp)
-        self.assertIn(f"`T3` p99/p99.9 (`{fmt_ms(t3_c['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3_c['chrome_ctl_pipe']['p99_ms'])} ms` at 100 runs)", lat_cdp)
-        self.assertIn(f"`T3b` p99/p99.9 (`{fmt_ms(t3b_c['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3b_c['chrome_ctl_pipe']['p99_ms'])} ms` at 100 runs)", lat_cdp)
+        self.assertIn(f"`T3` p99 (`{fmt_ms(t3_c['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3_c['chrome_ctl_pipe']['p99_ms'])} ms` at 100 runs)", lat_cdp)
+        self.assertIn(f"`T3b` p99 (`{fmt_ms(t3b_c['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3b_c['chrome_ctl_pipe']['p99_ms'])} ms` at 100 runs)", lat_cdp)
         self.assertIn(f"`H2` p95 (`{fmt_ms(h2_h['raw_cdp_same_js']['p95_ms'])}` vs `{fmt_ms(h2_h['chrome_ctl_pipe']['p95_ms'])} ms`)", lat_cdp)
         self.assertIn(
-            f"`H3` p95/p99/p99.9 (`{p_tup(h3_h['raw_cdp_same_js'], ('p95_ms', 'p99_ms', 'p999_ms'))}` vs `{p_tup(h3_h['chrome_ctl_pipe'], ('p95_ms', 'p99_ms', 'p999_ms'))} ms`)",
+            f"`H3` p95/p99 (`{p_tup(h3_h['raw_cdp_same_js'], ('p95_ms', 'p99_ms'))}` vs `{p_tup(h3_h['chrome_ctl_pipe'], ('p95_ms', 'p99_ms'))} ms`)",
             lat_cdp,
         )
 
@@ -507,6 +517,7 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertIn("brew install --build-from-source local/mac-use/mac-use", rel_yml)
         self.assertIn("brew test local/mac-use/mac-use", rel_yml)
         self.assertIn("git archive --format=tar.gz", rel_yml)
+        self.assertIn("FILE_VERSION", rel_yml)
         self.assertNotIn("HOMEBREW_NO_INSTALL_FROM_API", rel_yml)
 
         # Verify both GitHub Actions workflows parse as valid YAML

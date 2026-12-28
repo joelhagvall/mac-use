@@ -40,10 +40,13 @@ jobs:
         env:
           CI: "1"
         run: |
+          MAC_USE_VERSION="$(tr -d '[:space:]' < VERSION)"
           clang -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
             -DDEFAULT_SHARE_DIR="\"$PWD/src\"" \
+            -DMAC_USE_VERSION="\"$MAC_USE_VERSION\"" \
             src/chrome-ctl.c -o build/chrome-ctl-asan
           CHROME_CTL_BIN="$PWD/build/chrome-ctl-asan" python3 tests/test_all.py \
             test_chrome_hostile_replies \
             test_chrome_pipe_push_cache_and_pool \
-            test_chrome_settle_modes_and_wait_until
+            test_chrome_settle_modes_and_wait_until \
+            test_v011_adversarial_regressions

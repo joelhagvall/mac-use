@@ -22,7 +22,10 @@ static void fail(NSString *msg, int code) {
 static NSString *readStdin(void) {
     if (isatty(STDIN_FILENO)) return @"";
     NSData *d = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
-    return d.length ? ([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"") : @"";
+    if (d.length == 0) return @"";
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!s) fail(@"Input on stdin is not valid UTF-8", 1);
+    return s;
 }
 
 static NSString *resolvePayload(NSString *spec) {
@@ -64,7 +67,7 @@ static NSArray<NSString *> *getFileUrls(NSPasteboard *board) {
 }
 
 #ifndef MAC_USE_VERSION
-#define MAC_USE_VERSION "0.1.0"
+#define MAC_USE_VERSION "dev"
 #endif
 
 static void printUsage(void) {
@@ -136,10 +139,12 @@ int main(int argc, char **argv) {
                 if (!stopFlags && strcmp(argv[i], "--text") == 0) {
                     if (i + 1 >= argc) fail(@"--text requires a value", 1);
                     fallback = [NSString stringWithUTF8String:argv[++i]];
+                    if (!fallback) fail(@"--text value is not valid UTF-8", 1);
                 } else if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') {
                     fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
                 } else if (!spec) {
                     spec = [NSString stringWithUTF8String:argv[i]];
+                    if (!spec) fail(@"Argument is not valid UTF-8", 1);
                 } else {
                     fail([NSString stringWithFormat:@"Unexpected argument: %s", argv[i]], 1);
                 }

@@ -455,7 +455,41 @@ static void printText(const char *s, size_t n) {
 
 // ---------------------------------------------------------------- sockets
 
-typedef struct { int fd; char *buf; size_t have, off, cap; int nextId; double deadline; } Conn;
+typedef struct {
+    int fd; char *buf; size_t have, off, cap; int nextId; double deadline;
+    bool pageEnabled;
+    int dismissedDialogs;
+    char lastDialogType[24];
+    char lastDialogMsg[256];
+} Conn;
+
+static void clearDismissedDialogs(Conn *c) {
+    if (!c) return;
+    c->dismissedDialogs = 0;
+    c->lastDialogType[0] = '\0';
+    c->lastDialogMsg[0] = '\0';
+}
+
+static void appendDialogToErr(const Conn *c) {
+    if (!c || c->dismissedDialogs <= 0 || !gErr) return;
+    char *prev = strdup(gErr);
+    setErr("%s (dialogDismissed: count=%d type=%s message=\"%s\")",
+           prev, c->dismissedDialogs,
+           c->lastDialogType[0] ? c->lastDialogType : "alert",
+           c->lastDialogMsg);
+    free(prev);
+}
+
+static void attachDismissedDialogs(Conn *c, J *obj) {
+    if (!c || c->dismissedDialogs <= 0 || !obj || obj->type != J_OBJ) return;
+    J *dlg = jNew(J_OBJ);
+    jSet(dlg, "count", jInt(c->dismissedDialogs));
+    jSet(dlg, "type", jStr(c->lastDialogType[0] ? c->lastDialogType : "alert"));
+    jSet(dlg, "message", jStr(c->lastDialogMsg));
+    jSet(dlg, "accepted", jBool(false));
+    jSet(obj, "dialogDismissed", dlg);
+    clearDismissedDialogs(c);
+}
 
 static void connClose(Conn *c) {
     if (c->fd >= 0) close(c->fd);
@@ -715,26 +749,62 @@ static J *cdpCall(Conn *c, const char *method, const char *params, size_t params
     bufStr(&b, "}");
     if (c->deadline > 0 && now() >= c->deadline) { free(b.p); setErr("timed out"); return NULL; }
     J *out = NULL;
+    int dialogCount = 0;
     if (wsSend(c, b.p, b.n)) {
         while (wsRecv(c, &b)) {
             if (c->deadline > 0 && now() > c->deadline) { setErr("timed out"); out = NULL; break; }
             J *msg = jParse(b.p, b.n);
             if (!msg) break;
             J *mid = jGet(msg, "id");
-            if (!mid || mid->type != J_NUM || atoi(mid->s) != id) continue;
+            if (!mid || mid->type != J_NUM || atoi(mid->s) != id) {
+                J *ev = jGet(msg, "method");
+                if (ev && ev->type == J_STR && !strcmp(ev->s, "Page.javascriptDialogOpening") &&
+                    strcmp(method, "Page.handleJavaScriptDialog") != 0) {
+                    c->dismissedDialogs++;
+                    J *prms = jGet(msg, "params");
+                    const char *dt = jText(jGet(prms, "type"));
+                    const char *dm = jText(jGet(prms, "message"));
+                    snprintf(c->lastDialogType, sizeof c->lastDialogType, "%s", (dt && *dt) ? dt : "alert");
+                    snprintf(c->lastDialogMsg, sizeof c->lastDialogMsg, "%s", dm ? dm : "");
+                    int did = ++c->nextId;
+                    char dmsg[128];
+                    int dn = snprintf(dmsg, sizeof dmsg,
+                                      "{\"id\": %d, \"method\": \"Page.handleJavaScriptDialog\", \"params\": {\"accept\": false}}",
+                                      did);
+                    if (dn > 0 && (size_t)dn < sizeof dmsg) (void)wsSend(c, dmsg, (size_t)dn);
+                    if (++dialogCount > 3) {
+                        setErr("JS dialog loop blocked %s after %d dismissed dialogs (action may have executed)", method, c->dismissedDialogs);
+                        out = NULL;
+                        break;
+                    }
+                }
+                continue;
+            }
             J *err = jGet(msg, "error");
             if (err) {
                 Buf e = {0};
                 jDump(&e, err, -1);
                 setErr("CDP %s error: %s", method, e.p);
                 free(e.p);
-            } else if (!(out = jGet(msg, "result"))) out = jNew(J_OBJ);
+            } else {
+                if (!strcmp(method, "Page.enable")) c->pageEnabled = true;
+                if (!(out = jGet(msg, "result"))) out = jNew(J_OBJ);
+            }
             break;
         }
     }
     free(b.p);
     if (out && c->deadline > 0 && now() > c->deadline) { setErr("timed out"); return NULL; }
     return out;
+}
+
+// Pipelines Page.enable once per page socket using a reserved non-colliding ID so Page.javascriptDialogOpening fires
+// on plain click/fill/batch/press/eval/wait and --settle immediate with 0 extra RTTs and without perturbing c->nextId.
+static void ensurePageEnabledPipelined(Conn *c) {
+    if (!c || c->pageEnabled || c->fd < 0) return;
+    c->pageEnabled = true;
+    static const char msg[] = "{\"id\": 900000000, \"method\": \"Page.enable\", \"params\": {}}";
+    (void)wsSend(c, msg, sizeof(msg) - 1);
 }
 
 static J *evalJs(Conn *c, const char *js, size_t n) {
@@ -778,7 +848,7 @@ static bool readFile(const char *path, Buf *b) {
 }
 
 #ifndef MAC_USE_VERSION
-#define MAC_USE_VERSION "0.1.0"
+#define MAC_USE_VERSION "dev"
 #endif
 
 static const char *shareDir(void) {
@@ -1171,7 +1241,7 @@ static bool waitChromeUntilText(Conn *c, const char *needle, double deadline, lo
                     "  observeTree(document);"
                     "} catch (e) {}"
                     "iv = setInterval(check, 25);"
-                    "tm = setTimeout(() => { check(); finish(false); }, remMs);"
+                    "tm = setTimeout(() => { check(); finish(false); }, Math.min(remMs, 2147483647));"
                     "})");
         c->deadline = deadline;
         connSetTimeout(c, rem);
@@ -1702,14 +1772,21 @@ static J *withTab(J *data, const J *tab) {
 
 // Calls window.__sctl.<call> in the target tab in 1 CDP RTT (2 on cold/stale page).
 // Resolves via authoritative /json/list when the caller requests `tabOut` for window/tab output.
-static J *runtimeCall(const Client *cl, const char *target, const Buf *call, J **tabOut) {
+static J *runtimeCallEx(const Client *cl, const char *target, const Buf *call, J **tabOut, bool enablePage) {
     Conn c;
     bool borrowed = false;
     J *tab = openTabEx(cl, target, &c, &borrowed, tabOut != NULL);
+    clearDismissedDialogs(&c);
+    if (tab && enablePage) ensurePageEnabledPipelined(&c);
     J *out = tab ? pageJson(evalRuntimeOnConn(&c, call)) : NULL;
+    attachDismissedDialogs(&c, out);
     releaseTabConn(tab, &c, borrowed, out != NULL);
     if (tabOut) *tabOut = tab;
     return out;
+}
+
+static J *runtimeCall(const Client *cl, const char *target, const Buf *call, J **tabOut) {
+    return runtimeCallEx(cl, target, call, tabOut, true);
 }
 
 static bool chromeBatchHasMutating(const J *steps) {
@@ -1742,14 +1819,16 @@ static J *execActionWithSettleOnConn(
     }
     c->deadline = deadline;
     connSetTimeout(c, rem0);
+    clearDismissedDialogs(c);
+    ensurePageEnabledPipelined(c);
 
     if (!waitUntil && settleMode == SETTLE_IMMEDIATE) {
         Buf combo = {0};
-        bufStr(&combo, "(async () => { const act = JSON.parse(");
+        bufStr(&combo, "(async () => { const ss = window.__sctl.safeStringify || JSON.stringify; const act = JSON.parse(");
         bufAdd(&combo, actionJs->p, actionJs->n);
-        bufStr(&combo, "); if (!act || !act.ok) return JSON.stringify(act); await Promise.resolve(); act.settled = true; act.settleMs = 0; try { act.snapshot = JSON.parse(");
+        bufStr(&combo, "); if (!act || !act.ok) return ss(act); await Promise.resolve(); act.settled = true; act.settleMs = 0; try { act.snapshot = JSON.parse(");
         bufAdd(&combo, snapJs->p, snapJs->n);
-        bufStr(&combo, "); } catch (e) { act.snapshot = null; act.snapshotError = String(e); } return JSON.stringify(act); })()");
+        bufStr(&combo, "); } catch (e) { act.snapshot = null; act.snapshotError = String(e); } return ss(act); })()");
         out = pageJson(evalRuntimeOnConn(c, &combo));
         free(combo.p);
         if (!out) connOk = false;
@@ -1794,9 +1873,8 @@ static J *execActionWithSettleOnConn(
         goto done;
     }
 
-    // Default SETTLE_ADAPTIVE path (snapJs != NULL).
-    char *settleScriptId = NULL;
-    if (cdpCall(c, "Page.enable", "{}", 2) != NULL) settleScriptId = addSettleOnNewDoc(c);
+    // Default SETTLE_ADAPTIVE path (snapJs != NULL). Page.enable was already pipelined above.
+    char *settleScriptId = addSettleOnNewDoc(c);
     Buf armed = {0};
     bufStr(&armed, "(() => { "); bufStr(&armed, CHROME_SETTLE_ARM_JS);
     bufStr(&armed, " return "); bufAdd(&armed, actionJs->p, actionJs->n); bufStr(&armed, "; })()");
@@ -1843,6 +1921,7 @@ static J *execActionWithSettleOnConn(
         }
     }
 done:
+    attachDismissedDialogs(c, out);
     c->deadline = prevDl;
     if (connOk) connSetTimeout(c, defaultTimeout);
     if (connOkOut) *connOkOut = connOk;
@@ -1885,10 +1964,12 @@ static J *readTab(Conn *c, long long max, bool links, bool forms, bool buttons) 
             "if(window.__sctl&&window.__sctl.v===7&&window.__sctl.build===\"%s\"&&window.__sctl.read)return window.__sctl.read({max,links:false,forms:false,buttons:false});",
             gRuntimeBuild);
         bufStr(&js,
-            "if(document.body&&document.body.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i]'))return '__NEED_FULL__';"
-            "const raw=document.body?(document.body.innerText||document.body.textContent||''):'';"
+            "if(document.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i],[role=\"textbox\" i],select'))return '__NEED_FULL__';"
+            "const fix=(s)=>{let o='',l=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF){if(i+1<s.length){const n=s.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF){i++;continue;}}o+=s.slice(l,i)+'\\uFFFD';l=i+1;}else if(c>=0xDC00&&c<=0xDFFF){o+=s.slice(l,i)+'\\uFFFD';l=i+1;}}return l?o+s.slice(l):s;};"
+            "const cut=(s,m)=>{if(s.length<=m)return fix(s);let e=m;if(e>0){const c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}return fix(s.slice(0,e));};"
+            "const raw=document.body?(document.body.innerText||''):'';"
             "const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
-            "return JSON.stringify({ok:true,url:location.href,title:document.title,readyState:document.readyState,textLength:text.length,text:text.slice(0,max),truncated:text.length>max});"
+            "return JSON.stringify(Object.assign(Object.create(null),{ok:true,url:location.href,title:fix(document.title||''),readyState:document.readyState,textLength:text.length,text:cut(text,max),truncated:text.length>max}));"
             "})()");
         raw = evalJs(c, js.p, js.n);
         if (!raw || !jEq(raw, "__NEED_FULL__")) { free(js.p); return pageJson(raw); }
@@ -2125,10 +2206,13 @@ static J *execParallelTaskOnConn(const ParallelJob *job, int idx, const J *task,
         free(snapJs.p);
     } else if (!strcmp(op, "eval")) {
         J *jsNode = jGet(task, "js");
+        clearDismissedDialogs(c);
+        ensurePageEnabledPipelined(c);
         J *v = evalJs(c, jsNode->s, jsNode->n);
         if (v) {
             res = withTab(jSet(jNew(J_OBJ), "ok", jBool(true)), tab);
             jSet(res, "value", jCopy(v));
+            attachDismissedDialogs(c, res);
         }
     } else if (!strcmp(op, "wait")) {
         J *exprNode = jGet(task, "expr");
@@ -2144,29 +2228,32 @@ static J *execParallelTaskOnConn(const ParallelJob *job, int idx, const J *task,
         if (job->deadline < waitDl) waitDl = job->deadline;
         double prevDl = c->deadline;
         c->deadline = waitDl;
+        clearDismissedDialogs(c);
+        ensurePageEnabledPipelined(c);
         Buf js = {0};
         bufStr(&js, "(async () => { try { const v = await ("); bufAdd(&js, exprNode->s, exprNode->n);
         bufStr(&js, "); return { truthy: Boolean(v), value: v === undefined ? null : v }; } catch (e) { return { truthy: false, err: String(e) }; } })()");
         long long polls = 0;
         for (;;) {
             double remWait = waitDl - now();
-            if (remWait <= 0) { setErr("wait timed out after %gs (%lld polls)", zeroTimeout ? 0.0 : (waitDl - t0), polls); break; }
+            if (remWait <= 0) { setErr("wait timed out after %gs (%lld polls)", zeroTimeout ? 0.0 : (waitDl - t0), polls); appendDialogToErr(c); break; }
             connSetTimeout(c, remWait);
             Mark m = arenaMark();
             polls++;
             J *r = evalJs(c, js.p, js.n);
-            if (!r) break;
-            if (!zeroTimeout && now() > waitDl) { arenaReset(m); setErr("wait timed out after %gs (%lld polls)", waitDl - t0, polls); break; }
+            if (!r) { appendDialogToErr(c); break; }
+            if (!zeroTimeout && now() > waitDl) { arenaReset(m); setErr("wait timed out after %gs (%lld polls)", waitDl - t0, polls); appendDialogToErr(c); break; }
             if (jTruthy(jGet(r, "truthy"))) {
                 J *v = jGet(r, "value");
                 res = withTab(jSet(jNew(J_OBJ), "ok", jBool(true)), tab);
                 jSet(res, "polls", jInt(polls));
                 jSet(res, "waitedMs", jInt(msSince(t0)));
                 jSet(res, "value", v ? jCopy(v) : jNew(J_NULL));
+                attachDismissedDialogs(c, res);
                 break;
             }
             arenaReset(m);
-            if (zeroTimeout || now() >= waitDl) { setErr("wait timed out after %gs (%lld polls)", zeroTimeout ? 0.0 : (waitDl - t0), polls); break; }
+            if (zeroTimeout || now() >= waitDl) { setErr("wait timed out after %gs (%lld polls)", zeroTimeout ? 0.0 : (waitDl - t0), polls); appendDialogToErr(c); break; }
             nap(WAIT_POLL_SEC);
         }
         c->deadline = prevDl;
@@ -2186,22 +2273,23 @@ static J *execParallelTaskOnConn(const ParallelJob *job, int idx, const J *task,
                    (jStrictBool(task, "literalText") || jStrictBool(task, "literal")) ? "true" : "false",
                    jStrictBool(task, "strict") ? "true" : "false");
         } else if (!strcmp(op, "fill")) {
-            bufStr(&actJs, "(() => { const f = JSON.parse(window.__sctl.fill(");
+            bufStr(&actJs, "(() => { const ss = window.__sctl.safeStringify || JSON.stringify; const f = JSON.parse(window.__sctl.fill(");
             jDump(&actJs, jGet(task, "values"), -1);
             bufStr(&actJs, ", {}, ");
             J *chk = jGet(task, "checks");
             if (chk && chk->type == J_ARR) jDump(&actJs, chk, -1);
             else bufStr(&actJs, "[]");
-            bufFmt(&actJs, ", %s)); if (!f.ok) return JSON.stringify(f);", stepAllow ? "true" : "false");
+            bufFmt(&actJs, ", %s)); if (!f.ok) return ss(f);", stepAllow ? "true" : "false");
             J *clk = jGet(task, "click");
             if (clk && clk->type == J_STR && clk->n > 0) {
                 bool isCss = jStrictBool(task, "css") && strncmp(clk->s, "@e", 2);
+                bufStr(&actJs, " const uv = Object.values(f.filled || {}).some(x => x && x.verified === false) || Object.values(f.checked || {}).some(x => x && x.verified === false); if (uv) { f.ok = false; f.error = 'UNVERIFIED_ASYNC_CHECK'; return ss(f); }");
                 bufStr(&actJs, " const c = JSON.parse(window.__sctl.click(");
                 jsonString(&actJs, clk->s, clk->n);
-                bufFmt(&actJs, ", %s, %s, '', false, {})); f.click = c; if (!c.ok) { f.ok = false; if (c.blocked) f.blocked = true; if (c.reason) f.reason = c.reason; return JSON.stringify(f); }",
+                bufFmt(&actJs, ", %s, %s, '', false, {})); f.click = c; if (!c.ok) { f.ok = false; if (c.blocked) f.blocked = true; if (c.reason) f.reason = c.reason; return ss(f); }",
                        isCss ? "true" : "false", stepAllow ? "true" : "false");
             }
-            bufStr(&actJs, " return JSON.stringify(f); })()");
+            bufStr(&actJs, " return ss(f); })()");
         } else {
             bufStr(&actJs, "window.__sctl.runDomBatch(");
             jDump(&actJs, jGet(task, "steps"), -1);
@@ -2214,7 +2302,10 @@ static J *execParallelTaskOnConn(const ParallelJob *job, int idx, const J *task,
             res = execActionWithSettleOnConn(c, job->timeout, job->deadline, &actJs, wantSnap ? &snapJs : NULL, effSettle, taskWaitUntil, connOkOut);
             free(snapJs.p);
         } else {
+            clearDismissedDialogs(c);
+            ensurePageEnabledPipelined(c);
             res = pageJson(evalRuntimeOnConn(c, &actJs));
+            attachDismissedDialogs(c, res);
         }
         free(actJs.p);
         if (res && tab) withTab(res, tab);
@@ -2348,7 +2439,7 @@ static J *openUrlEx(const Client *cl, const char *url, bool wait, bool fast, con
     Buf path = {0};
     bufStr(&path, "/json/new?");
     for (const char *p = initUrl; *p; p++) {
-        if (isalnum((unsigned char)*p) || strchr(":/?&=%#+-_.~", *p)) bufAdd(&path, p, 1);
+        if (isalnum((unsigned char)*p) || strchr("-._~", *p)) bufAdd(&path, p, 1);
         else bufFmt(&path, "%%%02X", (unsigned char)*p);
     }
     J *info = httpJson(cl, "PUT", path.p, true);
@@ -2360,6 +2451,9 @@ static J *openUrlEx(const Client *cl, const char *url, bool wait, bool fast, con
     long long settleMs = 0;
     J *snap = NULL;
     char *snapErr = NULL;
+    int openDlgCount = 0;
+    char openDlgType[24] = "";
+    char openDlgMsg[256] = "";
     if (doWait && !jTruthy(ws)) {
         if (id && jTruthy(id)) setErr("Opened tab missing webSocketDebuggerUrl (opened tab id=%s url=%s)", jText(id), url);
         else setErr("Opened tab missing webSocketDebuggerUrl for %s", url);
@@ -2391,6 +2485,7 @@ static J *openUrlEx(const Client *cl, const char *url, bool wait, bool fast, con
             }
         }
         if (ok) {
+            if (!viaNavigate) ensurePageEnabledPipelined(&c);
             if (now() >= deadline) { setErr("Timed out waiting for page load: %s", url); ok = false; }
             else ok = waitLoaded(&c, url, NULL, deadline);
         }
@@ -2407,6 +2502,7 @@ static J *openUrlEx(const Client *cl, const char *url, bool wait, bool fast, con
             setErr("%s (opened tab id=%s url=%s)", prevErr, jText(id), url);
             free(prevErr);
         }
+        if (!ok) appendDialogToErr(&c);
         char *savedErr = (!ok && gErr) ? strdup(gErr) : NULL;
         if (now() < deadline) {
             removeSettleOnNewDoc(&c, settleScriptId);
@@ -2429,6 +2525,9 @@ static J *openUrlEx(const Client *cl, const char *url, bool wait, bool fast, con
             snap = pageJson(evalRuntimeOnConn(&c, snapCall));
             if (!snap) snapErr = strdup(gErr ? gErr : "Snapshot failed after open");
         }
+        openDlgCount = c.dismissedDialogs;
+        snprintf(openDlgType, sizeof openDlgType, "%s", c.lastDialogType);
+        snprintf(openDlgMsg, sizeof openDlgMsg, "%s", c.lastDialogMsg);
         connClose(&c);
         if (!ok) { free(snapErr); return NULL; }
         waited = msSince(t0);
@@ -2438,6 +2537,14 @@ static J *openUrlEx(const Client *cl, const char *url, bool wait, bool fast, con
     jSet(out, "url", viaNavigate ? jStr(url) : (got ? jCopy(got) : jStr(url)));
     if (fast) jSet(out, "fast", jBool(true));
     if (waitUntil != NULL) jSet(out, "verified", jBool(true));
+    if (openDlgCount > 0) {
+        J *dlg = jNew(J_OBJ);
+        jSet(dlg, "count", jInt(openDlgCount));
+        jSet(dlg, "type", jStr(openDlgType[0] ? openDlgType : "alert"));
+        jSet(dlg, "message", jStr(openDlgMsg));
+        jSet(dlg, "accepted", jBool(false));
+        jSet(out, "dialogDismissed", dlg);
+    }
     if (snapCall != NULL) {
         jSet(out, "settled", jBool(settled));
         jSet(out, "settleMs", jInt(settleMs));
@@ -2475,6 +2582,7 @@ static J *navigateOnConn(Conn *c, const J *tab, const char *url, bool wait, bool
     }
     c->deadline = deadline;
     connSetTimeout(c, rem0);
+    clearDismissedDialogs(c);
     if (doWait) {
         snprintf(navTok, sizeof navTok, "nt%u%u", arc4random(), arc4random());
         Buf markJs = {0};
@@ -2550,11 +2658,12 @@ static J *navigateOnConn(Conn *c, const J *tab, const char *url, bool wait, bool
     c->deadline = prevDl;
     if (connOk) connSetTimeout(c, defaultTimeout);
     if (connOkOut) *connOkOut = connOk;
-    if (!ok) { free(snapErr); return NULL; }
+    if (!ok) { appendDialogToErr(c); free(snapErr); return NULL; }
     J *out = withTab(jSet(jNew(J_OBJ), "ok", jBool(true)), tab);
     jSet(out, "url", jStr(url));
     if (fast) jSet(out, "fast", jBool(true));
     if (waitUntil != NULL) jSet(out, "verified", jBool(true));
+    attachDismissedDialogs(c, out);
     if (snapCall != NULL) {
         jSet(out, "settled", jBool(settled));
         jSet(out, "settleMs", jInt(settleMs));
@@ -2589,6 +2698,8 @@ static J *waitFor(const Client *cl, const char *target, const char *expr, double
     bool borrowed = false;
     J *tab = openTab(cl, target, &c, &borrowed);
     if (!tab) return NULL;
+    clearDismissedDialogs(&c);
+    ensurePageEnabledPipelined(&c);
     double t0 = now();
     double dl = t0 + timeout;
     double prevDl = c.deadline;
@@ -2615,12 +2726,14 @@ static J *waitFor(const Client *cl, const char *target, const char *expr, double
             J *v = jGet(res, "value");
             out = jSet(jSet(jNew(J_OBJ), "ok", jBool(true)), "polls", jInt(polls));
             jSet(jSet(out, "waitedMs", jInt(msSince(t0))), "value", v ? jCopy(v) : jNew(J_NULL));
+            attachDismissedDialogs(&c, out);
             break;
         }
         arenaReset(m);
         if (now() >= dl) { setErr("wait timed out after %gs (%lld polls): %s", timeout, polls, expr); break; }
         nap(WAIT_POLL_SEC);
     }
+    if (!out) appendDialogToErr(&c);
     c.deadline = prevDl;
     if (out) connSetTimeout(&c, cl->timeout);
     free(js.p);
@@ -2674,7 +2787,8 @@ static J *launchChrome(int port, bool headless, const char *profile, const char 
     const char *stDir = stateDir(sbuf);
     if (!stDir || !pidPath(port, pidFile)) return NULL;
     if (profile) snprintf(prof, sizeof prof, "%s", profile);
-    else snprintf(prof, sizeof prof, "%s/chrome-profile", stDir);
+    else if (port == 9222) snprintf(prof, sizeof prof, "%s/chrome-profile", stDir);
+    else snprintf(prof, sizeof prof, "%s/chrome-profile-%d", stDir, port);
     if (!makeDirs(stDir) || !makeDirs(prof)) return NULL;
     chmod(prof, 0700);
     snprintf(portArg, sizeof portArg, "--remote-debugging-port=%d", port);
@@ -2927,6 +3041,52 @@ static int showCompactSnap(const J *snap, const char *prefix) {
     return printJson(snap);
 }
 
+static bool mapHasUnverified(const J *obj) {
+    if (!obj || obj->type != J_OBJ) return false;
+    for (J *e = obj->first; e; e = e->next) {
+        if (e->type == J_OBJ) {
+            J *v = jGet(e, "verified");
+            if (v && v->type == J_FALSE) return true;
+        }
+    }
+    return false;
+}
+
+static bool receiptHasUnverified(const J *arr) {
+    if (!arr || arr->type != J_ARR) return false;
+    for (J *st = arr->first; st; st = st->next) {
+        if (st->type == J_OBJ && (mapHasUnverified(jGet(st, "filled")) || mapHasUnverified(jGet(st, "checked")))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int showCompactActionSnap(const J *out, const char *lead) {
+    Buf pfx = {0};
+    if (lead && *lead) bufStr(&pfx, lead);
+    if (!jTruthy(jGet(out, "settled"))) {
+        if (pfx.n > 0) bufStr(&pfx, " ");
+        bufStr(&pfx, "[unsettled]");
+    }
+    if (mapHasUnverified(jGet(out, "filled")) || mapHasUnverified(jGet(out, "checked")) ||
+        receiptHasUnverified(jGet(out, "receipt"))) {
+        if (pfx.n > 0) bufStr(&pfx, " ");
+        bufStr(&pfx, "[unverified-async-check]");
+    }
+    J *dlg = jGet(out, "dialogDismissed");
+    if (dlg && dlg->type == J_OBJ) {
+        if (pfx.n > 0) bufStr(&pfx, " ");
+        bufFmt(&pfx, "[dialog-dismissed:%s", jText(jGet(dlg, "type")));
+        const char *dm = jText(jGet(dlg, "message"));
+        if (dm && *dm) { bufStr(&pfx, " "); jsonString(&pfx, dm, strlen(dm)); }
+        bufStr(&pfx, "]");
+    }
+    int rc = showCompactSnap(jGet(out, "snapshot"), pfx.n ? pfx.p : NULL);
+    free(pfx.p);
+    return rc;
+}
+
 static int cmdTabs(const Client *cl, const Args *a) {
     bool urls = flag(a, "--urls");
     J *tabs = listTabs(cl, a->npos ? a->pos[0] : "");
@@ -2964,6 +3124,7 @@ static int cmdEval(const Client *cl, const Args *a) {
     Conn c;
     bool borrowed = false;
     J *tab = openTab(cl, a->pos[0], &c, &borrowed);
+    if (tab) ensurePageEnabledPipelined(&c);
     J *v = tab ? evalJs(&c, js.p, js.n) : NULL;
     releaseTabConn(tab, &c, borrowed, v != NULL);
     free(js.p);
@@ -3380,7 +3541,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         long long max = 0, refs = 0;
         if (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs)) return fail();
         buildSnapshotExpr(&js, interactive, diff, compact, maxStr, max, refsStr, refs);
-        J *tab = NULL, *out = runtimeCall(cl, target, &js, compact ? NULL : &tab);
+        J *tab = NULL, *out = runtimeCallEx(cl, target, &js, compact ? NULL : &tab, false);
         free(js.p);
         if (out && compact) return showCompactSnap(out, NULL);
         return show(withTab(out, tab));
@@ -3406,10 +3567,9 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (!out) return fail();
         if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
         if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
-            Buf pfx = {0}; bufStr(&pfx, "clicked:"); bufStr(&pfx, jText(jGet(out, "clicked")));
-            if (!jTruthy(jGet(out, "settled"))) bufStr(&pfx, " [unsettled]");
-            int rc = showCompactSnap(jGet(out, "snapshot"), pfx.p);
-            free(pfx.p);
+            Buf lead = {0}; bufStr(&lead, "clicked:"); bufStr(&lead, jText(jGet(out, "clicked")));
+            int rc = showCompactActionSnap(out, lead.p);
+            free(lead.p);
             return rc;
         }
         return showOk(out);
@@ -3425,13 +3585,15 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         J *parsedBatch = jParse(batchRaw.p, batchRaw.n);
         free(batchRaw.p);
         if (!parsedBatch) return fail();
+        if (parsedBatch->type != J_ARR) {
+            setErr("batch payload must be a JSON array");
+            return usageFail();
+        }
         bool hasDataStep = false;
-        if (parsedBatch->type == J_ARR) {
-            for (J *st = parsedBatch->first; st; st = st->next) {
-                if (jEq(jGet(st, "op"), "snapshot") || jEq(jGet(st, "op"), "read")) {
-                    hasDataStep = true;
-                    break;
-                }
+        for (J *st = parsedBatch->first; st; st = st->next) {
+            if (jEq(jGet(st, "op"), "snapshot") || jEq(jGet(st, "op"), "read")) {
+                hasDataStep = true;
+                break;
             }
         }
         bufStr(&js, "window.__sctl.runDomBatch(");
@@ -3452,7 +3614,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
         // C24: keep JSON steps when batch contains data-producing steps (read/eval/net/snapshot) so step data is never silently dropped.
         if (wantSnap && compact && !hasDataStep && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
-            return showCompactSnap(jGet(out, "snapshot"), jTruthy(jGet(out, "settled")) ? NULL : "[unsettled]");
+            return showCompactActionSnap(out, NULL);
         }
         return showOk(out);
     }
@@ -3460,15 +3622,16 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (a.npos < 2) return usageErr("fill <target> <json|->");
         long long max = 0, refs = 0;
         if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
-        bufStr(&js, "(() => { const f = JSON.parse(window.__sctl.fill(");
+        bufStr(&js, "(() => { const ss = window.__sctl.safeStringify || JSON.stringify; const f = JSON.parse(window.__sctl.fill(");
         if (!addUserJson(&js, a.pos[1])) { free(js.p); return fail(); }
-        bufFmt(&js, ", {}, [], %s)); if (!f.ok) return JSON.stringify(f);", boolText(flag(&a, "--allow-submit")));
+        bufFmt(&js, ", {}, [], %s)); if (!f.ok) return ss(f);", boolText(flag(&a, "--allow-submit")));
         if (clickStr && *clickStr) {
+            bufStr(&js, " const uv = Object.values(f.filled || {}).some(x => x && x.verified === false) || Object.values(f.checked || {}).some(x => x && x.verified === false); if (uv) { f.ok = false; f.error = 'UNVERIFIED_ASYNC_CHECK'; return ss(f); }");
             bufStr(&js, " const c = JSON.parse(window.__sctl.click("); addStr(&js, clickStr);
-            bufFmt(&js, ", %s, %s, '', false, {})); f.click = c; if (!c.ok) { f.ok = false; if (c.blocked) f.blocked = true; if (c.reason) f.reason = c.reason; return JSON.stringify(f); }",
+            bufFmt(&js, ", %s, %s, '', false, {})); f.click = c; if (!c.ok) { f.ok = false; if (c.blocked) f.blocked = true; if (c.reason) f.reason = c.reason; return ss(f); }",
                    boolText(flag(&a, "--css") && strncmp(clickStr, "@e", 2)), boolText(flag(&a, "--allow-submit")));
         }
-        bufStr(&js, " return JSON.stringify(f); })()");
+        bufStr(&js, " return ss(f); })()");
         J *out = NULL;
         if (wantSnap || waitUntilStr) {
             Buf snapJs = {0};
@@ -3482,7 +3645,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (!out) return fail();
         if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
         if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
-            return showCompactSnap(jGet(out, "snapshot"), jTruthy(jGet(out, "settled")) ? NULL : "[unsettled]");
+            return showCompactActionSnap(out, NULL);
         }
         return show(out);
     }
@@ -3514,7 +3677,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         J *out = openUrl(cl, a.pos[0], flag(&a, "--wait") || wantSnap || fast || waitUntilStr != NULL, fast, wantSnap ? &snapJs : NULL, settleMode, waitUntilStr, cmdTimeout);
         free(snapJs.p);
         if (out && wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
-            return showCompactSnap(jGet(out, "snapshot"), jTruthy(jGet(out, "settled")) ? NULL : "[unsettled]");
+            return showCompactActionSnap(out, NULL);
         }
         return show(out);
     }
@@ -3527,7 +3690,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         J *out = navigate(cl, target, a.pos[1], flag(&a, "--wait") || wantSnap || fast || waitUntilStr != NULL, fast, wantSnap ? &snapJs : NULL, settleMode, waitUntilStr, cmdTimeout);
         free(snapJs.p);
         if (out && wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
-            return showCompactSnap(jGet(out, "snapshot"), jTruthy(jGet(out, "settled")) ? NULL : "[unsettled]");
+            return showCompactActionSnap(out, NULL);
         }
         return show(out);
     }
@@ -3632,9 +3795,15 @@ static int runPipe(int port) {
 
 int main(int argc, char **argv) {
     const char *portText = getenv("CHROME_CDP_PORT");
+    bool explicitPort = false;
     long long port = 9222;
     int i = 1;
-    if (argc >= 3 && !strcmp(argv[1], "--port")) { portText = argv[2]; i = 3; }
+    if (argc >= 2 && !strcmp(argv[1], "--port")) {
+        if (argc < 3) { setErr("--port requires a value"); return usageFail(); }
+        portText = argv[2];
+        explicitPort = true;
+        i = 3;
+    }
     if (i >= argc || !strcmp(argv[i], "-h") || !strcmp(argv[i], "--help") || !strcmp(argv[i], "help")) {
         printUsage();
         return 0;
@@ -3650,8 +3819,8 @@ int main(int argc, char **argv) {
         J *v = jSet(jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(true)), "tool", jStr("chrome-ctl")), "version", jStr(MAC_USE_VERSION)), "backend", jStr("cdp"));
         return printJson(v);
     }
-    if (portText && *portText && (!parseInt(portText, &port) || port < 1 || port > 65535)) {
-        setErr("Port must be 1 to 65535, got \"%s\"", portText);
+    if ((explicitPort && (!portText || !*portText)) || (portText && *portText && (!parseInt(portText, &port) || port < 1 || port > 65535))) {
+        setErr("Port must be 1 to 65535, got \"%s\"", portText ? portText : "");
         return fail();
     }
     if (!strcmp(argv[i], "pipe")) {

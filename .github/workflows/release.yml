@@ -44,6 +44,11 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             IS_PRERELEASE="true"
           fi
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ "$FILE_VERSION" != "$VERSION" ]]; then
+            echo "Release tag $TAG does not match VERSION file ($FILE_VERSION)" >&2
+            exit 1
+          fi
           TARBALL="mac-use-${TAG}.tar.gz"
           git archive --format=tar.gz --prefix="mac-use-${VERSION}/" "$GITHUB_SHA" -o "$TARBALL"
           SHA256="$(shasum -a 256 "$TARBALL" | awk '{print $1}')"

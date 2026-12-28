@@ -58,6 +58,7 @@ static NSString *gSocketPath = nil;
 static double gStartedAt = 0;
 static double gLastActivity = 0;
 static long gInFlight = 0;
+static long gActiveOsTx = 0;
 static BOOL gShouldExit = NO;
 static int gStopPipe[2] = {-1, -1};
 static _Atomic long gRequests = 0;
@@ -194,6 +195,15 @@ static NSString *jsonStringLiteral(NSString *s) {
     if (!d || d.length < 2) return @"\"\"";
     NSString *arr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
     return [arr substringWithRange:NSMakeRange(1, arr.length - 2)];
+}
+
+// Shared between standalone `navigate` and `batch navigate` (C12/N5): classify same origin+pathname+search
+// with any non-empty target hash (including identical #hash) as 'same' so no reload wait hangs.
+static NSString *buildNavTokenClassifyJS(NSString *navTok, NSString *url) {
+    return [NSString stringWithFormat:
+        @"(()=>{window.__sctlNavTok=%@;try{const a=new URL(location.href),b=new URL(%@,location.href);"
+        @"return (a.origin===b.origin&&a.pathname===b.pathname&&a.search===b.search&&b.hash!=='')?'same':'new';}catch(e){return 'new';}})()",
+        jsonStringLiteral(navTok), jsonStringLiteral(url)];
 }
 
 static id jsonParse(NSString *s) {
@@ -572,26 +582,64 @@ static int parseIndexReply(const AppleEvent *reply) {
     return (int)idx;
 }
 
-static int aeGetCurrentTabIndexForWindowLocked(int winIdx) {
+static int aeGetCurrentTabIndexForWindowLockedWithTimeout(int winIdx, double timeoutSec) {
     pid_t pid = lookupSafariPidLocked();
-    if (pid <= 0) return -1;
+    if (pid <= 0 || winIdx <= 0 || timeoutSec <= 0) return -1;
     AppleEvent evt, reply;
     AEInitializeDesc(&reply);
     buildCurrentTabIndexEventForWindow(pid, winIdx, &evt);
-    OSStatus err = AESendMessage(&evt, &reply, kAEWaitReply | kAENeverInteract, 300);
+    SInt32 ticks = (SInt32)MAX(1, llround(MIN(5.0, timeoutSec) * 60.0));
+    OSStatus err = AESendMessage(&evt, &reply, kAEWaitReply | kAENeverInteract, ticks);
     AEDisposeDesc(&evt);
     int idx = (err == noErr) ? parseIndexReply(&reply) : -1;
     AEDisposeDesc(&reply);
     return idx;
 }
 
+static int aeGetCurrentTabIndexForWindowLocked(int winIdx) {
+    return aeGetCurrentTabIndexForWindowLockedWithTimeout(winIdx, 5.0);
+}
+
 static int aeGetCurrentTabIndexLocked(void) {
     return aeGetCurrentTabIndexForWindowLocked(1);
 }
 
-static uint32_t aeGetWindowIdLocked(int winIdx) {
+static int aeGetTabCountForWindowLockedWithTimeout(int winIdx, double timeoutSec) {
     pid_t pid = lookupSafariPidLocked();
-    if (pid <= 0 || winIdx <= 0) return 0;
+    if (pid <= 0 || winIdx <= 0 || timeoutSec <= 0) return -1;
+    AEAddressDesc addr;
+    AEInitializeDesc(&addr);
+    if (AECreateDesc(typeKernelProcessID, &pid, sizeof(pid), &addr) != noErr) return -1;
+    AppleEvent evt, reply;
+    AEInitializeDesc(&evt); AEInitializeDesc(&reply);
+    AEDesc nullDesc, wDesc, winSpec;
+    AEInitializeDesc(&nullDesc); AEInitializeDesc(&wDesc); AEInitializeDesc(&winSpec);
+    SInt32 w = winIdx;
+    DescType cls = 'bTab';
+    OSStatus bErr = AECreateAppleEvent(kAECoreSuite, kAECountElements, &addr, kAutoGenerateReturnID, kAnyTransactionID, &evt);
+    AEDisposeDesc(&addr);
+    if (bErr == noErr) bErr = AECreateDesc(typeNull, NULL, 0, &nullDesc);
+    if (bErr == noErr) bErr = AECreateDesc(typeSInt32, &w, sizeof(w), &wDesc);
+    if (bErr == noErr) bErr = CreateObjSpecifier(cWindow, &nullDesc, formAbsolutePosition, &wDesc, false, &winSpec);
+    if (bErr == noErr) bErr = AEPutParamDesc(&evt, keyDirectObject, &winSpec);
+    if (bErr == noErr) bErr = AEPutParamPtr(&evt, keyAEObjectClass, typeType, &cls, sizeof(cls));
+    AEDisposeDesc(&nullDesc); AEDisposeDesc(&wDesc); AEDisposeDesc(&winSpec);
+    SInt32 ticks = (SInt32)MAX(1, llround(MIN(5.0, timeoutSec) * 60.0));
+    OSStatus err = (bErr == noErr) ? AESendMessage(&evt, &reply, kAEWaitReply | kAENeverInteract, ticks) : bErr;
+    AEDisposeDesc(&evt);
+    SInt32 cnt = -1;
+    if (err == noErr) {
+        if (AEGetParamPtr(&reply, keyDirectObject, typeSInt32, NULL, &cnt, sizeof(cnt), NULL) != noErr) {
+            cnt = -1;
+        }
+    }
+    AEDisposeDesc(&reply);
+    return (int)cnt;
+}
+
+static uint32_t aeGetWindowIdLockedWithTimeout(int winIdx, double timeoutSec) {
+    pid_t pid = lookupSafariPidLocked();
+    if (pid <= 0 || winIdx <= 0 || timeoutSec <= 0) return 0;
     AEAddressDesc addr;
     AEInitializeDesc(&addr);
     if (AECreateDesc(typeKernelProcessID, &pid, sizeof(pid), &addr) != noErr) return 0;
@@ -612,7 +660,8 @@ static uint32_t aeGetWindowIdLocked(int winIdx) {
     if (bErr == noErr) bErr = AEPutParamDesc(&evt, keyDirectObject, &idSpec);
     AEDisposeDesc(&nullDesc); AEDisposeDesc(&wDesc); AEDisposeDesc(&winSpec);
     AEDisposeDesc(&idDesc); AEDisposeDesc(&idSpec);
-    OSStatus err = (bErr == noErr) ? AESendMessage(&evt, &reply, kAEWaitReply | kAENeverInteract, 300) : bErr;
+    SInt32 ticks = (SInt32)MAX(1, llround(MIN(5.0, timeoutSec) * 60.0));
+    OSStatus err = (bErr == noErr) ? AESendMessage(&evt, &reply, kAEWaitReply | kAENeverInteract, ticks) : bErr;
     AEDisposeDesc(&evt);
     SInt32 wid = 0;
     if (err == noErr) {
@@ -622,6 +671,69 @@ static uint32_t aeGetWindowIdLocked(int winIdx) {
     }
     AEDisposeDesc(&reply);
     return wid > 0 ? (uint32_t)wid : 0;
+}
+
+static uint32_t aeGetWindowIdLocked(int winIdx) {
+    return aeGetWindowIdLockedWithTimeout(winIdx, 5.0);
+}
+
+static int aeFindWindowIndexByIdLockedWithTimeout(uint32_t expectedWid, double timeoutSec) {
+    pid_t pid = lookupSafariPidLocked();
+    if (pid <= 0 || expectedWid == 0 || timeoutSec <= 0) return 0;
+    AEAddressDesc addr;
+    AEInitializeDesc(&addr);
+    if (AECreateDesc(typeKernelProcessID, &pid, sizeof(pid), &addr) != noErr) return 0;
+    AppleEvent evt, reply;
+    AEInitializeDesc(&evt); AEInitializeDesc(&reply);
+    AEDesc nullDesc, allDesc, winsSpec, idDesc, idSpec;
+    AEInitializeDesc(&nullDesc); AEInitializeDesc(&allDesc); AEInitializeDesc(&winsSpec);
+    AEInitializeDesc(&idDesc); AEInitializeDesc(&idSpec);
+    DescType allOrd = kAEAll;
+    DescType pId = 'ID  ';
+    OSStatus bErr = AECreateAppleEvent(kAECoreSuite, kAEGetData, &addr, kAutoGenerateReturnID, kAnyTransactionID, &evt);
+    AEDisposeDesc(&addr);
+    if (bErr == noErr) bErr = AECreateDesc(typeNull, NULL, 0, &nullDesc);
+    if (bErr == noErr) bErr = AECreateDesc(typeAbsoluteOrdinal, &allOrd, sizeof(allOrd), &allDesc);
+    if (bErr == noErr) bErr = CreateObjSpecifier(cWindow, &nullDesc, formAbsolutePosition, &allDesc, false, &winsSpec);
+    if (bErr == noErr) bErr = AECreateDesc(typeType, &pId, sizeof(pId), &idDesc);
+    if (bErr == noErr) bErr = CreateObjSpecifier(typeProperty, &winsSpec, formPropertyID, &idDesc, false, &idSpec);
+    if (bErr == noErr) bErr = AEPutParamDesc(&evt, keyDirectObject, &idSpec);
+    AEDisposeDesc(&nullDesc); AEDisposeDesc(&allDesc); AEDisposeDesc(&winsSpec);
+    AEDisposeDesc(&idDesc); AEDisposeDesc(&idSpec);
+    SInt32 ticks = (SInt32)MAX(1, llround(MIN(5.0, timeoutSec) * 60.0));
+    OSStatus err = (bErr == noErr) ? AESendMessage(&evt, &reply, kAEWaitReply | kAENeverInteract, ticks) : bErr;
+    AEDisposeDesc(&evt);
+    int foundIdx = 0;
+    if (err == noErr) {
+        AEDesc res;
+        AEInitializeDesc(&res);
+        if (AEGetParamDesc(&reply, keyDirectObject, typeWildCard, &res) == noErr) {
+            if (res.descriptorType == typeAEList) {
+                long cnt = 0;
+                if (AECountItems(&res, &cnt) == noErr) {
+                    for (long i = 1; i <= cnt; i++) {
+                        SInt32 wid = 0;
+                        if (AEGetNthPtr(&res, i, typeSInt32, NULL, NULL, &wid, sizeof(wid), NULL) == noErr && wid > 0 && (uint32_t)wid == expectedWid) {
+                            foundIdx = (int)i;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                SInt32 wid = 0;
+                if (AEGetParamPtr(&reply, keyDirectObject, typeSInt32, NULL, &wid, sizeof(wid), NULL) == noErr && wid > 0 && (uint32_t)wid == expectedWid) {
+                    foundIdx = 1;
+                }
+            }
+            AEDisposeDesc(&res);
+        }
+    }
+    AEDisposeDesc(&reply);
+    return foundIdx;
+}
+
+static int aeFindWindowIndexByIdLocked(uint32_t expectedWid) {
+    return aeFindWindowIndexByIdLockedWithTimeout(expectedWid, 5.0);
 }
 
 // MARK: - Pipelined AppleEvents
@@ -1132,8 +1244,14 @@ static void clearRuntimeLoadedForTab(int w, int t) {
     [gStateLock unlock];
 }
 
-static int resolveActiveTabIndexCached(NSString *observedUrl) {
-    if (observedUrl.length > 0) {
+static int resolveActiveTabIndexCachedDeadline(NSString *observedUrl, int winIdx, double absDeadline, BOOL *outTimedOut) {
+    if (outTimedOut) *outTimedOut = NO;
+    // G4: Check deadline BEFORE cache lookup AND after queue dispatch so expired batches always return BATCH_TIMEOUT.
+    if (absDeadline - nowMono() <= 0) {
+        if (outTimedOut) *outTimedOut = YES;
+        return 1;
+    }
+    if (winIdx == 1 && observedUrl.length > 0) {
         [gStateLock lock];
         BOOL fresh = (gActiveTabIdx > 0 && gActiveTabUrl.length > 0 &&
                       [gActiveTabUrl isEqualToString:observedUrl] &&
@@ -1143,9 +1261,19 @@ static int resolveActiveTabIndexCached(NSString *observedUrl) {
         if (fresh) return cachedIdx;
     }
     __block int idx = -1;
-    dispatch_sync(gAEQueue, ^{ idx = aeGetCurrentTabIndexLocked(); });
+    __block BOOL expired = NO;
+    dispatch_sync(gAEQueue, ^{
+        double qRem = absDeadline - nowMono();
+        if (qRem <= 0) { expired = YES; return; }
+        idx = aeGetCurrentTabIndexForWindowLockedWithTimeout(winIdx > 0 ? winIdx : 1, qRem);
+        if (nowMono() >= absDeadline) expired = YES;
+    });
+    if (expired || nowMono() >= absDeadline) {
+        if (outTimedOut) *outTimedOut = YES;
+        return 1;
+    }
     if (idx <= 0) return 1;
-    if (observedUrl.length > 0) {
+    if (winIdx == 1 && observedUrl.length > 0) {
         [gStateLock lock];
         gActiveTabIdx = idx;
         gActiveTabUrl = [observedUrl copy];
@@ -1153,6 +1281,10 @@ static int resolveActiveTabIndexCached(NSString *observedUrl) {
         [gStateLock unlock];
     }
     return idx;
+}
+
+static int resolveActiveTabIndexCached(NSString *observedUrl) {
+    return resolveActiveTabIndexCachedDeadline(observedUrl, 1, nowMono() + 5.0, NULL);
 }
 
 static NSArray<NSDictionary *> *listTabsSync(NSString *needle, NSString **errOut) {
@@ -1215,10 +1347,10 @@ static BOOL parseFixedTarget(NSString *target, TabTarget *out) {
         NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
         if ([ws rangeOfCharacterFromSet:nonDigits].location == NSNotFound &&
             [ts rangeOfCharacterFromSet:nonDigits].location == NSNotFound) {
-            out->win = ws.intValue;
-            out->tab = ts.intValue;
+            out->win = (ws.length <= 6) ? ws.intValue : 0;
+            out->tab = (ts.length <= 6) ? ts.intValue : 0;
             out->isNeedle = NO;
-            out->valid = (out->win >= 1 && out->tab >= 1);
+            out->valid = (ws.length <= 6 && ts.length <= 6 && out->win >= 1 && out->tab >= 1);
             return out->valid;
         }
     }
@@ -1227,6 +1359,14 @@ static BOOL parseFixedTarget(NSString *target, TabTarget *out) {
     out->isNeedle = YES;
     out->valid = NO;
     return NO;
+}
+
+static BOOL isInvalidFixedTarget(const TabTarget *tt) {
+    return !tt->valid && !tt->isNeedle;
+}
+
+static NSString *invalidFixedTargetError(NSString *target) {
+    return [NSString stringWithFormat:@"Invalid window:tab target '%@' (window and tab indices must be >= 1).", target ?: @""];
 }
 
 // Fast needle resolution: checks URLs first (1 AE!) and fetches titles ONLY if no URL matched!
@@ -1400,6 +1540,11 @@ static BOOL resolveTargetVerifiedDeadlineEx(NSString *target, double absDeadline
         if (outMatchType) *outMatchType = nil;
         return YES;
     }
+    if (isInvalidFixedTarget(&tt)) {
+        if (errOut) *errOut = invalidFixedTargetError(target);
+        if (errCode) *errCode = 1;
+        return NO;
+    }
     NSString *url = nil, *mType = nil;
     if (resolveNeedleSyncDeadline(target, absDeadline, outWin, outTab, &url, nil, &mType, errOut)) {
         if (outExpectedUrl) *outExpectedUrl = url;
@@ -1518,6 +1663,11 @@ static NSString *evalRawTarget(NSString *target, NSString *userJs, BOOL activate
         if (outTab) *outTab = tt.tab;
         return aeRunJSOnTabSync(tt.win, tt.tab, userJs, activate, timeoutSec, errOut, errCode);
     }
+    if (isInvalidFixedTarget(&tt)) {
+        if (errOut) *errOut = invalidFixedTargetError(target);
+        if (errCode) *errCode = 1;
+        return nil;
+    }
 
     double absDeadline = nowMono() + (timeoutSec > 0 ? timeoutSec : 15.0);
     NSString *needle = target.lowercaseString;
@@ -1596,7 +1746,9 @@ static NSString *evalRawTarget(NSString *target, NSString *userJs, BOOL activate
 }
 
 // Speculative 1-AE runtime call (window.__sctl.<callExpr>) with 1-AE cold boot, content-hashed hot-upgrade (M9), and unique sentinels (M3).
-static NSString *evalRuntimeTarget(NSString *target, NSString *callExpr, BOOL activate, BOOL isMutating, double timeoutSec, int *outWin, int *outTab, NSString **errOut, int *errCode) {
+static NSString *evalRuntimeTargetEx(NSString *target, NSString *callExpr, BOOL activate, BOOL isMutating, double timeoutSec, int *outWin, int *outTab, NSString **outResolvedUrl, NSString **outMatchType, NSString **errOut, int *errCode) {
+    if (outResolvedUrl) *outResolvedUrl = nil;
+    if (outMatchType) *outMatchType = nil;
     if (!target || target.length == 0) {
         if (errOut) *errOut = @"Empty tab target is not allowed.";
         if (errCode) *errCode = 1;
@@ -1605,6 +1757,11 @@ static NSString *evalRuntimeTarget(NSString *target, NSString *callExpr, BOOL ac
     double absDeadline = nowMono() + (timeoutSec > 0 ? timeoutSec : 15.0);
     TabTarget tt;
     BOOL isFixed = parseFixedTarget(target, &tt);
+    if (!isFixed && isInvalidFixedTarget(&tt)) {
+        if (errOut) *errOut = invalidFixedTargetError(target);
+        if (errCode) *errCode = 1;
+        return nil;
+    }
     int w = tt.win, t = tt.tab;
     NSString *needle = isFixed ? nil : target.lowercaseString;
     NSString *matchType = @"url";
@@ -1651,6 +1808,8 @@ static NSString *evalRuntimeTarget(NSString *target, NSString *callExpr, BOOL ac
                 [gStateLock unlock];
                 if (outWin) *outWin = cw;
                 if (outTab) *outTab = ct;
+                if (outResolvedUrl) *outResolvedUrl = cUrl;
+                if (outMatchType) *outMatchType = cType;
                 if (likelyLoaded && [res isEqualToString:initTok]) {
                     double remBoot = absDeadline - nowMono();
                     if (remBoot <= 0) { if (errOut) *errOut = @"Deadline exceeded before runtime injection."; if (errCode) *errCode = 2; return nil; }
@@ -1698,6 +1857,8 @@ static NSString *evalRuntimeTarget(NSString *target, NSString *callExpr, BOOL ac
 
     if (outWin) *outWin = w;
     if (outTab) *outTab = t;
+    if (outResolvedUrl) *outResolvedUrl = expectedUrl;
+    if (outMatchType) *outMatchType = matchType;
 
     NSString *missTok = uniqueSentinel(@"TAB_MISS");
     NSString *initTok = uniqueSentinel(@"NEED_INIT");
@@ -1751,6 +1912,10 @@ static NSString *evalRuntimeTarget(NSString *target, NSString *callExpr, BOOL ac
         atomic_fetch_add(&gRuntimeHits, 1);
     }
     return res;
+}
+
+static NSString *evalRuntimeTarget(NSString *target, NSString *callExpr, BOOL activate, BOOL isMutating, double timeoutSec, int *outWin, int *outTab, NSString **errOut, int *errCode) {
+    return evalRuntimeTargetEx(target, callExpr, activate, isMutating, timeoutSec, outWin, outTab, NULL, NULL, errOut, errCode);
 }
 
 static NSString *evalRuntimeOnVerifiedTabEx(int w, int t, NSString *verifyExpr, NSString *callExpr, BOOL activate, double timeoutSec, NSString **errOut, int *errCode, BOOL *outTabShifted) {
@@ -2087,21 +2252,54 @@ static NSDictionary *waitExprOnTabDeadlineEx(
     );
 }
 
-static NSDictionary *waitExprOnTabDeadline(int w, int t, NSString *verifyExpr, NSString *expr, double absDeadline, double explicitIntervalSec) {
-    return waitExprOnTabDeadlineEx(w, t, verifyExpr, nil, nil, nil, expr, absDeadline, explicitIntervalSec, nil, nil);
+static NSInteger parallelReadMaxChars(NSDictionary *t) {
+    id rawMax = t[@"max"] ?: t[@"maxText"];
+    return isStrictJsonNumber(rawMax) ? [(NSNumber *)rawMax integerValue] : 12000;
 }
 
-static BOOL checkExprOnceOnTab(int w, int t, NSString *verifyExpr, NSString *expr, double timeoutSec) {
-    NSString *missTok = uniqueSentinel(@"TAB_MISS");
-    NSString *inner = [NSString stringWithFormat:@"(() => { const v = (%@); return JSON.stringify({ truthy: Boolean(v) }); })()", expr];
-    NSString *wrapped = (verifyExpr.length > 0)
-        ? [NSString stringWithFormat:@"!(%@)?%@:(%@)", verifyExpr, jsonStringLiteral(missTok), inner]
-        : inner;
-    if (timeoutSec <= 0) return NO;
-    NSString *raw = aeRunJSOnTabSync(w, t, wrapped, NO, MIN(5.0, timeoutSec), nil, nil);
-    if (!raw || (verifyExpr.length > 0 && [raw isEqualToString:missTok])) return NO;
-    NSDictionary *p = jsonParse(raw);
-    return [p isKindOfClass:[NSDictionary class]] && [p[@"truthy"] boolValue];
+// C9 + G3: Pure classifier for sibling-tab docId probe replies (unit-tested in _test-wait-nav).
+// The original tab ran JS (it had window.__sctlDocId), so Safari's errAEEventNotHandled (-1708) on non-scriptable
+// tabs (Start Page / PDF) is a verified no-match; all transport errors, timeouts (-1712), missing/illegal tabs
+// (-1728/-1719), other AE errors, empty/missing direct objects, or matching docIds fail closed (return YES).
+static BOOL classifyDocIdProbeReply(OSStatus sendErr, BOOL hasReplyErr, SInt32 replyErr, NSString *replyText, NSString *expectedDocId, NSString *noneTok) {
+    if (sendErr != noErr) return YES;
+    if (hasReplyErr && replyErr != 0) {
+        if (replyErr == errAEEventNotHandled) return NO;
+        return YES;
+    }
+    if (replyText.length == 0) return YES;
+    if ([replyText isEqualToString:noneTok]) return NO;
+    if ([replyText isEqualToString:expectedDocId]) return YES;
+    return NO;
+}
+
+// G8 + C30 + N-R5-2 + G3 + C9: Pipeline-check whether `docId` still lives on another tab index in window `w`
+// (detects tab reorder or earlier-tab insertion). Uses classifyDocIdProbeReply to fail closed on uncertain/error replies
+// while treating Safari's non-scriptable Start Page/PDF (-1708) as a verified no-match.
+static BOOL aeDocIdExistsInOtherTab(int w, int skipTab, int tabCount, NSString *docId, double timeoutSec) {
+    if (w <= 0 || tabCount <= 0 || docId.length == 0) return YES;
+    if (tabCount == 1) return NO;
+    if (timeoutSec <= 0) return YES;
+    NSMutableArray<NSNumber *> *others = [NSMutableArray arrayWithCapacity:(NSUInteger)tabCount];
+    for (int k = 1; k <= tabCount; k++) {
+        if (k != skipTab) [others addObject:@(k)];
+    }
+    if (others.count == 0) return NO;
+    __block BOOL foundOrUncertain = NO;
+    NSString *noneTok = uniqueSentinel(@"NODOC");
+    NSString *probeJs = [NSString stringWithFormat:@"(typeof window.__sctlDocId==='string'&&window.__sctlDocId?window.__sctlDocId:%@)", jsonStringLiteral(noneTok)];
+    aePipeline(others.count, MIN(5.0, timeoutSec), ^OSStatus(NSUInteger idx, pid_t pid, AppleEvent *evt) {
+        return buildTabJSEvent(pid, w, others[idx].intValue, probeJs, evt);
+    }, ^(NSUInteger idx, const AppleEvent *reply, OSStatus err) {
+        (void)idx;
+        SInt32 replyErr = 0;
+        BOOL hasReplyErr = (err == noErr && AEGetParamPtr(reply, keyErrorNumber, typeSInt32, NULL, &replyErr, sizeof(replyErr), NULL) == noErr);
+        NSString *txt = (err == noErr && (!hasReplyErr || replyErr == 0)) ? parseTextReply(reply) : @"";
+        if (classifyDocIdProbeReply(err, hasReplyErr, replyErr, txt, docId, noneTok)) {
+            foundOrUncertain = YES;
+        }
+    });
+    return foundOrUncertain;
 }
 
 // M1 + M3 + M4 + H3: First select attempt uses callDeadline (so waitMs:0 still runs once!),
@@ -2110,7 +2308,9 @@ static NSString *settleEnsureArmJS(void);
 
 // async pickOption retries use pollDeadline and pass per-invocation comboToken, ONLY retrying on pending:true.
 // armSettleMode: 0 = none, 1 = fresh settleArmJS, 2 = reuse active settle tracking (settleEnsureArmJS).
-static NSDictionary *runSelectOnTab(int w, int t, NSString *verifyExpr, NSString *control, BOOL isCss, NSString *val, BOOL activate, BOOL allowSubmit, int armSettleMode, double callDeadline, double pollDeadline, NSString **errOut, int *errCode) {
+// outInitialTabShifted (C24/G31/N-R4-1) is set ONLY when the first verified call misses BEFORE window.__sctl.select mutates DOM.
+static NSDictionary *runSelectOnTabEx(int w, int t, NSString *verifyExpr, NSString *control, BOOL isCss, NSString *val, BOOL activate, BOOL allowSubmit, int armSettleMode, double callDeadline, double pollDeadline, NSString **errOut, int *errCode, BOOL *outInitialTabShifted) {
+    if (outInitialTabShifted) *outInitialTabShifted = NO;
     double rem0 = callDeadline - nowMono();
     if (rem0 <= 0) {
         if (errOut) *errOut = @"Deadline exceeded before select";
@@ -2122,7 +2322,7 @@ static NSDictionary *runSelectOnTab(int w, int t, NSString *verifyExpr, NSString
     NSString *call = (armSettleMode > 0)
         ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", armSettleMode == 2 ? settleEnsureArmJS() : settleArmJS(), baseCall]
         : baseCall;
-    NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, activate, MIN(15.0, rem0), errOut, errCode);
+    NSString *raw = evalRuntimeOnVerifiedTabEx(w, t, verifyExpr, call, activate, MIN(15.0, rem0), errOut, errCode, outInitialTabShifted);
     if (!raw) return nil;
     id parsedObj = jsonParse(raw);
     if (![parsedObj isKindOfClass:[NSDictionary class]]) {
@@ -2221,11 +2421,17 @@ static int acquireOsInputLock(NSString **errOut) {
         if (errOut) *errOut = @"Failed to acquire OS input lock";
         return -1;
     }
+    [gStateLock lock];
+    gActiveOsTx++;
+    [gStateLock unlock];
     return lfd;
 }
 
 static void releaseOsInputLock(int lfd) {
     if (lfd >= 0) {
+        [gStateLock lock];
+        if (gActiveOsTx > 0) gActiveOsTx--;
+        [gStateLock unlock];
         (void)flock(lfd, LOCK_UN);
         close(lfd);
     }
@@ -2431,25 +2637,63 @@ static BOOL axCopyPointSize(AXUIElementRef el, CGRect *outRect) {
     return NO;
 }
 
-// BFS Safari AX window tree to find AXWebArea frame (handles sidebar, bookmarks bar, toolbar, bottom devtools!)
+// BFS Safari AX window tree to find the visible web viewport frame (nearest enclosing AXScrollArea around AXWebArea,
+// falling back to AXWebArea only when no AXScrollArea exists). In WebKit, AXWebArea covers the full scrolled document
+// height while its parent AXScrollArea is the visible viewport clip rect.
 static BOOL findWebAreaInAXWindow(AXUIElementRef axWin, CGRect *outFrame) {
     NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)axWin];
+    NSMutableArray *scrollParents = [NSMutableArray arrayWithObject:[NSNull null]];
     NSUInteger cursor = 0;
     int visited = 0;
     while (cursor < queue.count && visited < 250) {
-        AXUIElementRef cur = (__bridge AXUIElementRef)queue[cursor++];
+        AXUIElementRef cur = (__bridge AXUIElementRef)queue[cursor];
+        id curScroll = scrollParents[cursor];
+        cursor++;
         visited++;
+        BOOL isWeb = NO;
+        BOOL isScroll = NO;
         CFTypeRef roleRef = NULL;
         if (AXUIElementCopyAttributeValue(cur, kAXRoleAttribute, &roleRef) == kAXErrorSuccess && roleRef) {
-            BOOL isWeb = [(__bridge NSString *)roleRef isEqualToString:@"AXWebArea"];
+            NSString *r = (__bridge NSString *)roleRef;
+            isWeb = [r isEqualToString:@"AXWebArea"];
+            isScroll = [r isEqualToString:@"AXScrollArea"];
             CFRelease(roleRef);
-            if (isWeb && axCopyPointSize(cur, outFrame)) return YES;
         }
+        if (isWeb) {
+            // Walk direct AXParent chain first for nearest AXScrollArea.
+            AXUIElementRef anc = cur;
+            CFRetain(anc);
+            for (int depth = 0; depth < 8; depth++) {
+                CFTypeRef pRef = NULL;
+                if (AXUIElementCopyAttributeValue(anc, kAXParentAttribute, &pRef) != kAXErrorSuccess || !pRef) break;
+                CFRelease(anc);
+                anc = (AXUIElementRef)pRef;
+                CFTypeRef pRole = NULL;
+                BOOL pIsScroll = NO;
+                if (AXUIElementCopyAttributeValue(anc, kAXRoleAttribute, &pRole) == kAXErrorSuccess && pRole) {
+                    pIsScroll = [(__bridge NSString *)pRole isEqualToString:@"AXScrollArea"];
+                    CFRelease(pRole);
+                }
+                if (pIsScroll && axCopyPointSize(anc, outFrame)) {
+                    CFRelease(anc);
+                    return YES;
+                }
+            }
+            CFRelease(anc);
+            if (curScroll != [NSNull null] && axCopyPointSize((__bridge AXUIElementRef)curScroll, outFrame)) {
+                return YES;
+            }
+            if (axCopyPointSize(cur, outFrame)) return YES;
+        }
+        id nextScroll = isScroll ? (__bridge id)cur : curScroll;
         CFTypeRef kidsRef = NULL;
         if (AXUIElementCopyAttributeValue(cur, kAXChildrenAttribute, &kidsRef) == kAXErrorSuccess && kidsRef) {
             NSArray *kids = CFBridgingRelease(kidsRef);
             for (id k in kids) {
-                if (queue.count < 300) [queue addObject:k];
+                if (queue.count < 300) {
+                    [queue addObject:k];
+                    [scrollParents addObject:nextScroll];
+                }
             }
         }
     }
@@ -2583,6 +2827,11 @@ static BOOL viewportToScreenPointChecked(CGRect winBounds, BOOL hasWebArea, CGRe
     if (hasWebArea && webArea.size.width > 50 && webArea.size.height > 50) {
         double sx = webArea.size.width / innerW;
         double sy = webArea.size.height / innerH;
+        double maxScale = MAX(sx, sy);
+        if (sx < 0.25 || sx > 4.0 || sy < 0.25 || sy > 4.0 || fabs(sx - sy) > 0.15 * maxScale) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"Viewport scale mismatch (sx=%.3f sy=%.3f for viewport %.0fx%.0f vs inner %.0fx%.0f); aborting OS pointer action.", sx, sy, webArea.size.width, webArea.size.height, innerW, innerH];
+            return NO;
+        }
         pt = CGPointMake(webArea.origin.x + vx * sx, webArea.origin.y + vy * sy);
         clipRect = webArea;
     } else {
@@ -2942,7 +3191,7 @@ static BOOL validateBatchSteps(NSArray *steps, NSString **errOut, NSInteger *bad
         @"select", @"press", @"scroll", @"upload", @"wait", @"net", @"eval", @"read", @"snapshot"
     ]];
     NSSet *netActions = [NSSet setWithArray:@[@"start", @"read", @"stop", @"clear"]];
-    NSArray *boolKeys = @[@"allowSubmit", @"css", @"fallbackCss", @"literalText", @"strict", @"skipIfVerified", @"interactiveOnly", @"diff", @"compact", @"links", @"forms", @"buttons", @"captureBodies", @"clear"];
+    NSArray *boolKeys = @[@"allowSubmit", @"css", @"fallbackCss", @"literalText", @"strict", @"skipIfVerified", @"interactiveOnly", @"interactive", @"diff", @"compact", @"links", @"forms", @"buttons", @"captureBodies", @"clear"];
     NSArray *strKeys = @[@"url", @"js", @"expr", @"verify", @"ref", @"query", @"text", @"selector", @"fallback", @"target", @"dir", @"key", @"path", @"action", @"filter"];
     NSDictionary<NSString *, NSArray<NSNumber *> *> *numBounds = @{
         @"seconds":       @[@0.0, @300.0],
@@ -2951,7 +3200,7 @@ static BOOL validateBatchSteps(NSArray *steps, NSString **errOut, NSInteger *bad
         @"interval":      @[@0.005, @30.0],
         @"waitMs":        @[@0.0, @60000.0],
         @"px":            @[@(-100000.0), @100000.0],
-        @"max":           @[@1.0, @500000.0],
+        @"max":           @[@0.0, @500000.0],
         @"maxText":       @[@0.0, @500000.0],
         @"maxRefs":       @[@1.0, @5000.0],
     };
@@ -3271,7 +3520,41 @@ static NSString *buildWaitConditionExpr(NSString *waitExpr, NSString *waitText, 
     return [NSString stringWithFormat:@"(%@)", [parts componentsJoinedByString:@" && "]];
 }
 
+static BOOL parseStrictIntString(NSString *s, long long *out) {
+    if (!s || s.length == 0) return NO;
+    const char *cs = s.UTF8String;
+    if (!cs || !*cs) return NO;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(cs, &end, 10);
+    if (errno == ERANGE || end == cs || *end != '\0') return NO;
+    if (out) *out = v;
+    return YES;
+}
+
+static BOOL validateLimitFlags(NSDictionary *vals, NSString **errOut) {
+    for (NSString *k in @[@"--max", @"--max-text"]) {
+        NSString *raw = vals[k];
+        if (!raw) continue;
+        long long v = 0;
+        if (!parseStrictIntString(raw, &v) || v < 0) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"%@ must be an integer >= 0, got \"%@\"", k, raw];
+            return NO;
+        }
+    }
+    NSString *mr = vals[@"--max-refs"];
+    if (mr) {
+        long long v = 0;
+        if (!parseStrictIntString(mr, &v) || v < 1) {
+            if (errOut) *errOut = [NSString stringWithFormat:@"--max-refs must be an integer >= 1, got \"%@\"", mr];
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static BOOL parseSafariSettle(NSDictionary *vals, BOOL *immediateOut, NSString **errOut) {
+    if (!validateLimitFlags(vals, errOut)) return NO;
     NSString *s = vals[@"--settle"];
     if (s == nil || [s isEqualToString:@"adaptive"]) {
         if (immediateOut) *immediateOut = NO;
@@ -3374,16 +3657,16 @@ static BOOL receiptHasUnverified(NSArray *arr) {
 
 static NSString *buildFastInlineReadJS(NSInteger maxChars, NSString *needFullTok) {
     // Zero-injection 1-AE H7-safe inline reader: uses already-loaded v7 runtime (matching gRuntimeBuild) if present,
-    // falls back to full runtime whenever any contenteditable, role="textbox", or select element exists (for full H7 redaction
-    // including forward <label for> and Shadow DOM), otherwise extracts surrogate-safe text with zero 60 KB injection.
+    // falls back to full runtime whenever any contenteditable, role~="textbox|searchbox|spinbutton", select, iframe,
+    // or ShadowRoot exists, otherwise extracts surrogate-safe text with zero 60 KB injection.
     return [NSString stringWithFormat:
         @"(() => {"
         @"const max=%ld;"
         @"if(window.__sctl&&window.__sctl.v===7&&window.__sctl.build===%@&&window.__sctl.read)return window.__sctl.read({max,links:false,forms:false,buttons:false});"
-        @"if(document.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i],[role=\"textbox\" i],[role=\"searchbox\" i],[role=\"spinbutton\" i],select,iframe'))return %@;"
+        @"if(document.querySelector('[contenteditable],[role~=\"textbox\" i],[role~=\"searchbox\" i],[role~=\"spinbutton\" i],select,iframe'))return %@;"
         @"if(document.documentElement){const tw=document.createTreeWalker(document.documentElement,1);for(let n=tw.currentNode;n;n=tw.nextNode()){if(n.shadowRoot)return %@;}}"
         @"const fix=(s)=>{let o='',l=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF){if(i+1<s.length){const n=s.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF){i++;continue;}}o+=s.slice(l,i)+'\\uFFFD';l=i+1;}else if(c>=0xDC00&&c<=0xDFFF){o+=s.slice(l,i)+'\\uFFFD';l=i+1;}}return l?o+s.slice(l):s;};"
-        @"const cut=(s,m)=>{if(s.length<=m)return fix(s);let e=m;if(e>0){const c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}return fix(s.slice(0,e));};"
+        @"const cut=(s,m)=>{if(m<=0)return '';if(s.length<=m)return fix(s);let e=m;if(e>0){const c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}return fix(s.slice(0,e));};"
         @"const raw=document.body?(document.body.innerText||''):'';"
         @"const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
         @"return JSON.stringify(Object.assign(Object.create(null),{ok:true,url:location.href,title:fix(document.title||''),readyState:document.readyState,textLength:text.length,text:cut(text,max),truncated:text.length>max}));"
@@ -3514,10 +3797,22 @@ static NSString *settleEnsureArmJS(void) {
             settleArmJS()];
 }
 
+static NSString *pickCoalescedExpectedUrl(NSString *obsUrl, NSString *resolvedUrl) {
+    // C1/C2/G3: Prefer fresh non-blank obsUrl (avoids stale cached URL on title-matched tabs), falling back to resolvedUrl when obsUrl is provisional about:blank.
+    if (obsUrl.length > 0 && !isBlankBrowserUrl(obsUrl)) return obsUrl;
+    return resolvedUrl.length > 0 ? resolvedUrl : obsUrl;
+}
+
+static BOOL batchNetStepIsReadOnly(NSDictionary *st) {
+    NSString *act = [st[@"action"] isKindOfClass:[NSString class]] ? st[@"action"] : @"read";
+    return [act isEqualToString:@"read"] && !isStrictJsonTrue(st[@"clear"]);
+}
+
 static BOOL batchStepIsReadOnly(NSDictionary *st) {
     NSString *op = [st[@"op"] isKindOfClass:[NSString class]] ? st[@"op"] : @"";
+    if ([op isEqualToString:@"net"]) return batchNetStepIsReadOnly(st);
     return [op isEqualToString:@"read"] || [op isEqualToString:@"snapshot"] ||
-           [op isEqualToString:@"sleep"] || [op isEqualToString:@"wait"] || [op isEqualToString:@"net"];
+           [op isEqualToString:@"sleep"] || [op isEqualToString:@"wait"];
 }
 
 // Pure tab-shift detector shared by parallel settle/snapshot verification (unit-tested with synthetic tab lists).
@@ -3829,6 +4124,27 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         }
         if (safariPendingNavMatches(@"https://other.com", @"https://example.com", @"example.com")) {
             [failures addObject:@"pendingNavMatches accepted other host"];
+        }
+        // C9 + G3: classifyDocIdProbeReply unit checks
+        if (classifyDocIdProbeReply(noErr, NO, 0, @"NODOC_1", @"DOC_A", @"NODOC_1")) [failures addObject:@"probe noneTok should be NO"];
+        if (classifyDocIdProbeReply(noErr, NO, 0, @"DOC_B", @"DOC_A", @"NODOC_1")) [failures addObject:@"probe other docId should be NO"];
+        if (!classifyDocIdProbeReply(noErr, NO, 0, @"DOC_A", @"DOC_A", @"NODOC_1")) [failures addObject:@"probe matching docId should be YES"];
+        if (!classifyDocIdProbeReply(noErr, NO, 0, @"", @"DOC_A", @"NODOC_1")) [failures addObject:@"probe empty reply should fail closed"];
+        if (!classifyDocIdProbeReply(errAETimeout, NO, 0, @"", @"DOC_A", @"NODOC_1")) [failures addObject:@"probe send timeout should fail closed"];
+        if (!classifyDocIdProbeReply(noErr, YES, errAETimeout, @"", @"DOC_A", @"NODOC_1")) [failures addObject:@"probe reply timeout should fail closed"];
+        if (!classifyDocIdProbeReply(noErr, YES, errAENoSuchObject, @"", @"DOC_A", @"NODOC_1")) [failures addObject:@"probe -1728 should fail closed"];
+        if (!classifyDocIdProbeReply(noErr, YES, errAEIllegalIndex, @"", @"DOC_A", @"NODOC_1")) [failures addObject:@"probe -1719 should fail closed"];
+        if (classifyDocIdProbeReply(noErr, YES, errAEEventNotHandled, @"", @"DOC_A", @"NODOC_1")) [failures addObject:@"probe -1708 Start Page should be NO"];
+        // C12/G14 + C1/C2/C4/G3/G5: needle-only verifyExpr with non-blank expectedUrl must still emit NAV_PENDING,
+        // and pickCoalescedExpectedUrl falls back to resolvedUrl on provisional about:blank while preferring fresh non-blank obsUrl.
+        NSString *ndlOnlyVer = buildTabVerifyExpr(@"example.com", @"url", nil, NO);
+        NSString *ndlWrapJs = buildWaitWrappedJS(ndlOnlyVer, @"https://example.com/app", NO, @"MISS_T", @"PEND_T", @"true");
+        if (![ndlWrapJs containsString:@"PEND_T"]) [failures addObject:@"needle-only verify with expectedUrl dropped pending token"];
+        NSString *coalEffBlank = pickCoalescedExpectedUrl(@"about:blank", @"https://example.com/loading");
+        NSString *coalWrapJs = buildWaitWrappedJS(buildTabVerifyExpr(@"example.com", @"url", nil, NO), coalEffBlank, NO, @"MISS_T", @"PEND_T", @"true");
+        if (![coalWrapJs containsString:@"PEND_T"]) [failures addObject:@"coalesced about:blank receipt with resolved needle URL dropped pending token"];
+        if (![pickCoalescedExpectedUrl(@"https://example.com/fresh", @"https://example.com/stale") isEqualToString:@"https://example.com/fresh"]) {
+            [failures addObject:@"pickCoalescedExpectedUrl did not prefer fresh non-blank obsUrl"];
         }
 
         // Helper to simulate waitExprCore against scripted (locationHref, pURL, exprTruthy) frames.
@@ -4273,6 +4589,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--interactive-only", @"--interactive", @"--compact", @"--diff"]],
             [NSSet setWithArray:@[@"--max-text", @"--max", @"--max-refs"]], YES, bools, vals, nil, &argErr);
         if (!pos) return [CmdResult fail:argErr code:1];
+        if (!validateLimitFlags(vals, &argErr)) return [CmdResult fail:argErr code:1];
         if (pos.count < 1) return [CmdResult fail:@"Usage: safari-ctl snapshot <target> [--max-text|--max 4000] [--max-refs 150] [--interactive-only|--interactive] [--compact] [--diff]" code:1];
         NSString *target = pos[0];
         BOOL compact = [bools containsObject:@"--compact"];
@@ -4299,6 +4616,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--interactive-only", @"--interactive", @"--compact"]],
             [NSSet setWithArray:@[@"--max-text", @"--max", @"--max-refs", @"--timeout"]], NO, bools, vals, nil, &argErr);
         if (!pos) return [CmdResult fail:argErr code:1];
+        if (!validateLimitFlags(vals, &argErr)) return [CmdResult fail:argErr code:1];
         NSString *needle = pos.count >= 1 ? pos[0] : @"";
         BOOL compact = [bools containsObject:@"--compact"];
         NSMutableDictionary *effVals = [vals mutableCopy];
@@ -4396,6 +4714,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--links", @"--forms", @"--buttons", @"--compact"]],
             [NSSet setWithArray:@[@"--max"]], YES, bools, vals, nil, &argErr);
         if (!pos) return [CmdResult fail:argErr code:1];
+        if (!validateLimitFlags(vals, &argErr)) return [CmdResult fail:argErr code:1];
         if (pos.count < 1) return [CmdResult fail:@"Usage: safari-ctl read <target> [--max 12000] [--links] [--forms] [--buttons] [--compact]" code:1];
         NSString *target = pos[0];
         NSInteger maxChars = vals[@"--max"] ? [vals[@"--max"] integerValue] : 12000;
@@ -4421,6 +4740,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         id parsedObj = jsonParse(raw);
         if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from read" code:3];
         NSMutableDictionary *parsed = [parsedObj mutableCopy];
+        if (parsed[@"ok"] != nil && ![parsed[@"ok"] boolValue]) {
+            return [CmdResult rawErr:jsonEncode(parsed, NO) code:3];
+        }
         if (compact) {
             NSString *title = [parsed[@"title"] isKindOfClass:[NSString class]] ? parsed[@"title"] : @"";
             NSString *url = [parsed[@"url"] isKindOfClass:[NSString class]] ? parsed[@"url"] : @"";
@@ -4466,7 +4788,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             return [CmdResult ok:out];
         }
         int reportTab = (t > 0) ? t : resolveActiveTabIndexCached([parsed[@"url"] isKindOfClass:[NSString class]] ? parsed[@"url"] : nil);
-        parsed[@"ok"] = @YES;
+        if (parsed[@"ok"] == nil) parsed[@"ok"] = @YES;
         parsed[@"window"] = @(w);
         parsed[@"tab"] = @(reportTab);
         return [CmdResult ok:jsonEncode(parsed, YES)];
@@ -4479,6 +4801,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--compact"]],
             [NSSet setWithArray:@[@"--max", @"--timeout"]], NO, bools, vals, nil, &argErr);
         if (!pos) return [CmdResult fail:argErr code:1];
+        if (!validateLimitFlags(vals, &argErr)) return [CmdResult fail:argErr code:1];
         NSString *needle = pos.count >= 1 ? pos[0] : @"";
         NSInteger maxChars = vals[@"--max"] ? [vals[@"--max"] integerValue] : 4000;
         BOOL compact = [bools containsObject:@"--compact"];
@@ -4594,6 +4917,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         double absDeadline = nowMono() + (timeout > 0 ? timeout : 15.0);
         TabTarget waitTt;
         BOOL isFixed = parseFixedTarget(target, &waitTt);
+        if (!isFixed && isInvalidFixedTarget(&waitTt)) return [CmdResult fail:invalidFixedTargetError(target) code:1];
         NSString *needleLower = isFixed ? nil : target.lowercaseString;
 
         // Speculative 1-AE fast path for cached/known needle tabs (eliminates 8ms pURL discovery AE!)
@@ -4698,10 +5022,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         if (waitLoad || waitExpr.length > 0) {
             navTok = uniqueSentinel(@"NAV");
             NSString *tokErr = nil; int tokCode = 0;
-            NSString *tokJs = [NSString stringWithFormat:
-                @"(()=>{window.__sctlNavTok=%@;try{const a=new URL(location.href),b=new URL(%@,location.href);"
-                @"return (a.origin===b.origin&&a.pathname===b.pathname&&a.search===b.search&&b.hash!==''&&b.hash!==a.hash)?'same':'new';}catch(e){return 'new';}})()",
-                jsonStringLiteral(navTok), jsonStringLiteral(url)];
+            NSString *tokJs = buildNavTokenClassifyJS(navTok, url);
             NSString *tokRes = aeRunJSOnTabSync(w, t, tokJs, NO, MIN(3.0, MAX(0.5, absDeadline - nowMono())), &tokErr, &tokCode);
             if ([tokRes isEqualToString:@"same"]) { navTokSet = YES; sameDocHash = YES; }
             else if ([tokRes isEqualToString:@"new"]) { navTokSet = YES; sameDocHash = NO; }
@@ -4952,8 +5273,11 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             NSString *fErr = nil;
             NSString *txt = readFileText(jf, cwd, &fErr);
             if (!txt) return [CmdResult fail:fErr code:1];
-            NSDictionary *obj = jsonParse(txt);
-            if ([obj isKindOfClass:[NSDictionary class]]) [values addEntriesFromDictionary:obj];
+            id obj = jsonParse(txt);
+            if (![obj isKindOfClass:[NSDictionary class]]) {
+                return [CmdResult fail:[NSString stringWithFormat:@"--json file '%@' must contain a valid JSON object.", jf] code:1];
+            }
+            [values addEntriesFromDictionary:(NSDictionary *)obj];
         }
         for (NSString *pair in (multi[@"--set"] ?: @[])) {
             NSString *k = nil, *v = nil;
@@ -5246,14 +5570,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(badStep), @"error": valErr ?: @"Invalid batch step", @"steps": @[], @"receipt": @[]}, NO) code:1];
         }
         NSArray *steps = stepsMut;
-        // Resolve concrete tab up front when --snapshot or --wait-until follows so settle + snapshot stay on the same tab.
         TabTarget btFix;
-        if ((wantSnapshot || waitExpr.length > 0) && parseFixedTarget(target, &btFix) && btFix.tab <= 0) {
-            __block int idx = 0;
-            dispatch_sync(gAEQueue, ^{ idx = aeGetCurrentTabIndexLocked(); });
-            if (idx <= 0) return [CmdResult fail:@"Could not resolve the active tab" code:2];
-            target = [NSString stringWithFormat:@"%d:%d", btFix.win, idx];
-        }
+        BOOL btIsFixed = parseFixedTarget(target, &btFix);
+        if (!btIsFixed && isInvalidFixedTarget(&btFix)) return [CmdResult fail:invalidFixedTargetError(target) code:1];
 
         BOOL (^isCoalescable)(NSDictionary *) = ^BOOL(NSDictionary *st) {
             NSString *op = st[@"op"] ?: @"";
@@ -5285,6 +5604,205 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         for (NSDictionary *st in steps) {
             if (!isCoalescable(st)) { allCoalescable = NO; break; }
         }
+        // Pin `active` to a concrete W:T tab + window ID + tab count up front whenever more than 1 AE runs (F4/G8/G6),
+        // using a single stable per-document marker `window.__sctlDocId` (G33) shared across overlapping batches.
+        CmdResult *(^makeBatchTimeoutResult)(NSUInteger, NSArray *) = ^CmdResult *(NSUInteger stepIdx, NSArray *stepsArr) {
+            NSArray *arr = stepsArr ?: @[];
+            return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(stepIdx), @"reason": @"BATCH_TIMEOUT", @"steps": arr, @"receipt": arr}, NO) code:2];
+        };
+        BOOL pinnedActiveBatch = NO;
+        uint32_t pinnedBatchWid = 0;
+        int pinnedTabCount = 0;
+        if (btIsFixed && btFix.tab <= 0 && (!allCoalescable || wantSnapshot || waitExpr.length > 0)) {
+            if (batchDeadline - nowMono() <= 0) return makeBatchTimeoutResult(0, @[]);
+            __block int idx = 0, tcnt = 0;
+            __block uint32_t wid = 0;
+            dispatch_sync(gAEQueue, ^{
+                double qRem = batchDeadline - nowMono();
+                if (qRem <= 0) return;
+                idx = aeGetCurrentTabIndexForWindowLockedWithTimeout(btFix.win, qRem);
+                qRem = batchDeadline - nowMono();
+                if (idx > 0 && qRem > 0) wid = aeGetWindowIdLockedWithTimeout(btFix.win, qRem);
+                qRem = batchDeadline - nowMono();
+                if (idx > 0 && wid > 0 && qRem > 0) tcnt = aeGetTabCountForWindowLockedWithTimeout(btFix.win, qRem);
+            });
+            if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(0, @[]);
+            if (idx <= 0 || wid == 0 || tcnt <= 0) return [CmdResult fail:@"Could not resolve the active tab" code:2];
+            pinnedActiveBatch = YES;
+            pinnedBatchWid = wid;
+            pinnedTabCount = tcnt;
+            target = [NSString stringWithFormat:@"%d:%d", btFix.win, idx];
+        }
+        // C8 + G4 + G6 + N1 + N2: Unified deadline-bounded window refresh, doc-ID planting, verified rebind, and wait helpers
+        // shared by both coalesced and mixed batch paths.
+        NSString *(^plantDocIdOnTab)(int, int, double, BOOL, BOOL *, NSString **, NSString **, int *) = ^NSString *(int pw, int pt, double lim, BOOL rejectBlank, BOOL *outBlank, NSString **outDocId, NSString **pErr, int *pCode) {
+            if (outBlank) *outBlank = NO;
+            if (lim <= 0) {
+                if (pErr) *pErr = @"BATCH_TIMEOUT";
+                if (pCode) *pCode = 2;
+                return nil;
+            }
+            NSString *candId = uniqueSentinel(@"DOC");
+            NSString *blankTok = rejectBlank ? uniqueSentinel(@"BLANK") : @"";
+            NSString *setJs = rejectBlank
+                ? [NSString stringWithFormat:@"(()=>{if(location.href==='about:blank')return %@;const d=(typeof window.__sctlDocId==='string'&&window.__sctlDocId)?window.__sctlDocId:(window.__sctlDocId=%@);return d;})()",
+                    jsonStringLiteral(blankTok), jsonStringLiteral(candId)]
+                : [NSString stringWithFormat:@"(()=>{const d=(typeof window.__sctlDocId==='string'&&window.__sctlDocId)?window.__sctlDocId:(window.__sctlDocId=%@);return d;})()",
+                    jsonStringLiteral(candId)];
+            NSString *res = aeRunJSOnTabSync(pw, pt, setJs, NO, MIN(5.0, lim), pErr, pCode);
+            if (rejectBlank && [res isEqualToString:blankTok]) {
+                if (outBlank) *outBlank = YES;
+                return nil;
+            }
+            if (res.length == 0) return nil;
+            if (outDocId) *outDocId = res;
+            return [NSString stringWithFormat:@"window.__sctlDocId === %@", jsonStringLiteral(res)];
+        };
+        BOOL (^refreshPinnedWin)(int, BOOL, double, int *) = ^BOOL(int tabIdx, BOOL needTabCountCheck, double dl, int *ioWin) {
+            if (pinnedBatchWid == 0) return YES;
+            double effDl = MIN(dl, batchDeadline);
+            if (effDl - nowMono() <= 0) return NO;
+            __block int curW = 0, curCnt = -1;
+            dispatch_sync(gAEQueue, ^{
+                double qRem = effDl - nowMono();
+                if (qRem <= 0) return;
+                curW = aeFindWindowIndexByIdLockedWithTimeout(pinnedBatchWid, qRem);
+                qRem = effDl - nowMono();
+                if (curW > 0 && needTabCountCheck && qRem > 0) curCnt = aeGetTabCountForWindowLockedWithTimeout(curW, qRem);
+            });
+            if (curW <= 0) return NO;
+            if (needTabCountCheck && (curCnt <= 0 || tabIdx > curCnt || (pinnedTabCount > 0 && curCnt < pinnedTabCount))) return NO;
+            if (ioWin) *ioWin = curW;
+            return YES;
+        };
+        BOOL (^tryRebindPinnedTab)(int, BOOL, double, BOOL, NSString *__autoreleasing *, NSString *__autoreleasing *, int *, BOOL *) = ^BOOL(int tabIdx, BOOL allowRebind, double dl, BOOL rejectBlank, NSString *__autoreleasing *ioDocId, NSString *__autoreleasing *ioVerify, int *ioWin, BOOL *outProvisionalBlank) {
+            if (outProvisionalBlank) *outProvisionalBlank = NO;
+            if (!pinnedActiveBatch || !allowRebind || pinnedBatchWid == 0) return NO;
+            double effDl = MIN(dl, batchDeadline);
+            if (effDl - nowMono() <= 0) return NO;
+            __block int curW = 0, curCnt = -1;
+            dispatch_sync(gAEQueue, ^{
+                double qRem = effDl - nowMono();
+                if (qRem <= 0) return;
+                curW = aeFindWindowIndexByIdLockedWithTimeout(pinnedBatchWid, qRem);
+                qRem = effDl - nowMono();
+                if (curW > 0 && qRem > 0) curCnt = aeGetTabCountForWindowLockedWithTimeout(curW, qRem);
+            });
+            if (curW <= 0 || curCnt <= 0) return NO;
+            if (tabIdx > curCnt || (pinnedTabCount > 0 && curCnt < pinnedTabCount)) return NO;
+            NSString *prevDocId = ioDocId ? *ioDocId : nil;
+            if (curCnt > 1 && prevDocId.length > 0 && aeDocIdExistsInOtherTab(curW, tabIdx, curCnt, prevDocId, MIN(3.0, effDl - nowMono()))) return NO;
+            double remBind = effDl - nowMono();
+            if (remBind <= 0) return NO;
+            NSString *newDocId = nil, *reErr = nil; int reCode = 0;
+            NSString *renewed = plantDocIdOnTab(curW, tabIdx, remBind, rejectBlank, outProvisionalBlank, &newDocId, &reErr, &reCode);
+            if (!renewed) return NO;
+            if (ioWin) *ioWin = curW;
+            if (ioDocId) *ioDocId = newDocId;
+            if (ioVerify) *ioVerify = renewed;
+            return YES;
+        };
+        BOOL (^rebindPinnedTabLoop)(int, BOOL, double, BOOL, NSString *__autoreleasing *, NSString *__autoreleasing *, int *) = ^BOOL(int tabIdx, BOOL allowRebind, double dl, BOOL rejectBlank, NSString *__autoreleasing *ioDocId, NSString *__autoreleasing *ioVerify, int *ioWin) {
+            double effDl = MIN(dl, batchDeadline);
+            while (nowMono() < effDl) {
+                BOOL provisionalBlank = NO;
+                if (tryRebindPinnedTab(tabIdx, allowRebind, effDl, rejectBlank, ioDocId, ioVerify, ioWin, &provisionalBlank)) return YES;
+                if (provisionalBlank && nowMono() < effDl) {
+                    double sl = MIN(0.020, effDl - nowMono());
+                    if (sl > 0) usleep((useconds_t)(sl * 1e6));
+                } else {
+                    break;
+                }
+            }
+            return NO;
+        };
+        NSDictionary *(^waitPinnedWithRebind)(int *, int, NSString *__autoreleasing *, NSString *__autoreleasing *, BOOL, NSString *, NSString *, NSString *, NSString *, double, double, NSString **, NSString **) = ^NSDictionary *(int *ioWin, int tabIdx, NSString *__autoreleasing *ioVerify, NSString *__autoreleasing *ioDocId, BOOL allowRebind, NSString *expUrl, NSString *ndl, NSString *mType, NSString *expr, double dl, double ivSec, NSString **uVer, NSString **uUrl) {
+            double waitStart = nowMono();
+            double effDl = MIN(dl, batchDeadline);
+            NSDictionary *vr = waitExprOnTabDeadlineEx(*ioWin, tabIdx, ioVerify ? *ioVerify : nil, expUrl, ndl, mType, expr, effDl, ivSec, uVer, uUrl);
+            while (![vr[@"ok"] boolValue] && [vr[@"tabChanged"] boolValue] && allowRebind && pinnedActiveBatch && pinnedBatchWid != 0 && nowMono() < effDl) {
+                BOOL provisionalBlank = NO;
+                if (tryRebindPinnedTab(tabIdx, YES, effDl, YES, ioDocId, ioVerify, ioWin, &provisionalBlank)) {
+                    vr = waitExprOnTabDeadlineEx(*ioWin, tabIdx, ioVerify ? *ioVerify : nil, nil, nil, nil, expr, effDl, ivSec, uVer, uUrl);
+                } else if (provisionalBlank && nowMono() < effDl) {
+                    double sl = MIN(0.020, effDl - nowMono());
+                    if (sl > 0) usleep((useconds_t)(sl * 1e6));
+                } else {
+                    break;
+                }
+            }
+            // N1: Only convert tabChanged to timeout when effDl actually expired (never mask a real early tab swap).
+            if (![vr[@"ok"] boolValue] && [vr[@"tabChanged"] boolValue] && nowMono() >= effDl) {
+                return @{@"ok": @NO, @"timeout": @YES, @"elapsedMs": @((long)((nowMono() - waitStart) * 1000.0)), @"expr": expr ?: @""};
+            }
+            return vr;
+        };
+        // N-R8-1 + G1 + G2 + G4 + C2 + G3 + C7: Poll an unverified nav-commit wait while rejecting provisional about:blank
+        // (unless navigating to about:blank), keeping full MIN(10.0, rem) timeout per AE, and refreshing pinnedBatchWid
+        // right before an AE when >= 250ms elapsed, on AE error, and immediately after a truthy match.
+        NSDictionary *(^waitNavCommitVerifiedWin)(int *, int, NSString *, BOOL, double, double) = ^NSDictionary *(int *ioWin, int tabIdx, NSString *expr, BOOL rejectBlank, double dl, double ivSec) {
+            double waitStart = nowMono();
+            double effDl = MIN(dl, batchDeadline);
+            NSString *effExpr = rejectBlank
+                ? [NSString stringWithFormat:@"(location.href !== 'about:blank' && Boolean(%@))", expr ?: @"true"]
+                : (expr ?: @"true");
+            if (pinnedBatchWid == 0) {
+                return waitExprOnTabDeadlineEx(*ioWin, tabIdx, nil, nil, nil, nil, effExpr, effDl, ivSec, nil, nil);
+            }
+            NSString *wrapped = [NSString stringWithFormat:@"try{Boolean(%@)?'1':''}catch(e){''}", effExpr];
+            double lastRefresh = waitStart;
+            int attempt = 0;
+            while (1) {
+                double remW = effDl - nowMono();
+                if (remW <= 0) {
+                    return @{@"ok": @NO, @"timeout": @YES, @"elapsedMs": @((long)((nowMono() - waitStart) * 1000.0)), @"expr": expr ?: @""};
+                }
+                if ((nowMono() - lastRefresh) >= 0.25) {
+                    if (!refreshPinnedWin(tabIdx, NO, effDl, ioWin)) {
+                        long msNow = (long)((nowMono() - waitStart) * 1000.0);
+                        if (nowMono() >= effDl) return @{@"ok": @NO, @"timeout": @YES, @"elapsedMs": @(msNow), @"expr": expr ?: @""};
+                        return @{@"ok": @NO, @"tabChanged": @YES, @"elapsedMs": @(msNow), @"expr": expr ?: @""};
+                    }
+                    lastRefresh = nowMono();
+                    remW = effDl - nowMono();
+                    if (remW <= 0) {
+                        return @{@"ok": @NO, @"timeout": @YES, @"elapsedMs": @((long)((nowMono() - waitStart) * 1000.0)), @"expr": expr ?: @""};
+                    }
+                }
+                int waitWin = *ioWin;
+                NSString *wErr = nil; int wCode = 0;
+                NSString *res = aeRunJSOnTabSync(waitWin, tabIdx, wrapped, NO, MIN(10.0, remW), &wErr, &wCode);
+                long totalMs = (long)((nowMono() - waitStart) * 1000.0);
+                if ([res isEqualToString:@"1"]) {
+                    if (!refreshPinnedWin(tabIdx, NO, effDl, ioWin)) {
+                        if (nowMono() >= effDl) return @{@"ok": @NO, @"timeout": @YES, @"elapsedMs": @(totalMs), @"expr": expr ?: @""};
+                        return @{@"ok": @NO, @"tabChanged": @YES, @"elapsedMs": @(totalMs), @"expr": expr ?: @""};
+                    }
+                    lastRefresh = nowMono();
+                    if (*ioWin == waitWin) {
+                        return @{@"ok": @YES, @"elapsedMs": @(totalMs), @"expr": expr ?: @""};
+                    }
+                    continue;
+                }
+                if (nowMono() >= effDl) {
+                    return @{@"ok": @NO, @"timeout": @YES, @"elapsedMs": @(totalMs), @"expr": expr ?: @""};
+                }
+                if (!res) {
+                    if (!refreshPinnedWin(tabIdx, NO, effDl, ioWin)) {
+                        if (nowMono() >= effDl) return @{@"ok": @NO, @"timeout": @YES, @"elapsedMs": @(totalMs), @"expr": expr ?: @""};
+                        return @{@"ok": @NO, @"tabChanged": @YES, @"elapsedMs": @(totalMs), @"expr": expr ?: @""};
+                    }
+                    lastRefresh = nowMono();
+                }
+                double stepSleep = (ivSec > 0) ? ivSec : (attempt < 5 ? 0.008 : (attempt < 15 ? 0.025 : 0.100));
+                attempt++;
+                double left = effDl - nowMono();
+                if (left <= 0) {
+                    return @{@"ok": @NO, @"timeout": @YES, @"elapsedMs": @((long)((nowMono() - waitStart) * 1000.0)), @"expr": expr ?: @""};
+                }
+                usleep((useconds_t)(MIN(stepSleep, left) * 1e6));
+            }
+        };
         if (allCoalescable) {
             NSMutableArray *chunk = [NSMutableArray arrayWithCapacity:steps.count];
             for (NSUInteger j = 0; j < steps.count; j++) {
@@ -5310,19 +5828,29 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             }
             NSString *baseCall = [NSString stringWithFormat:@"window.__sctl.runDomBatch(%@, %@)",
                 jsonEncode(chunk, NO), allowSubmit ? @"true" : @"false"];
-            // G4: Never instrument live Safari tabs with settleArmJS for read-only batches, immediate, or wait-until.
-            NSString *call = needBatchSettle
-                ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", settleArmJS(), baseCall]
-                : baseCall;
-            int bw = 1, bt = 0, bcode = 0; NSString *berr = nil;
-            double rem = batchDeadline - nowMono();
-            if (rem <= 0) {
-                return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @0, @"reason": @"BATCH_TIMEOUT", @"steps": @[], @"receipt": @[]}, NO) code:2];
+            BOOL coalCaptureDocId = (pinnedActiveBatch && (wantSnapshot || waitExpr.length > 0));
+            // G4 + G25 + G33 + C28/G34: Reuse or assign a single stable window.__sctlDocId inline in the coalesced call
+            // using safeStringify so Prototype.js Array.prototype.toJSON cannot corrupt the receipt (0 extra AEs).
+            NSString *call = baseCall;
+            if (coalCaptureDocId) {
+                NSString *candId = uniqueSentinel(@"DOC");
+                call = [NSString stringWithFormat:
+                    @"(()=>{const _d=(typeof window.__sctlDocId==='string'&&window.__sctlDocId)?window.__sctlDocId:(window.__sctlDocId=%@);%@const _ss=window.__sctl.safeStringify||JSON.stringify;const _r=JSON.parse(%@);_r._docId=_d;return _ss(_r);})()",
+                    jsonStringLiteral(candId), needBatchSettle ? settleArmJS() : @"", baseCall];
+            } else if (needBatchSettle) {
+                call = [NSString stringWithFormat:@"(()=>{%@return %@;})()", settleArmJS(), baseCall];
             }
-            NSString *raw = evalRuntimeTarget(target, call, activate, batchMutating, rem, &bw, &bt, &berr, &bcode);
+            int bw = 1;
+            int bt = 0, bcode = 0; NSString *berr = nil;
+            NSString *coalResolvedUrl = nil, *coalResolvedMatchType = nil;
+            double rem = batchDeadline - nowMono();
+            if (rem <= 0) return makeBatchTimeoutResult(0, @[]);
+            NSString *raw = evalRuntimeTargetEx(target, call, activate, batchMutating, rem, &bw, &bt, &coalResolvedUrl, &coalResolvedMatchType, &berr, &bcode);
             if (!raw) {
-                if (wantSnapshot && !batchMutating && [berr containsString:@"-1712"] && nowMono() >= batchDeadline - 0.025) {
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @0, @"reason": @"BATCH_TIMEOUT", @"steps": @[], @"receipt": @[]}, NO) code:2];
+                // G7: Always return structured BATCH_TIMEOUT whenever batchDeadline is exhausted on coalesced batches.
+                if (nowMono() >= batchDeadline || [berr isEqualToString:@"BATCH_TIMEOUT"] ||
+                    ([berr containsString:@"-1712"] && nowMono() >= batchDeadline - 0.025)) {
+                    return makeBatchTimeoutResult(0, @[]);
                 }
                 return [CmdResult fail:berr code:bcode];
             }
@@ -5340,40 +5868,94 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 id uObj = subReceipt.lastObject[@"url"];
                 if ([uObj isKindOfClass:[NSString class]]) obsUrl = uObj;
             }
-            int reportTab = (bt > 0) ? bt : resolveActiveTabIndexCached(obsUrl);
+            BOOL tabLookupTimedOut = NO;
+            int reportTab = (bt > 0) ? bt : resolveActiveTabIndexCachedDeadline(obsUrl, bw, batchDeadline, &tabLookupTimedOut);
+            if (tabLookupTimedOut) return makeBatchTimeoutResult(steps.count, subReceipt);
+            // G25 + C1 + C2 + C3 + C4 + C6 + G5 + C21 + C25: Preserve document identity through trailing wait/snapshot;
+            // for read-only needle batches prefer fresh non-blank obsUrl else resolved URL from evalRuntimeTargetEx.
+            NSString *coalDocId = [cr[@"_docId"] isKindOfClass:[NSString class]] ? cr[@"_docId"] : nil;
+            NSString *coalVerify = nil;
+            NSString *coalNeedle = (!btIsFixed && target.length > 0 && !batchMutating) ? target.lowercaseString : nil;
+            NSString *coalMatchType = nil;
+            NSString *coalExpectedUrl = pickCoalescedExpectedUrl(obsUrl, coalResolvedUrl);
+            if (pinnedActiveBatch && coalDocId.length > 0) {
+                coalVerify = [NSString stringWithFormat:@"window.__sctlDocId === %@", jsonStringLiteral(coalDocId)];
+            } else if (coalNeedle.length > 0) {
+                coalMatchType = coalResolvedMatchType ?: @"url";
+                coalVerify = buildTabVerifyExpr(coalNeedle, coalMatchType, nil, NO);
+            }
             NSMutableDictionary *resp = [@{@"ok": @YES, @"window": @(bw), @"tab": @(reportTab), @"coalesced": @(steps.count), @"steps": subReceipt} mutableCopy];
             if (waitExpr.length > 0) {
-                NSDictionary *vr = waitExprOnTabDeadlineEx(bw, reportTab, nil, nil, nil, nil, waitExpr, batchDeadline, 0, nil, nil);
+                if (!refreshPinnedWin(reportTab, coalVerify.length == 0, batchDeadline, &bw)) {
+                    if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, subReceipt);
+                    return [CmdResult fail:@"Tab identity changed during batch." code:2];
+                }
+                resp[@"window"] = @(bw);
+                NSDictionary *vr = waitPinnedWithRebind(&bw, reportTab, &coalVerify, &coalDocId, YES,
+                    coalNeedle.length > 0 ? coalExpectedUrl : nil, coalNeedle, coalMatchType, waitExpr, batchDeadline, 0, NULL, NULL);
+                resp[@"window"] = @(bw);
                 resp[@"verified"] = vr[@"ok"];
                 resp[@"settled"] = vr[@"ok"];
                 resp[@"waitedMs"] = vr[@"elapsedMs"] ?: @0;
                 resp[@"settleMs"] = vr[@"elapsedMs"] ?: @0;
                 if (![vr[@"ok"] boolValue]) {
                     resp[@"ok"] = @NO;
-                    resp[@"timeout"] = @YES;
+                    if ([vr[@"tabChanged"] boolValue] && nowMono() < batchDeadline) {
+                        resp[@"reason"] = @"TAB_CHANGED";
+                    } else {
+                        resp[@"timeout"] = @YES;
+                        // G7: Include structured BATCH_TIMEOUT fields when batchDeadline expired during --wait-until.
+                        if (nowMono() >= batchDeadline) {
+                            resp[@"reason"] = @"BATCH_TIMEOUT";
+                            resp[@"failedStep"] = @(steps.count);
+                            resp[@"receipt"] = subReceipt;
+                        }
+                    }
                     return [CmdResult rawErr:jsonEncode(resp, NO) code:2];
                 }
             }
             if (wantSnapshot) {
-                double remSnap = batchDeadline - nowMono();
-                if (remSnap <= 0) {
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(steps.count), @"reason": @"BATCH_TIMEOUT", @"steps": subReceipt, @"receipt": subReceipt}, NO) code:2];
+                if (!refreshPinnedWin(reportTab, coalVerify.length == 0, batchDeadline, &bw)) {
+                    if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, subReceipt);
+                    return [CmdResult fail:@"Tab identity changed during batch." code:2];
                 }
+                resp[@"window"] = @(bw);
+                if (batchDeadline - nowMono() <= 0) return makeBatchTimeoutResult(steps.count, subReceipt);
                 if (needBatchSettle) {
                     double settleDl = MIN(batchDeadline, nowMono() + SETTLE_MAX_SEC);
-                    NSDictionary *sr = waitExprOnTabDeadlineEx(bw, reportTab, nil, nil, nil, nil, settleExprJS(), settleDl, 0.008, nil, nil);
+                    NSDictionary *sr = waitPinnedWithRebind(&bw, reportTab, &coalVerify, &coalDocId, YES, nil, nil, nil, settleExprJS(), settleDl, 0.008, NULL, NULL);
+                    resp[@"window"] = @(bw);
                     resp[@"settled"] = sr[@"ok"];
                     resp[@"settleMs"] = sr[@"elapsedMs"] ?: @0;
                 } else if (waitExpr.length == 0) {
                     resp[@"settled"] = @YES;
                     resp[@"settleMs"] = @0;
                 }
-                double snapRem = batchDeadline - nowMono();
-                if (snapRem <= 0) {
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(steps.count), @"reason": @"BATCH_TIMEOUT", @"steps": subReceipt, @"receipt": subReceipt}, NO) code:2];
+                if (batchDeadline - nowMono() <= 0) return makeBatchTimeoutResult(steps.count, subReceipt);
+                if (!refreshPinnedWin(reportTab, coalVerify.length == 0, batchDeadline, &bw)) {
+                    if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, subReceipt);
+                    return [CmdResult fail:@"Tab identity changed during batch." code:2];
                 }
-                NSString *sErr = nil; int sCode = 0;
-                NSString *sRaw = evalRuntimeOnConcreteTab(bw, reportTab, snapshotCallJS(vals, bools), NO, MIN(10.0, snapRem), &sErr, &sCode);
+                resp[@"window"] = @(bw);
+                double snapRem = batchDeadline - nowMono();
+                if (snapRem <= 0) return makeBatchTimeoutResult(steps.count, subReceipt);
+                NSString *sErr = nil; int sCode = 0; BOOL snapShifted = NO;
+                NSString *sRaw = evalRuntimeOnVerifiedTabEx(bw, reportTab, coalVerify, snapshotCallJS(vals, bools), NO, MIN(10.0, snapRem), &sErr, &sCode, &snapShifted);
+                while (!sRaw && snapShifted && nowMono() < batchDeadline) {
+                    if (rebindPinnedTabLoop(reportTab, YES, batchDeadline, YES, &coalDocId, &coalVerify, &bw)) {
+                        resp[@"window"] = @(bw);
+                        double snapRem2 = batchDeadline - nowMono();
+                        if (snapRem2 <= 0) break;
+                        snapShifted = NO;
+                        sRaw = evalRuntimeOnVerifiedTabEx(bw, reportTab, coalVerify, snapshotCallJS(vals, bools), NO, MIN(10.0, snapRem2), &sErr, &sCode, &snapShifted);
+                    } else {
+                        break;
+                    }
+                }
+                if (!sRaw && nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, subReceipt);
+                if (!sRaw && snapShifted) {
+                    return [CmdResult fail:@"Tab identity changed before batch snapshot." code:2];
+                }
                 NSDictionary *snap = sRaw ? jsonParse(sRaw) : nil;
                 if ([snap isKindOfClass:[NSDictionary class]]) {
                     if (compact && !batchHasDataStep && [snap[@"compact"] isKindOfClass:[NSString class]]) {
@@ -5386,9 +5968,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     }
                     resp[@"snapshot"] = snap;
                 } else {
-                    if (nowMono() >= batchDeadline) {
-                        return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(steps.count), @"reason": @"BATCH_TIMEOUT", @"steps": subReceipt, @"receipt": subReceipt}, NO) code:2];
-                    }
+                    if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, subReceipt);
                     resp[@"snapshot"] = [NSNull null];
                     resp[@"snapshotError"] = sErr ?: @"Invalid JSON from snapshot";
                 }
@@ -5396,11 +5976,22 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             return [CmdResult ok:jsonEncode(resp, YES)];
         }
 
-        int w = 1, t = 0, code = 0; NSString *err = nil, *verifyExpr = nil, *expectedUrl = nil, *batchMatchType = nil;
-        if (!resolveTargetVerifiedDeadlineEx(target, batchDeadline, &w, &t, &verifyExpr, &expectedUrl, &batchMatchType, &err, &code)) return [CmdResult fail:err code:code];
+        __block int w = 1;
+        int t = 0, code = 0; NSString *err = nil;
+        __block NSString *verifyExpr = nil, *expectedUrl = nil;
+        NSString *batchMatchType = nil;
+        if (!resolveTargetVerifiedDeadlineEx(target, batchDeadline, &w, &t, &verifyExpr, &expectedUrl, &batchMatchType, &err, &code)) {
+            if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(0, @[]);
+            return [CmdResult fail:err code:code];
+        }
         TabTarget batchTt;
         BOOL batchIsNeedle = !parseFixedTarget(target, &batchTt);
         NSString *needleLower = batchIsNeedle ? target.lowercaseString : nil;
+        // G14 + C12: For all-read-only mixed needle batches, match the needle (preserving matchType) so SPA replaceState
+        // does not trigger false TAB_CHANGED, while keeping expectedUrl so provisional about:blank waits still detect NAV_PENDING.
+        if (batchIsNeedle && !batchMutating && !pinnedActiveBatch && needleLower.length > 0) {
+            verifyExpr = buildTabVerifyExpr(needleLower, batchMatchType ?: @"url", nil, NO);
+        }
         if (activate) {
             NSString *lockErr = nil;
             int actLockFd = acquireOsInputLock(&lockErr);
@@ -5410,26 +6001,101 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             releaseOsInputLock(actLockFd);
             if (!fOk) return [CmdResult fail:fErr ?: @"Failed to activate Safari tab" code:3];
         }
-
+        // G8 + C17 + C18 + C22 + G24 + G33 + G11: For multi-step `batch active`, bind to a single stable per-document marker
+        // `window.__sctlDocId`. Keep read-only rebind identity (`readDocId`/`readVerifyExpr`) separate from mutation-approved
+        // identity (`batchDocId`/`verifyExpr`) while `allowNavRebind == NO` so read-only steps cannot move a subsequent click.
+        __block NSString *batchDocId = nil;
+        if (pinnedActiveBatch) {
+            NSString *initDoc = nil;
+            NSString *tokVerify = plantDocIdOnTab(w, t, batchDeadline - nowMono(), NO, NULL, &initDoc, &err, &code);
+            if (!tokVerify) {
+                if (nowMono() >= batchDeadline || [err isEqualToString:@"BATCH_TIMEOUT"]) return makeBatchTimeoutResult(0, @[]);
+                return [CmdResult fail:err ?: @"Failed to bind batch active tab identity" code:code ?: 2];
+            }
+            batchDocId = initDoc;
+            verifyExpr = tokVerify;
+            expectedUrl = nil;
+        }
+        __block NSString *readDocId = batchDocId;
+        __block NSString *readVerifyExpr = verifyExpr;
+        __block BOOL allowNavRebind = NO;
         NSMutableArray *receipt = [NSMutableArray array];
+        // N-R5-3 + G7: Consistently return structured BATCH_TIMEOUT JSON whenever batchDeadline is exhausted on any step.
+        CmdResult *(^batchFailResult)(NSUInteger, NSString *, int) = ^CmdResult *(NSUInteger stepIdx, NSString *e, int c) {
+            if (nowMono() >= batchDeadline || [e isEqualToString:@"BATCH_TIMEOUT"]) {
+                return makeBatchTimeoutResult(stepIdx, receipt);
+            }
+            return [CmdResult fail:e code:c];
+        };
+        NSString *(^evalBatchVerified)(NSString *, double, BOOL, NSString **, int *) = ^NSString *(NSString *callExpr, double lim, BOOL isReadOnlyStep, NSString **eOut, int *cOut) {
+            BOOL useReadLane = (pinnedActiveBatch && isReadOnlyStep && !allowNavRebind);
+            BOOL canRebind = isReadOnlyStep ? YES : allowNavRebind;
+            NSString *curVer = useReadLane ? readVerifyExpr : verifyExpr;
+            BOOL shifted = NO;
+            NSString *r = evalRuntimeOnVerifiedTabEx(w, t, curVer, callExpr, NO, lim, eOut, cOut, &shifted);
+            while (!r && shifted && nowMono() < batchDeadline) {
+                NSString *tmpDoc = useReadLane ? readDocId : batchDocId;
+                NSString *tmpVer = curVer;
+                int tmpW = w;
+                if (rebindPinnedTabLoop(t, canRebind, batchDeadline, YES, &tmpDoc, &tmpVer, &tmpW)) {
+                    w = tmpW;
+                    curVer = tmpVer;
+                    if (useReadLane) {
+                        readDocId = tmpDoc;
+                        readVerifyExpr = tmpVer;
+                    } else {
+                        batchDocId = tmpDoc;
+                        verifyExpr = tmpVer;
+                        expectedUrl = nil;
+                    }
+                    double rem2 = MIN(lim, batchDeadline - nowMono());
+                    if (rem2 <= 0) {
+                        if (eOut) *eOut = @"BATCH_TIMEOUT";
+                        if (cOut) *cOut = 2;
+                        return nil;
+                    }
+                    shifted = NO;
+                    r = evalRuntimeOnVerifiedTabEx(w, t, curVer, callExpr, NO, rem2, eOut, cOut, &shifted);
+                } else {
+                    break;
+                }
+            }
+            return r;
+        };
         BOOL mixedArmedSettle = NO;
+        BOOL unconfirmedHistoryLast = NO;
         NSString *ensureArmJS = settleEnsureArmJS();
         NSString *pendingNavPrevUrl = nil;
         NSString *pendingNavTok = nil;
+        BOOL pendingNavRejectBlank = NO;
         for (NSUInteger i = 0; i < steps.count; i++) {
             double rem = batchDeadline - nowMono();
-            if (rem <= 0) {
-                return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": @"BATCH_TIMEOUT", @"steps": receipt, @"receipt": receipt}, NO) code:2];
+            if (rem <= 0) return makeBatchTimeoutResult(i, receipt);
+            if (pinnedBatchWid > 0) {
+                NSString *curOp = [steps[i][@"op"] isKindOfClass:[NSString class]] ? steps[i][@"op"] : @"";
+                if (![curOp isEqualToString:@"sleep"]) {
+                    if (!refreshPinnedWin(t, NO, batchDeadline, &w)) {
+                        invalidateTabCache();
+                        return batchFailResult(i, @"Tab identity changed (window closed) during batch.", 2);
+                    }
+                    rem = batchDeadline - nowMono();
+                    if (rem <= 0) return makeBatchTimeoutResult(i, receipt);
+                }
             }
             if (isCoalescable(steps[i]) && i + 1 < steps.count && isCoalescable(steps[i + 1])) {
                 NSMutableArray *chunk = [NSMutableArray array];
                 BOOL chunkMutating = NO;
+                BOOL chunkMayNavigate = NO;
                 NSUInteger j = i;
                 while (j < steps.count && isCoalescable(steps[j])) {
                     NSMutableDictionary *st = [steps[j] mutableCopy];
                     st[@"_stepIdx"] = @(j);
-                    if (!batchStepIsReadOnly(st)) chunkMutating = YES;
                     NSString *op = st[@"op"] ?: @"";
+                    if (!batchStepIsReadOnly(st)) {
+                        chunkMutating = YES;
+                        // C1/G1: scroll does not navigate by itself, so a [scroll, read] chunk must not enable allowNavRebind.
+                        if (![op isEqualToString:@"scroll"]) chunkMayNavigate = YES;
+                    }
                     if ([op isEqualToString:@"fill"] && [st[@"files"] isKindOfClass:[NSDictionary class]]) {
                         NSMutableDictionary *fd = [NSMutableDictionary dictionary];
                         for (NSString *k in (NSDictionary *)st[@"files"]) {
@@ -5455,8 +6121,8 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
                 if (needBatchSettle && chunkMutating) mixedArmedSettle = YES;
-                NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, NO, MIN(25.0, rem), &err, &code);
-                if (!raw) return [CmdResult fail:err code:code];
+                NSString *raw = evalBatchVerified(call, MIN(25.0, rem), !chunkMutating, &err, &code);
+                if (!raw) return batchFailResult(i, err, code);
                 NSDictionary *cr = jsonParse(raw);
                 if (![cr isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from coalesced batch" code:3];
                 NSArray *subReceipt = cr[@"receipt"];
@@ -5479,6 +6145,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if (chunkMutating) {
                     pendingNavPrevUrl = nil;
                     pendingNavTok = nil;
+                    if (chunkMayNavigate) allowNavRebind = YES;
                 }
                 i = j - 1;
                 continue;
@@ -5487,9 +6154,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             NSString *op = s[@"op"] ?: @"";
             if ([op isEqualToString:@"sleep"]) {
                 double sec = s[@"seconds"] ? [s[@"seconds"] doubleValue] : 0.5;
-                if (sec > rem) {
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": @"BATCH_TIMEOUT", @"steps": receipt, @"receipt": receipt}, NO) code:2];
-                }
+                if (sec > rem) return makeBatchTimeoutResult(i, receipt);
                 if (sec > 0) usleep((useconds_t)(sec * 1e6));
                 [receipt addObject:@{@"step": @(i), @"op": op, @"ok": @YES}];
             } else if ([op isEqualToString:@"navigate"]) {
@@ -5502,14 +6167,35 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 }
                 NSString *stepNavTok = nil;
                 BOOL stepNavTokSet = NO, stepSameDocHash = NO;
-                if (wantSnapshot || waitExpr.length > 0 || s[@"verify"] != nil) {
+                BOOL hasNextStep = (i + 1 < steps.count);
+                if (wantSnapshot || waitExpr.length > 0 || s[@"verify"] != nil || hasNextStep || pinnedActiveBatch) {
                     stepNavTok = uniqueSentinel(@"BNAV");
                     NSString *tErr = nil; int tCode = 0;
-                    NSString *tokJs = [NSString stringWithFormat:
-                        @"(()=>{window.__sctlNavTok=%@;try{const a=new URL(location.href),b=new URL(%@,location.href);"
-                        @"return (a.origin===b.origin&&a.pathname===b.pathname&&a.search===b.search&&b.hash!==''&&b.hash!==a.hash)?'same':'new';}catch(e){return 'new';}})()",
-                        jsonStringLiteral(stepNavTok), jsonStringLiteral(url)];
-                    NSString *tRes = aeRunJSOnTabSync(w, t, tokJs, NO, MIN(3.0, rem), &tErr, &tCode);
+                    NSString *navMiss = uniqueSentinel(@"TAB_MISS");
+                    double navRem = batchDeadline - nowMono();
+                    if (navRem <= 0) return makeBatchTimeoutResult(i, receipt);
+                    NSString *tokJs = wrapVerifiedRawJS(verifyExpr, navMiss, buildNavTokenClassifyJS(stepNavTok, url));
+                    NSString *tRes = aeRunJSOnTabSync(w, t, tokJs, NO, MIN(3.0, navRem), &tErr, &tCode);
+                    while (verifyExpr.length > 0 && [tRes isEqualToString:navMiss] && nowMono() < batchDeadline) {
+                        if (!rebindPinnedTabLoop(t, allowNavRebind, batchDeadline, YES, &batchDocId, &verifyExpr, &w)) break;
+                        expectedUrl = nil;
+                        double navRem2 = batchDeadline - nowMono();
+                        if (navRem2 <= 0) return makeBatchTimeoutResult(i, receipt);
+                        tokJs = wrapVerifiedRawJS(verifyExpr, navMiss, buildNavTokenClassifyJS(stepNavTok, url));
+                        tRes = aeRunJSOnTabSync(w, t, tokJs, NO, MIN(3.0, navRem2), &tErr, &tCode);
+                    }
+                    // G12: Fail closed if pre-navigate identity verification fails or returns unexpected output.
+                    if (!tRes && (verifyExpr.length > 0 || pinnedActiveBatch || nowMono() >= batchDeadline)) {
+                        return batchFailResult(i, tErr ?: @"Failed to verify tab identity before batch navigate.", tCode ?: 2);
+                    }
+                    if (verifyExpr.length > 0 && [tRes isEqualToString:navMiss]) {
+                        invalidateTabCache();
+                        return batchFailResult(i, @"Tab identity changed before batch navigate.", 2);
+                    }
+                    if (pinnedActiveBatch && ![tRes isEqualToString:@"same"] && ![tRes isEqualToString:@"new"]) {
+                        invalidateTabCache();
+                        return batchFailResult(i, @"Tab identity verification returned unexpected result before batch navigate.", 2);
+                    }
                     if ([tRes isEqualToString:@"same"]) { stepNavTokSet = YES; stepSameDocHash = YES; }
                     else if ([tRes isEqualToString:@"new"]) { stepNavTokSet = YES; stepSameDocHash = NO; }
                 }
@@ -5536,18 +6222,16 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 });
                 if (tabMismatch) {
                     invalidateTabCache();
-                    return [CmdResult fail:@"Tab identity changed before batch navigate." code:2];
+                    return batchFailResult(i, @"Tab identity changed before batch navigate.", 2);
                 }
                 if (!ok) {
-                    if ([nErr isEqualToString:@"BATCH_TIMEOUT"] || nowMono() >= batchDeadline) {
-                        return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": @"BATCH_TIMEOUT", @"steps": receipt, @"receipt": receipt}, NO) code:2];
-                    }
-                    return [CmdResult fail:nErr ?: @"navigate failed" code:3];
+                    return batchFailResult(i, nErr ?: @"navigate failed", 3);
                 }
                 invalidateTabCache();
                 needleLower = nil;
                 NSMutableDictionary *entry = [@{@"step": @(i), @"op": op, @"ok": @YES, @"url": url} mutableCopy];
                 BOOL expectUrlChange = (prevUrl.length > 0 && ![canonicalizeBrowserUrl(url) isEqualToString:canonicalizeBrowserUrl(prevUrl)]);
+                BOOL navRejectBlank = (!stepSameDocHash && ![canonicalizeBrowserUrl(url) isEqualToString:@"about:blank"]);
                 if (s[@"verify"]) {
                     double stepLim = s[@"verifyTimeout"] ? [s[@"verifyTimeout"] doubleValue] : 10.0;
                     double dl = MIN(batchDeadline, nowMono() + stepLim);
@@ -5558,19 +6242,44 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                         : (expectUrlChange
                             ? [NSString stringWithFormat:@"(location.href !== %@ && Boolean(%@))", jsonStringLiteral(prevUrl), rawVer]
                             : rawVer);
-                    NSDictionary *vr = waitExprOnTabDeadline(w, t, nil, verExpr, dl, 0);
+                    NSDictionary *vr = waitNavCommitVerifiedWin(&w, t, verExpr, navRejectBlank, dl, 0);
                     entry[@"verified"] = vr[@"ok"];
                     entry[@"verifyMs"] = vr[@"elapsedMs"];
                     if (![vr[@"ok"] boolValue]) {
                         entry[@"ok"] = @NO;
                         [receipt addObject:entry];
-                        NSString *reason = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : @"VERIFY_TIMEOUT";
+                        NSString *reason = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : ([vr[@"tabChanged"] boolValue] ? @"TAB_CHANGED" : @"VERIFY_TIMEOUT");
                         return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": reason, @"steps": receipt, @"receipt": receipt}, NO) code:2];
                     }
                 }
+                BOOL commitWaited = NO;
+                if (!s[@"verify"] && hasNextStep && !stepSameDocHash && stepNavTokSet && stepNavTok.length > 0) {
+                    // F5 + N-R8-1 + G1: Wait for non-blank document commit on verified window before advancing.
+                    NSString *commitExpr = [NSString stringWithFormat:@"window.__sctlNavTok !== %@", jsonStringLiteral(stepNavTok)];
+                    NSDictionary *cr = waitNavCommitVerifiedWin(&w, t, commitExpr, navRejectBlank, batchDeadline, 0);
+                    if (![cr[@"ok"] boolValue]) {
+                        entry[@"ok"] = @NO;
+                        [receipt addObject:entry];
+                        if ([cr[@"tabChanged"] boolValue] && nowMono() < batchDeadline) {
+                            return [CmdResult fail:@"Tab identity changed during batch navigate." code:2];
+                        }
+                        return makeBatchTimeoutResult(i, receipt);
+                    }
+                    commitWaited = YES;
+                }
+                // G4: For pinned active batches, verify window ID, tab count, and that old docId did not move to another tab
+                // BEFORE trusting the post-navigation tab or planting a new document ID!
+                if (pinnedActiveBatch && (s[@"verify"] != nil || commitWaited || stepSameDocHash)) {
+                    BOOL rejectBlank = (!stepSameDocHash && ![canonicalizeBrowserUrl(url) isEqualToString:@"about:blank"]);
+                    if (!rebindPinnedTabLoop(t, YES, batchDeadline, rejectBlank, &batchDocId, &verifyExpr, &w)) {
+                        invalidateTabCache();
+                        return batchFailResult(i, @"Tab identity changed during batch navigate.", 2);
+                    }
+                    expectedUrl = nil;
+                }
                 // H3: Strictly bind tab identity to the confirmed destination URL (NEVER prevUrl on A -> B, NEVER widened to origin!)
                 __block NSString *postNavUrl = @"";
-                if (s[@"verify"]) {
+                if (s[@"verify"] || commitWaited) {
                     if (batchDeadline - nowMono() > 0) {
                         dispatch_sync(gAEQueue, ^{
                             double qRem = batchDeadline - nowMono();
@@ -5591,29 +6300,38 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                         usleep((useconds_t)(MIN(0.020, pRem) * 1e6));
                     }
                 }
-                BOOL tokenVerified = (s[@"verify"] != nil && !stepSameDocHash && stepNavTokSet && stepNavTok.length > 0);
+                BOOL tokenVerified = ((s[@"verify"] != nil || commitWaited) && !stepSameDocHash && stepNavTokSet && stepNavTok.length > 0);
                 if (postNavUrl.length > 0 && (tokenVerified || !expectUrlChange || ![postNavUrl isEqualToString:prevUrl])) {
-                    expectedUrl = postNavUrl;
-                    verifyExpr = buildUrlEqualsExpr(postNavUrl);
+                    if (!pinnedActiveBatch) {
+                        expectedUrl = postNavUrl;
+                        verifyExpr = buildUrlEqualsExpr(postNavUrl);
+                    }
                     entry[@"url"] = postNavUrl;
                 } else if (!s[@"verify"] && url.length > 0) {
-                    expectedUrl = url;
-                    verifyExpr = buildUrlEqualsExpr(url);
+                    if (!pinnedActiveBatch) {
+                        expectedUrl = url;
+                        verifyExpr = buildUrlEqualsExpr(url);
+                    }
                 } else {
                     NSString *reason = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : @"NAVIGATE_URL_UNCONFIRMED";
                     entry[@"ok"] = @NO;
                     [receipt addObject:entry];
                     return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": reason, @"steps": receipt, @"receipt": receipt}, NO) code:2];
                 }
+                if (pinnedActiveBatch) expectedUrl = nil;
+                allowNavRebind = YES;
+                unconfirmedHistoryLast = NO;
                 [receipt addObject:entry];
-                pendingNavTok = (!s[@"verify"] && stepNavTokSet && !stepSameDocHash) ? stepNavTok : nil;
-                pendingNavPrevUrl = (!s[@"verify"] && expectUrlChange && pendingNavTok.length == 0) ? prevUrl : nil;
+                pendingNavTok = (!s[@"verify"] && !commitWaited && stepNavTokSet && !stepSameDocHash) ? stepNavTok : nil;
+                pendingNavPrevUrl = (!s[@"verify"] && !commitWaited && expectUrlChange && pendingNavTok.length == 0) ? prevUrl : nil;
+                pendingNavRejectBlank = (pendingNavTok.length > 0 || pendingNavPrevUrl.length > 0) ? navRejectBlank : NO;
             } else if ([op isEqualToString:@"back"] || [op isEqualToString:@"forward"] || [op isEqualToString:@"reload"]) {
                 pendingNavPrevUrl = nil;
                 pendingNavTok = nil;
                 NSString *reloadTok = nil;
+                BOOL hasNextStep = (i + 1 < steps.count);
                 NSString *navStmt = [op isEqualToString:@"back"] ? @"history.back();" : ([op isEqualToString:@"forward"] ? @"history.forward();" : @"location.reload();");
-                if ([op isEqualToString:@"reload"] && (wantSnapshot || waitExpr.length > 0)) {
+                if ([op isEqualToString:@"reload"] && (wantSnapshot || waitExpr.length > 0 || hasNextStep)) {
                     reloadTok = uniqueSentinel(@"BRLD");
                     navStmt = [NSString stringWithFormat:@"window.__sctlNavTok=%@;location.reload();", jsonStringLiteral(reloadTok)];
                 }
@@ -5626,12 +6344,45 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 NSString *missTok = uniqueSentinel(@"TAB_MISS");
                 NSString *vjs = wrapVerifiedRawJS(verifyExpr, missTok, js);
                 NSString *u = aeRunJSOnTabSync(w, t, vjs, NO, MIN(10.0, rem), &err, &code);
-                if (!u) return [CmdResult fail:err code:code];
+                while (u && verifyExpr.length > 0 && [u isEqualToString:missTok] && nowMono() < batchDeadline) {
+                    if (!rebindPinnedTabLoop(t, allowNavRebind, batchDeadline, YES, &batchDocId, &verifyExpr, &w)) break;
+                    expectedUrl = nil;
+                    double navRem2 = batchDeadline - nowMono();
+                    if (navRem2 <= 0) return makeBatchTimeoutResult(i, receipt);
+                    vjs = wrapVerifiedRawJS(verifyExpr, missTok, js);
+                    u = aeRunJSOnTabSync(w, t, vjs, NO, MIN(10.0, navRem2), &err, &code);
+                }
+                if (!u) return batchFailResult(i, err, code);
                 if (verifyExpr.length > 0 && [u isEqualToString:missTok]) {
                     invalidateTabCache();
-                    return [CmdResult fail:@"Tab identity changed before navigation step." code:2];
+                    return batchFailResult(i, @"Tab identity changed before navigation step.", 2);
                 }
-                if (reloadTok.length > 0) pendingNavTok = reloadTok;
+                if (reloadTok.length > 0 && hasNextStep) {
+                    // F5 + N-R8-1 + G1: Wait for non-blank reload commit on verified window before advancing.
+                    NSString *commitExpr = [NSString stringWithFormat:@"window.__sctlNavTok !== %@", jsonStringLiteral(reloadTok)];
+                    NSDictionary *rr = waitNavCommitVerifiedWin(&w, t, commitExpr, YES, batchDeadline, 0);
+                    if (![rr[@"ok"] boolValue]) {
+                        NSString *reason = ([rr[@"tabChanged"] boolValue] && nowMono() < batchDeadline) ? @"TAB_CHANGED" : @"BATCH_TIMEOUT";
+                        [receipt addObject:@{@"step": @(i), @"op": op, @"ok": @NO, @"url": u, @"error": reason}];
+                        if ([reason isEqualToString:@"TAB_CHANGED"]) {
+                            return [CmdResult fail:@"Tab identity changed during batch reload." code:2];
+                        }
+                        return makeBatchTimeoutResult(i, receipt);
+                    }
+                    reloadTok = nil;
+                    if (pinnedActiveBatch) {
+                        // G4: Verify tab identity (wid, tabCount, docId not on another tab) before re-binding after reload.
+                        if (!rebindPinnedTabLoop(t, YES, batchDeadline, YES, &batchDocId, &verifyExpr, &w)) {
+                            invalidateTabCache();
+                            return batchFailResult(i, @"Tab identity changed during batch reload.", 2);
+                        }
+                        expectedUrl = nil;
+                    }
+                }
+                if (reloadTok.length > 0) {
+                    pendingNavTok = reloadTok;
+                    pendingNavRejectBlank = !isBlankBrowserUrl(u);
+                }
                 NSString *reportNavUrl = u;
                 if (![op isEqualToString:@"reload"]) {
                     invalidateTabCache();
@@ -5651,29 +6402,43 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                         usleep((useconds_t)(MIN(0.025, hRem) * 1e6));
                     }
                     if (postHistUrl.length > 0 && ![postHistUrl isEqualToString:u]) {
-                        expectedUrl = postHistUrl;
-                        verifyExpr = buildUrlEqualsExpr(postHistUrl);
                         reportNavUrl = postHistUrl;
+                        if (pinnedActiveBatch) {
+                            // G4: Verify tab identity before re-binding after back/forward.
+                            BOOL rejectBlank = ![canonicalizeBrowserUrl(postHistUrl) isEqualToString:@"about:blank"];
+                            if (!rebindPinnedTabLoop(t, YES, batchDeadline, rejectBlank, &batchDocId, &verifyExpr, &w)) {
+                                invalidateTabCache();
+                                return batchFailResult(i, @"Tab identity changed during history navigation.", 2);
+                            }
+                            expectedUrl = nil;
+                        } else {
+                            expectedUrl = postHistUrl;
+                            verifyExpr = buildUrlEqualsExpr(postHistUrl);
+                        }
+                        unconfirmedHistoryLast = NO;
                     } else if (i + 1 < steps.count) {
                         NSString *reason = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : @"HISTORY_NAV_UNCONFIRMED";
                         [receipt addObject:@{@"step": @(i), @"op": op, @"ok": @NO, @"url": u, @"error": reason}];
                         return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": reason, @"steps": receipt, @"receipt": receipt}, NO) code:2];
+                    } else if (pinnedActiveBatch) {
+                        // G25: Keep the existing document token for pinned batches and allow verified rebind if history commits later.
+                        expectedUrl = nil;
+                        unconfirmedHistoryLast = NO;
                     } else {
                         expectedUrl = nil;
                         verifyExpr = @"false";
+                        unconfirmedHistoryLast = YES;
                     }
+                } else {
+                    unconfirmedHistoryLast = NO;
                 }
+                allowNavRebind = YES;
                 [receipt addObject:@{@"step": @(i), @"op": op, @"ok": @YES, @"url": reportNavUrl}];
             } else if ([op isEqualToString:@"click"]) {
                 BOOL skipIfVer = s[@"skipIfVerified"] != nil ? isStrictJsonTrue(s[@"skipIfVerified"]) : YES;
-                if (s[@"verify"] && skipIfVer && checkExprOnceOnTab(w, t, verifyExpr, [NSString stringWithFormat:@"%@", s[@"verify"]], rem)) {
-                    [receipt addObject:@{@"step": @(i), @"op": op, @"ok": @YES, @"skipped": @YES, @"reason": @"ALREADY_VERIFIED"}];
-                    continue;
-                }
                 double clickRem = batchDeadline - nowMono();
-                if (clickRem <= 0) {
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": @"BATCH_TIMEOUT", @"steps": receipt, @"receipt": receipt}, NO) code:2];
-                }
+                if (clickRem <= 0) return makeBatchTimeoutResult(i, receipt);
+                double clickCallLim = MIN(15.0, clickRem);
                 NSString *q = s[@"ref"] ?: s[@"query"] ?: s[@"text"] ?: s[@"selector"] ?: @"";
                 BOOL isCss = isStrictJsonTrue(s[@"css"]) || (s[@"selector"] != nil && s[@"ref"] == nil);
                 BOOL stepAllow = allowSubmit && isStrictJsonTrue(s[@"allowSubmit"]);
@@ -5686,32 +6451,52 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 NSString *call = needBatchSettle
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
-                if (needBatchSettle) mixedArmedSettle = YES;
+                // G30 + G5 + C10: Evaluate skipIfVerified atomically inside the same verified call as click, AND enforce an
+                // absolute epoch-ms deadline right after verify so retries after rebind/runtime-init still never click late.
+                if (s[@"verify"] && skipIfVer) {
+                    long long clickAbsEndMs = (long long)llround(([[NSDate date] timeIntervalSince1970] + clickCallLim) * 1000.0);
+                    call = [NSString stringWithFormat:
+                        @"(()=>{const _ss=window.__sctl.safeStringify||JSON.stringify;const _dl=%lld;try{if(Boolean(%@))return _ss({ok:true,skipped:true,reason:'ALREADY_VERIFIED'});}catch(e){}if(Date.now()>=_dl)return _ss({ok:false,error:'BATCH_TIMEOUT',reason:'BATCH_TIMEOUT'});return %@;})()",
+                        clickAbsEndMs, [NSString stringWithFormat:@"%@", s[@"verify"]], call];
+                }
                 pendingNavPrevUrl = nil;
                 pendingNavTok = nil;
-                NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, NO, MIN(15.0, clickRem), &err, &code);
-                if (!raw) return [CmdResult fail:err code:code];
+                NSString *raw = evalBatchVerified(call, clickCallLim, NO, &err, &code);
+                if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch click" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
+                if ([r[@"skipped"] boolValue]) {
+                    [receipt addObject:@{@"step": @(i), @"op": op, @"ok": @YES, @"skipped": @YES, @"reason": @"ALREADY_VERIFIED"}];
+                    continue;
+                }
+                if ([r[@"reason"] isEqualToString:@"BATCH_TIMEOUT"] || [r[@"error"] isEqualToString:@"BATCH_TIMEOUT"]) {
+                    return makeBatchTimeoutResult(i, receipt);
+                }
+                // C4 + N6: Only mark settle armed when click actually ran (not skipped by skipIfVerified).
+                if (needBatchSettle) mixedArmedSettle = YES;
+                if ([r[@"ok"] boolValue]) allowNavRebind = YES;
                 if ([r[@"ok"] boolValue] && s[@"verify"]) {
                     double stepLim = s[@"verifyTimeout"] ? [s[@"verifyTimeout"] doubleValue] : 5.0;
                     double dl = MIN(batchDeadline, nowMono() + stepLim);
                     NSString *clickVerifyTab = verifyExpr.length > 0
                         ? (needleLower.length > 0 ? [NSString stringWithFormat:@"(location.href.toLowerCase().includes(%@)||document.title.toLowerCase().includes(%@))", jsonStringLiteral(needleLower), jsonStringLiteral(needleLower)] : verifyExpr)
                         : nil;
-                    NSDictionary *vr = waitExprOnTabDeadline(w, t, clickVerifyTab, [NSString stringWithFormat:@"%@", s[@"verify"]], dl, 0);
+                    NSString *clickTabVer = clickVerifyTab;
+                    NSDictionary *vr = waitPinnedWithRebind(&w, t, &clickTabVer, &batchDocId, YES, nil, nil, nil, [NSString stringWithFormat:@"%@", s[@"verify"]], dl, 0, NULL, NULL);
+                    if (pinnedActiveBatch && clickTabVer.length > 0) verifyExpr = clickTabVer;
                     r[@"verified"] = vr[@"ok"];
                     r[@"verifyMs"] = vr[@"elapsedMs"];
                     if (![vr[@"ok"] boolValue]) {
                         r[@"ok"] = @NO;
-                        r[@"error"] = [vr[@"tabChanged"] boolValue] ? @"TAB_CHANGED" : ((nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : @"VERIFY_TIMEOUT");
+                        // N1: Check batchDeadline before tabChanged so deadline expiry returns BATCH_TIMEOUT (exit 2).
+                        r[@"error"] = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : ([vr[@"tabChanged"] boolValue] ? @"TAB_CHANGED" : @"VERIFY_TIMEOUT");
                     }
                 }
                 r[@"step"] = @(i); r[@"op"] = op;
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
-                    int rc = ([r[@"blocked"] boolValue] || [r[@"ambiguous"] boolValue]) ? 4 : (([r[@"error"] isEqualToString:@"VERIFY_TIMEOUT"] || [r[@"error"] isEqualToString:@"BATCH_TIMEOUT"]) ? 2 : 3);
+                    int rc = ([r[@"blocked"] boolValue] || [r[@"ambiguous"] boolValue]) ? 4 : (([r[@"error"] isEqualToString:@"VERIFY_TIMEOUT"] || [r[@"error"] isEqualToString:@"BATCH_TIMEOUT"] || [r[@"error"] isEqualToString:@"TAB_CHANGED"]) ? 2 : 3);
                     return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": r[@"error"] ?: @"STEP_FAILED", @"steps": receipt, @"receipt": receipt}, NO) code:rc];
                 }
             } else if ([op isEqualToString:@"fill"]) {
@@ -5732,19 +6517,20 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
                 if (needBatchSettle) mixedArmedSettle = YES;
-                NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, NO, MIN(15.0, rem), &err, &code);
-                if (!raw) return [CmdResult fail:err code:code];
+                NSString *raw = evalBatchVerified(call, MIN(15.0, rem), NO, &err, &code);
+                if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch fill" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
+                if ([r[@"ok"] boolValue]) allowNavRebind = YES;
                 if ([r[@"ok"] boolValue] && s[@"verify"]) {
                     double stepLim = s[@"verifyTimeout"] ? [s[@"verifyTimeout"] doubleValue] : 5.0;
                     double dl = MIN(batchDeadline, nowMono() + stepLim);
-                    NSDictionary *vr = waitExprOnTabDeadline(w, t, verifyExpr, [NSString stringWithFormat:@"%@", s[@"verify"]], dl, 0);
+                    NSDictionary *vr = waitPinnedWithRebind(&w, t, &verifyExpr, &batchDocId, YES, nil, nil, nil, [NSString stringWithFormat:@"%@", s[@"verify"]], dl, 0, NULL, NULL);
                     r[@"verified"] = vr[@"ok"];
                     r[@"verifyMs"] = vr[@"elapsedMs"];
                     if (![vr[@"ok"] boolValue]) {
-                        NSString *reason = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : @"VERIFY_TIMEOUT";
+                        NSString *reason = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : ([vr[@"tabChanged"] boolValue] ? @"TAB_CHANGED" : @"VERIFY_TIMEOUT");
                         r[@"ok"] = @NO; r[@"error"] = reason;
                         r[@"step"] = @(i); r[@"op"] = op;
                         [receipt addObject:r];
@@ -5770,9 +6556,18 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 double pollDl = MIN(batchDeadline, nowMono() + (wms / 1000.0));
                 int selArmMode = needBatchSettle ? (mixedArmedSettle ? 2 : 1) : 0;
                 if (needBatchSettle) mixedArmedSettle = YES;
-                NSDictionary *res = runSelectOnTab(w, t, verifyExpr, [NSString stringWithFormat:@"%@", ctrl], isCss, [NSString stringWithFormat:@"%@", s[@"value"] ?: @""], NO, stepAllow, selArmMode, batchDeadline, pollDl, &err, &code);
-                if (!res) return [CmdResult fail:err code:code];
+                BOOL selInitialShifted = NO;
+                NSDictionary *res = runSelectOnTabEx(w, t, verifyExpr, [NSString stringWithFormat:@"%@", ctrl], isCss, [NSString stringWithFormat:@"%@", s[@"value"] ?: @""], NO, stepAllow, selArmMode, batchDeadline, pollDl, &err, &code, &selInitialShifted);
+                while (!res && selInitialShifted && nowMono() < batchDeadline) {
+                    if (!rebindPinnedTabLoop(t, allowNavRebind, batchDeadline, YES, &batchDocId, &verifyExpr, &w)) break;
+                    expectedUrl = nil;
+                    if (batchDeadline - nowMono() <= 0) return makeBatchTimeoutResult(i, receipt);
+                    selInitialShifted = NO;
+                    res = runSelectOnTabEx(w, t, verifyExpr, [NSString stringWithFormat:@"%@", ctrl], isCss, [NSString stringWithFormat:@"%@", s[@"value"] ?: @""], NO, stepAllow, selArmMode, batchDeadline, pollDl, &err, &code, &selInitialShifted);
+                }
+                if (!res) return batchFailResult(i, err, code);
                 NSMutableDictionary *r = [res mutableCopy];
+                if ([r[@"ok"] boolValue]) allowNavRebind = YES;
                 r[@"step"] = @(i); r[@"op"] = op;
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
@@ -5793,11 +6588,12 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if (needBatchSettle) mixedArmedSettle = YES;
                 pendingNavPrevUrl = nil;
                 pendingNavTok = nil;
-                NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, NO, MIN(15.0, rem), &err, &code);
-                if (!raw) return [CmdResult fail:err code:code];
+                NSString *raw = evalBatchVerified(call, MIN(15.0, rem), NO, &err, &code);
+                if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch press" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
+                if ([r[@"ok"] boolValue]) allowNavRebind = YES;
                 r[@"step"] = @(i); r[@"op"] = op;
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
@@ -5811,8 +6607,8 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
                 if (needBatchSettle) mixedArmedSettle = YES;
-                NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, NO, MIN(15.0, rem), &err, &code);
-                if (!raw) return [CmdResult fail:err code:code];
+                NSString *raw = evalBatchVerified(call, MIN(15.0, rem), NO, &err, &code);
+                if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch scroll" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
@@ -5831,11 +6627,12 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
                 if (needBatchSettle) mixedArmedSettle = YES;
-                NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, NO, MIN(15.0, rem), &err, &code);
-                if (!raw) return [CmdResult fail:err code:code];
+                NSString *raw = evalBatchVerified(call, MIN(15.0, rem), NO, &err, &code);
+                if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch upload" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
+                if ([r[@"ok"] boolValue]) allowNavRebind = YES;
                 r[@"step"] = @(i); r[@"op"] = op;
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
@@ -5845,10 +6642,14 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 double stepLim = s[@"timeout"] ? [s[@"timeout"] doubleValue] : 15.0;
                 double dl = MIN(batchDeadline, nowMono() + stepLim);
                 NSString *updVerify = nil, *updUrl = nil;
-                NSDictionary *vr = waitExprOnTabDeadlineEx(w, t, verifyExpr, expectedUrl, needleLower, batchMatchType, [NSString stringWithFormat:@"%@", s[@"expr"] ?: @"true"], dl, s[@"interval"] ? [s[@"interval"] doubleValue] : 0, &updVerify, &updUrl);
+                // C1 + G11: Always allow verified same-tab rebind during read-only `wait`, but keep mutation identity
+                // (`verifyExpr`/`batchDocId`) isolated when `allowNavRebind == NO` so an external nav cannot move a later click.
+                NSDictionary *vr = (pinnedActiveBatch && !allowNavRebind)
+                    ? waitPinnedWithRebind(&w, t, &readVerifyExpr, &readDocId, YES, expectedUrl, needleLower, batchMatchType, [NSString stringWithFormat:@"%@", s[@"expr"] ?: @"true"], dl, s[@"interval"] ? [s[@"interval"] doubleValue] : 0, &updVerify, &updUrl)
+                    : waitPinnedWithRebind(&w, t, &verifyExpr, &batchDocId, YES, expectedUrl, needleLower, batchMatchType, [NSString stringWithFormat:@"%@", s[@"expr"] ?: @"true"], dl, s[@"interval"] ? [s[@"interval"] doubleValue] : 0, &updVerify, &updUrl);
                 if ([vr[@"ok"] boolValue]) {
-                    if (updVerify.length > 0) verifyExpr = updVerify;
-                    if (updUrl.length > 0) expectedUrl = updUrl;
+                    if (updVerify.length > 0 && !pinnedActiveBatch) verifyExpr = updVerify;
+                    if (updUrl.length > 0 && !pinnedActiveBatch) expectedUrl = updUrl;
                 }
                 NSMutableDictionary *r = [vr mutableCopy];
                 r[@"step"] = @(i); r[@"op"] = op;
@@ -5859,6 +6660,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 }
             } else if ([op isEqualToString:@"net"]) {
                 NSString *action = [NSString stringWithFormat:@"%@", s[@"action"] ?: @"read"];
+                BOOL netReadOnly = batchNetStepIsReadOnly(s);
                 NSDictionary *opts = @{
                     @"max": s[@"max"] ?: @200,
                     @"captureBodies": @(isStrictJsonTrue(s[@"captureBodies"])),
@@ -5866,8 +6668,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     @"clear": @(isStrictJsonTrue(s[@"clear"])),
                 };
                 NSString *call = [NSString stringWithFormat:@"window.__sctl.net(%@, %@)", jsonStringLiteral(action), jsonEncode(opts, NO)];
-                NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, NO, MIN(15.0, rem), &err, &code);
-                if (!raw) return [CmdResult fail:err code:code];
+                // G13 + C13: Only read without clear is read-only; mutating net steps gate on allowNavRebind without enabling it.
+                NSString *raw = evalBatchVerified(call, MIN(15.0, rem), netReadOnly, &err, &code);
+                if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch net" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
@@ -5888,33 +6691,49 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 }
                 NSString *vjs = wrapVerifiedRawJS(verifyExpr, missTok, userJs);
                 NSString *v = aeRunJSOnTabSync(w, t, vjs, NO, MIN(20.0, rem), &err, &code);
-                if (!v) return [CmdResult fail:err code:code];
+                while (v && verifyExpr.length > 0 && [v isEqualToString:missTok] && nowMono() < batchDeadline) {
+                    if (!rebindPinnedTabLoop(t, allowNavRebind, batchDeadline, YES, &batchDocId, &verifyExpr, &w)) break;
+                    expectedUrl = nil;
+                    double evalRem2 = batchDeadline - nowMono();
+                    if (evalRem2 <= 0) return makeBatchTimeoutResult(i, receipt);
+                    vjs = wrapVerifiedRawJS(verifyExpr, missTok, userJs);
+                    v = aeRunJSOnTabSync(w, t, vjs, NO, MIN(20.0, evalRem2), &err, &code);
+                }
+                if (!v) return batchFailResult(i, err, code);
                 if (verifyExpr.length > 0 && [v isEqualToString:missTok]) {
                     invalidateTabCache();
-                    return [CmdResult fail:@"Tab identity changed before batch eval." code:2];
+                    return batchFailResult(i, @"Tab identity changed before batch eval.", 2);
                 }
+                allowNavRebind = YES;
                 [receipt addObject:@{@"step": @(i), @"op": op, @"ok": @YES, @"value": v}];
             } else if ([op isEqualToString:@"read"]) {
+                NSNumber *readMax = s[@"max"] ?: s[@"maxText"] ?: @12000;
                 NSString *call = [NSString stringWithFormat:@"window.__sctl.read(%@)",
-                    jsonEncode(@{@"max": s[@"max"] ?: @12000, @"links": @(isStrictJsonTrue(s[@"links"])), @"forms": @(isStrictJsonTrue(s[@"forms"])), @"buttons": @(isStrictJsonTrue(s[@"buttons"]))}, NO)];
-                NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, NO, MIN(15.0, rem), &err, &code);
-                if (!raw) return [CmdResult fail:err code:code];
+                    jsonEncode(@{@"max": readMax, @"links": @(isStrictJsonTrue(s[@"links"])), @"forms": @(isStrictJsonTrue(s[@"forms"])), @"buttons": @(isStrictJsonTrue(s[@"buttons"]))}, NO)];
+                NSString *raw = evalBatchVerified(call, MIN(15.0, rem), YES, &err, &code);
+                if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch read" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
-                r[@"step"] = @(i); r[@"op"] = op; r[@"ok"] = @YES;
+                r[@"step"] = @(i); r[@"op"] = op;
+                if (r[@"ok"] == nil) r[@"ok"] = @YES;
                 [receipt addObject:r];
+                if (![r[@"ok"] boolValue]) {
+                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt}, NO) code:3];
+                }
             } else if ([op isEqualToString:@"snapshot"]) {
+                NSNumber *snapMax = s[@"maxText"] ?: s[@"max"] ?: @4000;
+                BOOL snapInter = isStrictJsonTrue(s[@"interactiveOnly"]) || isStrictJsonTrue(s[@"interactive"]);
                 NSString *call = [NSString stringWithFormat:@"window.__sctl.snapshot(%@)",
                     jsonEncode(@{
-                        @"maxText": s[@"maxText"] ?: @4000,
+                        @"maxText": snapMax,
                         @"maxRefs": s[@"maxRefs"] ?: @150,
-                        @"interactiveOnly": @(isStrictJsonTrue(s[@"interactiveOnly"])),
+                        @"interactiveOnly": @(snapInter),
                         @"diff": @(isStrictJsonTrue(s[@"diff"])),
                         @"compact": @(isStrictJsonTrue(s[@"compact"])),
                     }, NO)];
-                NSString *raw = evalRuntimeOnVerifiedTab(w, t, verifyExpr, call, NO, MIN(15.0, rem), &err, &code);
-                if (!raw) return [CmdResult fail:err code:code];
+                NSString *raw = evalBatchVerified(call, MIN(15.0, rem), YES, &err, &code);
+                if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch snapshot" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
@@ -5923,7 +6742,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             }
         }
         __block int reportTab = t > 0 ? t : 1;
-        if (t <= 0) dispatch_sync(gAEQueue, ^{ int ct = aeGetCurrentTabIndexLocked(); if (ct > 0) reportTab = ct; });
+        if (t <= 0) dispatch_sync(gAEQueue, ^{ double qRem = batchDeadline - nowMono(); if (qRem > 0) { int ct = aeGetCurrentTabIndexForWindowLockedWithTimeout(w, qRem); if (ct > 0) reportTab = ct; } });
         NSMutableDictionary *resp = [@{@"ok": @YES, @"window": @(w), @"tab": @(reportTab), @"steps": receipt} mutableCopy];
         NSMutableArray<NSString *> *navGuardParts = [NSMutableArray array];
         if (pendingNavPrevUrl.length > 0) {
@@ -5933,26 +6752,81 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             [navGuardParts addObject:[NSString stringWithFormat:@"window.__sctlNavTok !== %@", jsonStringLiteral(pendingNavTok)]];
         }
         NSString *pendingNavGuard = navGuardParts.count > 0 ? [navGuardParts componentsJoinedByString:@" && "] : nil;
+        // C2 + C21 + C23 + G4 + G11 + G14: Preserve token verification for pinned batches (using read-lane identity if
+        // no mutation ran), preserve matchType for read-only needle batches, and re-verify docId via rebindPinnedTabLoop
+        // after pendingNavGuard commits so reordered tabs never pass trailing wait/snapshot.
+        NSString *trailDocId = (pinnedActiveBatch && !allowNavRebind) ? readDocId : batchDocId;
+        NSString *trailVerify = nil;
+        if (pendingNavGuard.length == 0 && !unconfirmedHistoryLast) {
+            if (pinnedActiveBatch) trailVerify = allowNavRebind ? verifyExpr : readVerifyExpr;
+            else if (!batchMutating && needleLower.length > 0) {
+                trailVerify = buildTabVerifyExpr(needleLower, batchMatchType ?: @"url", nil, NO);
+            } else if (!batchMutating) {
+                trailVerify = verifyExpr;
+            }
+        }
         if (waitExpr.length > 0) {
+            if (!refreshPinnedWin(reportTab, trailVerify.length == 0, batchDeadline, &w)) {
+                invalidateTabCache();
+                if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, receipt);
+                return [CmdResult fail:@"Tab identity changed during batch." code:2];
+            }
+            resp[@"window"] = @(w);
             NSString *effWaitExpr = pendingNavGuard.length > 0
                 ? [NSString stringWithFormat:@"(%@ && document.readyState === 'complete' && Boolean(%@))", pendingNavGuard, waitExpr]
                 : waitExpr;
-            NSDictionary *vr = waitExprOnTabDeadlineEx(w, reportTab, nil, nil, nil, nil, effWaitExpr, batchDeadline, 0, nil, nil);
+            BOOL trailNeedleReadOnly = (!pinnedActiveBatch && !batchMutating && needleLower.length > 0 && pendingNavGuard.length == 0);
+            NSDictionary *vr = (pendingNavGuard.length > 0 && trailVerify.length == 0)
+                ? waitNavCommitVerifiedWin(&w, reportTab, effWaitExpr, pendingNavRejectBlank, batchDeadline, 0)
+                : waitPinnedWithRebind(&w, reportTab, &trailVerify, &trailDocId, YES,
+                    trailNeedleReadOnly ? expectedUrl : nil,
+                    trailNeedleReadOnly ? needleLower : nil,
+                    trailNeedleReadOnly ? batchMatchType : nil,
+                    effWaitExpr, batchDeadline, 0, NULL, NULL);
+            if (pinnedActiveBatch && [vr[@"ok"] boolValue] && pendingNavGuard.length > 0) {
+                // G4 + N2: Verify wid, tabCount, and aeDocIdExistsInOtherTab before trusting the post-navigation tab.
+                if (!rebindPinnedTabLoop(reportTab, YES, batchDeadline, NO, &trailDocId, &trailVerify, &w)) {
+                    invalidateTabCache();
+                    if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, receipt);
+                    resp[@"ok"] = @NO;
+                    resp[@"verified"] = @NO;
+                    resp[@"settled"] = @NO;
+                    resp[@"reason"] = @"TAB_CHANGED";
+                    return [CmdResult rawErr:jsonEncode(resp, NO) code:2];
+                }
+                pendingNavGuard = nil;
+            }
+            resp[@"window"] = @(w);
             resp[@"verified"] = vr[@"ok"];
             resp[@"settled"] = vr[@"ok"];
             resp[@"waitedMs"] = vr[@"elapsedMs"] ?: @0;
             resp[@"settleMs"] = vr[@"elapsedMs"] ?: @0;
             if (![vr[@"ok"] boolValue]) {
                 resp[@"ok"] = @NO;
-                resp[@"timeout"] = @YES;
+                if ([vr[@"tabChanged"] boolValue] && nowMono() < batchDeadline) {
+                    resp[@"reason"] = @"TAB_CHANGED";
+                } else {
+                    resp[@"timeout"] = @YES;
+                    // G7: Include structured BATCH_TIMEOUT fields when batchDeadline expired during --wait-until.
+                    if (nowMono() >= batchDeadline) {
+                        resp[@"reason"] = @"BATCH_TIMEOUT";
+                        resp[@"failedStep"] = @(steps.count);
+                        resp[@"receipt"] = receipt;
+                    }
+                }
                 return [CmdResult rawErr:jsonEncode(resp, NO) code:2];
             }
         }
         if (wantSnapshot) {
-            double remSnap = batchDeadline - nowMono();
-            if (remSnap <= 0) {
-                return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(steps.count), @"reason": @"BATCH_TIMEOUT", @"steps": receipt, @"receipt": receipt}, NO) code:2];
+            if (!refreshPinnedWin(reportTab, trailVerify.length == 0, batchDeadline, &w)) {
+                invalidateTabCache();
+                if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, receipt);
+                return [CmdResult fail:@"Tab identity changed during batch." code:2];
             }
+            resp[@"window"] = @(w);
+            double remSnap = batchDeadline - nowMono();
+            if (remSnap <= 0) return makeBatchTimeoutResult(steps.count, receipt);
+            BOOL navGuardSatisfied = (pendingNavGuard.length == 0);
             if (needBatchSettle) {
                 if (!mixedArmedSettle) {
                     NSString *aErr = nil; int aCode = 0;
@@ -5964,26 +6838,67 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     ? [NSString stringWithFormat:@"(%@ && Boolean(%@))", pendingNavGuard, settleExprJS()]
                     : settleExprJS();
                 double settleDl = MIN(batchDeadline, nowMono() + SETTLE_MAX_SEC);
-                NSDictionary *sr = waitExprOnTabDeadlineEx(w, reportTab, nil, nil, nil, nil, trailSettle, settleDl, 0.008, nil, nil);
+                NSDictionary *sr = (pendingNavGuard.length > 0 && trailVerify.length == 0)
+                    ? waitNavCommitVerifiedWin(&w, reportTab, trailSettle, pendingNavRejectBlank, settleDl, 0.008)
+                    : waitPinnedWithRebind(&w, reportTab, &trailVerify, &trailDocId, YES, nil, nil, nil, trailSettle, settleDl, 0.008, NULL, NULL);
+                if ([sr[@"ok"] boolValue]) navGuardSatisfied = YES;
+                resp[@"window"] = @(w);
                 resp[@"settled"] = sr[@"ok"];
                 resp[@"settleMs"] = sr[@"elapsedMs"] ?: @0;
             } else if (waitExpr.length == 0) {
-                if (pendingNavGuard.length > 0) {
-                    NSString *loadGuard = [NSString stringWithFormat:@"(%@ && document.readyState === 'complete')", pendingNavGuard];
-                    NSDictionary *lr = waitExprOnTabDeadlineEx(w, reportTab, nil, nil, nil, nil, loadGuard, batchDeadline, 0, nil, nil);
-                    if (![lr[@"ok"] boolValue]) {
-                        return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(steps.count), @"reason": @"BATCH_TIMEOUT", @"steps": receipt, @"receipt": receipt}, NO) code:2];
-                    }
-                }
                 resp[@"settled"] = @YES;
                 resp[@"settleMs"] = @0;
             }
-            double snapRem = batchDeadline - nowMono();
-            if (snapRem <= 0) {
-                return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(steps.count), @"reason": @"BATCH_TIMEOUT", @"steps": receipt, @"receipt": receipt}, NO) code:2];
+            // G4 + C3 + N-R8-1 + G1: If pendingNavGuard has not yet committed, require non-blank commit on the verified window
+            // within batchDeadline BEFORE rebinding/snapshotting. On needBatchSettle (after 2s settle timeout), require commit only
+            // (so a hanging subresource still yields an [unsettled] snapshot); non-settle keeps readyState==='complete'.
+            if (pendingNavGuard.length > 0 && !navGuardSatisfied) {
+                NSString *loadGuard = needBatchSettle
+                    ? pendingNavGuard
+                    : [NSString stringWithFormat:@"(%@ && document.readyState === 'complete')", pendingNavGuard];
+                NSDictionary *lr = waitNavCommitVerifiedWin(&w, reportTab, loadGuard, pendingNavRejectBlank, batchDeadline, 0);
+                if (![lr[@"ok"] boolValue]) {
+                    if ([lr[@"tabChanged"] boolValue] && nowMono() < batchDeadline) {
+                        invalidateTabCache();
+                        return [CmdResult fail:@"Tab identity changed before batch snapshot." code:2];
+                    }
+                    return makeBatchTimeoutResult(steps.count, receipt);
+                }
             }
-            NSString *sErr = nil; int sCode = 0;
-            NSString *sRaw = evalRuntimeOnConcreteTab(w, reportTab, snapshotCallJS(vals, bools), NO, MIN(10.0, snapRem), &sErr, &sCode);
+            if (pinnedActiveBatch && pendingNavGuard.length > 0) {
+                // G4 + N2: Verify tab identity (wid, tabCount, aeDocIdExistsInOtherTab) and bind trailVerify before snapshot.
+                if (!rebindPinnedTabLoop(reportTab, YES, batchDeadline, NO, &trailDocId, &trailVerify, &w)) {
+                    invalidateTabCache();
+                    return batchFailResult(steps.count, @"Tab identity changed before batch snapshot.", 2);
+                }
+                pendingNavGuard = nil;
+                resp[@"window"] = @(w);
+            }
+            if (!refreshPinnedWin(reportTab, trailVerify.length == 0, batchDeadline, &w)) {
+                invalidateTabCache();
+                if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, receipt);
+                return [CmdResult fail:@"Tab identity changed before batch snapshot." code:2];
+            }
+            resp[@"window"] = @(w);
+            double snapRem = batchDeadline - nowMono();
+            if (snapRem <= 0) return makeBatchTimeoutResult(steps.count, receipt);
+            NSString *sErr = nil; int sCode = 0; BOOL snapShifted = NO;
+            NSString *sRaw = evalRuntimeOnVerifiedTabEx(w, reportTab, trailVerify, snapshotCallJS(vals, bools), NO, MIN(10.0, snapRem), &sErr, &sCode, &snapShifted);
+            while (!sRaw && snapShifted && nowMono() < batchDeadline) {
+                if (rebindPinnedTabLoop(reportTab, YES, batchDeadline, YES, &trailDocId, &trailVerify, &w)) {
+                    resp[@"window"] = @(w);
+                    double snapRem2 = batchDeadline - nowMono();
+                    if (snapRem2 <= 0) break;
+                    snapShifted = NO;
+                    sRaw = evalRuntimeOnVerifiedTabEx(w, reportTab, trailVerify, snapshotCallJS(vals, bools), NO, MIN(10.0, snapRem2), &sErr, &sCode, &snapShifted);
+                } else {
+                    break;
+                }
+            }
+            if (!sRaw && nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, receipt);
+            if (!sRaw && snapShifted) {
+                return [CmdResult fail:@"Tab identity changed before batch snapshot." code:2];
+            }
             NSDictionary *snap = sRaw ? jsonParse(sRaw) : nil;
             if ([snap isKindOfClass:[NSDictionary class]]) {
                 if (compact && !batchHasDataStep && [snap[@"compact"] isKindOfClass:[NSString class]]) {
@@ -5996,9 +6911,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 }
                 resp[@"snapshot"] = snap;
             } else {
-                if (nowMono() >= batchDeadline) {
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(steps.count), @"reason": @"BATCH_TIMEOUT", @"steps": receipt, @"receipt": receipt}, NO) code:2];
-                }
+                if (nowMono() >= batchDeadline) return makeBatchTimeoutResult(steps.count, receipt);
                 resp[@"snapshot"] = [NSNull null];
                 resp[@"snapshotError"] = sErr ?: @"Invalid JSON from snapshot";
             }
@@ -6052,9 +6965,10 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                         return [CmdResult fail:[NSString stringWithFormat:@"parallel task %lu '%@' must be a number.", (unsigned long)i, numKey] code:1];
                     }
                     NSInteger v = [(NSNumber *)nv integerValue];
+                    NSInteger lower = [numKey isEqualToString:@"maxRefs"] ? 1 : 0;
                     NSInteger upper = [numKey isEqualToString:@"maxRefs"] ? 5000 : 1000000;
-                    if (v < 1 || v > upper) {
-                        return [CmdResult fail:[NSString stringWithFormat:@"parallel task %lu '%@' must be between 1 and %ld.", (unsigned long)i, numKey, (long)upper] code:1];
+                    if (v < lower || v > upper) {
+                        return [CmdResult fail:[NSString stringWithFormat:@"parallel task %lu '%@' must be between %ld and %ld.", (unsigned long)i, numKey, (long)lower, (long)upper] code:1];
                     }
                 }
             }
@@ -6113,7 +7027,10 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             }
             NSString *tgt = [t[@"target"] isKindOfClass:[NSString class]] ? t[@"target"] : @"active";
             TabTarget tt;
-            if (!parseFixedTarget(tgt, &tt)) needTitles = YES;
+            if (!parseFixedTarget(tgt, &tt)) {
+                if (isInvalidFixedTarget(&tt)) return [CmdResult fail:[NSString stringWithFormat:@"parallel task %lu: %@", (unsigned long)i, invalidFixedTargetError(tgt)] code:1];
+                needTitles = YES;
+            }
         }
 
         // G3: Start overall deadline BEFORE initial aeListTabs so --timeout covers tab resolution too.
@@ -6289,7 +7206,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     [waveCalls addObject:(NSString *)t[@"js"]];
                     [waveNeedsRt addObject:@NO];
                 } else if ([op isEqualToString:@"read"]) {
-                    NSInteger maxC = isStrictJsonNumber(t[@"max"]) ? [(NSNumber *)t[@"max"] integerValue] : 12000;
+                    NSInteger maxC = parallelReadMaxChars(t);
                     BOOL links = isStrictJsonTrue(t[@"links"]), forms = isStrictJsonTrue(t[@"forms"]), buttons = isStrictJsonTrue(t[@"buttons"]);
                     if (!links && !forms && !buttons) {
                         [waveCalls addObject:buildFastInlineReadJS(maxC, needFullTok)];
@@ -6383,7 +7300,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     NSString *vExpr = resolved[idx][@"verifyExpr"] ?: @"";
                     NSString *call = waveCalls[k];
                     if ([raws[@(k)] isEqualToString:needFullTok]) {
-                        NSInteger maxC = isStrictJsonNumber(t[@"max"]) ? [(NSNumber *)t[@"max"] integerValue] : 12000;
+                        NSInteger maxC = parallelReadMaxChars(t);
                         call = [NSString stringWithFormat:@"window.__sctl.read(%@)",
                             jsonEncode(@{@"max": @(maxC), @"links": @NO, @"forms": @NO, @"buttons": @NO}, NO)];
                     }
@@ -6902,7 +7819,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             @"  const maxBody = %ld; const timeoutMs = %ld; const tAll = performance.now();\n"
             @"  const ac = typeof AbortController === 'function' ? new AbortController() : null;\n"
             @"  const timer = ac ? setTimeout(() => { try { ac.abort(); } catch (e) {} }, timeoutMs) : null;\n"
-            @"  const stateObj = { done: false, abort: () => { if (timer) clearTimeout(timer); if (ac) try { ac.abort(); } catch (e) {} } };\n"
+            @"  const stateObj = { _tok: tok, done: false, abort: () => { if (timer) clearTimeout(timer); if (ac) try { ac.abort(); } catch (e) {} } };\n"
             @"  window[tok] = stateObj;\n"
             @"  const readBounded = async (resp, limit) => {\n"
             @"    if (resp.body && typeof resp.body.getReader === 'function') {\n"
@@ -6942,7 +7859,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             @"    if (timer) clearTimeout(timer);\n"
             @"    if (window[tok] !== stateObj) return;\n"
             @"    const authErrors = results.filter(r => r.status === 401 || r.status === 403).length;\n"
-            @"    window[tok] = { done: true, ok: results.every(r => r.ok), elapsedMs: Math.round((performance.now() - tAll) * 10) / 10, count: results.length, authErrors, results };\n"
+            @"    window[tok] = { _tok: tok, done: true, ok: results.every(r => r.ok), elapsedMs: Math.round((performance.now() - tAll) * 10) / 10, count: results.length, authErrors, results };\n"
             @"  });\n"
             @"  return 'started';\n"
             @"})()",
@@ -6953,7 +7870,27 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         int w = 1, t = 0, code = 0; NSString *err = nil, *verifyExpr = nil;
         BOOL kicked = NO;
         TabTarget ftt;
-        if (!parseFixedTarget(target, &ftt)) {
+        BOOL fetchIsFixed = parseFixedTarget(target, &ftt);
+        if (!fetchIsFixed && isInvalidFixedTarget(&ftt)) return [CmdResult fail:invalidFixedTargetError(target) code:1];
+        uint32_t pinnedFetchWid = 0;
+        double fetchPinDl = nowMono() + timeoutSec;
+        if (fetchIsFixed && ftt.tab <= 0) {
+            // F4/G8/N4: Pin `fetch active` to concrete W:T + window ID bounded by fetch timeout.
+            __block int fIdx = 0;
+            __block uint32_t fWid = 0;
+            dispatch_sync(gAEQueue, ^{
+                double qRem = fetchPinDl - nowMono();
+                if (qRem <= 0) return;
+                fIdx = aeGetCurrentTabIndexForWindowLockedWithTimeout(ftt.win, qRem);
+                qRem = fetchPinDl - nowMono();
+                if (fIdx > 0 && qRem > 0) fWid = aeGetWindowIdLockedWithTimeout(ftt.win, qRem);
+            });
+            if (nowMono() >= fetchPinDl) return [CmdResult fail:@"Timed out resolving active tab for fetch." code:2];
+            if (fIdx <= 0 || fWid == 0) return [CmdResult fail:@"Could not resolve the active tab for fetch." code:2];
+            pinnedFetchWid = fWid;
+            target = [NSString stringWithFormat:@"%d:%d", ftt.win, fIdx];
+        }
+        if (!fetchIsFixed) {
             NSString *needleLower = target.lowercaseString;
             NSDictionary *spec = lookupSpeculativeTab(needleLower);
             if (spec) {
@@ -6962,7 +7899,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 NSString *kickMiss = uniqueSentinel(@"TAB_MISS");
                 NSString *vKick = wrapVerifiedRawJS(specVerify, kickMiss, kickJs);
                 NSString *sErr = nil; int sCode = 0; OSStatus sOs = noErr;
-                NSString *sRes = aeRunJSOnTabSyncEx(cw, ct, vKick, NO, 15.0, &sErr, &sCode, &sOs);
+                double specRem = fetchPinDl - nowMono();
+                if (specRem <= 0) return [CmdResult fail:@"Timed out before starting fetch." code:2];
+                NSString *sRes = aeRunJSOnTabSyncEx(cw, ct, vKick, NO, MIN(15.0, specRem), &sErr, &sCode, &sOs);
                 if (sRes && ![sRes isEqualToString:kickMiss]) {
                     atomic_fetch_add(&gTabCacheHits, 1);
                     [gStateLock lock];
@@ -6978,10 +7917,13 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             }
         }
         if (!kicked) {
-            if (!resolveTargetVerified(target, &w, &t, &verifyExpr, nil, &err, &code)) return [CmdResult fail:err code:code];
+            if (fetchPinDl - nowMono() <= 0) return [CmdResult fail:@"Timed out before starting fetch." code:2];
+            if (!resolveTargetVerifiedDeadlineEx(target, fetchPinDl, &w, &t, &verifyExpr, nil, nil, &err, &code)) return [CmdResult fail:err code:code];
+            double kickRem = fetchPinDl - nowMono();
+            if (kickRem <= 0) return [CmdResult fail:@"Timed out before starting fetch." code:2];
             NSString *kickMiss = uniqueSentinel(@"TAB_MISS");
             NSString *verifiedKick = wrapVerifiedRawJS(verifyExpr, kickMiss, kickJs);
-            NSString *kickRes = aeRunJSOnTabSync(w, t, verifiedKick, NO, 15.0, &err, &code);
+            NSString *kickRes = aeRunJSOnTabSync(w, t, verifiedKick, NO, MIN(15.0, kickRem), &err, &code);
             if (!kickRes) return [CmdResult fail:err code:code];
             if (verifyExpr.length > 0 && [kickRes isEqualToString:kickMiss]) {
                 invalidateTabCache();
@@ -6990,17 +7932,46 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         }
 
         NSString *pollMiss = uniqueSentinel(@"TAB_MISS");
-        NSString *pollInner = [NSString stringWithFormat:@"(() => { const s = window[%@]; if (!s || !s.done) return ''; delete window[%@]; return JSON.stringify(s); })()",
-            jsonStringLiteral(token), jsonStringLiteral(token)];
+        NSString *pollInner = [NSString stringWithFormat:@"(() => { const k = %@; const s = window[k]; if (!s || s._tok !== k || !s.done) return ''; delete window[k]; const out = Object.assign({}, s); delete out._tok; return JSON.stringify(out); })()",
+            jsonStringLiteral(token)];
         NSString *pollJs = wrapVerifiedRawJS(verifyExpr, pollMiss, pollInner);
-        double deadline = nowMono() + timeoutSec;
+        // G10: Token-scoped cleanup checks unique per-fetch `_tok` so it safely aborts and deletes window[token]
+        // even when a SPA URL change triggered pollMiss on the same document, without touching unrelated tabs.
+        NSString *abortJs = [NSString stringWithFormat:@"(() => { const k = %@; const s = window[k]; if (s && s._tok === k) { if (typeof s.abort === 'function') s.abort(); delete window[k]; return 'aborted'; } return ''; })()",
+            jsonStringLiteral(token)];
+        // C5: Reuse fetchPinDl as the poll deadline so total wall time stays within --timeout.
+        double deadline = fetchPinDl;
         int attempt = 0;
+        NSString *pollFailErr = nil;
+        int pollFailCode = 0;
         while (1) {
             double rem = deadline - nowMono();
             if (rem <= 0) break;
+            if (pinnedFetchWid > 0) {
+                __block int curW = 0;
+                dispatch_sync(gAEQueue, ^{
+                    double qRem = deadline - nowMono();
+                    if (qRem > 0) curW = aeFindWindowIndexByIdLockedWithTimeout(pinnedFetchWid, qRem);
+                });
+                if (curW <= 0) {
+                    if (nowMono() >= deadline) break;
+                    invalidateTabCache();
+                    pollFailErr = @"Tab identity changed (window closed) during fetch.";
+                    pollFailCode = 2;
+                    break;
+                }
+                w = curW;
+                rem = deadline - nowMono();
+                if (rem <= 0) break;
+            }
             NSString *raw = aeRunJSOnTabSync(w, t, pollJs, NO, MIN(10.0, rem), &err, &code);
-            if (!raw) return [CmdResult fail:err code:code];
+            if (!raw) {
+                pollFailErr = err;
+                pollFailCode = code;
+                break;
+            }
             if (verifyExpr.length > 0 && [raw isEqualToString:pollMiss]) {
+                aeRunJSOnTabSync(w, t, abortJs, NO, 5.0, nil, nil);
                 invalidateTabCache();
                 return [CmdResult fail:@"Tab identity changed during fetch." code:2];
             }
@@ -7013,14 +7984,18 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 parsed[@"tab"] = @(t > 0 ? t : resolveActiveTabIndexCached(nil));
                 return [CmdResult ok:jsonEncode(parsed, YES)];
             }
-            if (nowMono() >= deadline) {
-                aeRunJSOnTabSync(w, t, [NSString stringWithFormat:@"(() => { const s = window[%@]; if (s && typeof s.abort === 'function') s.abort(); delete window[%@]; })()", jsonStringLiteral(token), jsonStringLiteral(token)], NO, 5.0, nil, nil);
-                return [CmdResult fail:[NSString stringWithFormat:@"Timed out waiting for parallel fetch after %gs", timeoutSec] code:2];
-            }
+            if (nowMono() >= deadline) break;
             double sleepSec = MIN(MAX(0.0, deadline - nowMono()), MIN(0.12, 0.025 * pow(2.0, MIN(attempt, 2))));
             attempt++;
             if (sleepSec > 0) usleep((useconds_t)(sleepSec * 1e6));
         }
+        // F3 + G10 + N-R4-5: Capture timeout flag before running abortJs so cleanup latency never masks pollFailErr.
+        BOOL timedOut = (nowMono() >= deadline);
+        aeRunJSOnTabSync(w, t, abortJs, NO, 5.0, nil, nil);
+        if (pollFailErr && !timedOut) {
+            return [CmdResult fail:pollFailErr code:pollFailCode ?: 2];
+        }
+        return [CmdResult fail:[NSString stringWithFormat:@"Timed out waiting for parallel fetch after %gs", timeoutSec] code:2];
     }
 
     if ([cmd isEqualToString:@"open"]) {
@@ -7234,6 +8209,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         }
         TabTarget closeTt;
         BOOL closeIsNeedle = !parseFixedTarget(target, &closeTt);
+        if (closeIsNeedle && isInvalidFixedTarget(&closeTt)) {
+            return [CmdResult fail:invalidFixedTargetError(target) code:1];
+        }
         int w = 1, t = 0, code = 0; NSString *err = nil, *expectedUrl = nil;
         if (closeIsNeedle && !force) {
             NSString *listErr = nil;
@@ -7508,6 +8486,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         __block BOOL focusOk = YES;
         __block NSString *titleHint = @"", *focusErr = nil;
         __block uint32_t expectedWid = 0;
+        __block int expectedTab = t;
         CGRect webArea = CGRectZero;
         dispatch_sync(gAEQueue, ^{
             focusOk = aeFocusTabLocked(w, t, &focusErr);
@@ -7515,6 +8494,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 didActivate = YES;
                 titleHint = aeGetTabPropLocked(w, t, 'pnam');
                 expectedWid = aeGetWindowIdLocked(w);
+                if (expectedTab <= 0) expectedTab = aeGetCurrentTabIndexForWindowLocked(w);
             }
         });
         if (!focusOk) {
@@ -7525,6 +8505,20 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         if (!raiseSafariWindowAndReadWebArea(safariPid, w, titleHint, YES, YES, &webArea, &raiseErr)) {
             (void)restoreAndUnlock(NO);
             return [CmdResult fail:raiseErr ?: @"Failed to raise and verify target Safari window" code:2];
+        }
+        if (isClickOs && expectedWid == 0) {
+            (void)restoreAndUnlock(NO);
+            return [CmdResult fail:@"Could not verify target Safari window ID before OS click; aborting." code:2];
+        }
+        if (expectedWid > 0) {
+            // F2 + G9: Refresh AE z-order window index after AXRaise; for OS clicks require target window to be frontmost (#1).
+            __block int refreshedW = 0;
+            dispatch_sync(gAEQueue, ^{ refreshedW = aeFindWindowIndexByIdLocked(expectedWid); });
+            if (refreshedW <= 0 || (isClickOs && refreshedW != 1)) {
+                (void)restoreAndUnlock(NO);
+                return [CmdResult fail:[NSString stringWithFormat:@"Target Safari window (id=%u) is not frontmost after AXRaise (z-index=%d); aborting OS pointer action.", expectedWid, refreshedW] code:2];
+            }
+            w = refreshedW;
         }
         if (isClickOs && !isSafariFrontmost(safariPid)) {
             (void)restoreAndUnlock(NO);
@@ -7552,6 +8546,17 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         if (!viewportToScreenPointChecked(wb, YES, webArea, vr, &screenPt, &ptErr)) {
             (void)restoreAndUnlock(NO);
             return [CmdResult fail:ptErr ?: @"Target point outside Safari viewport" code:3];
+        }
+        if (isClickOs) {
+            __block int frontW = 0, activeT = 0;
+            dispatch_sync(gAEQueue, ^{
+                frontW = aeFindWindowIndexByIdLocked(expectedWid);
+                if (frontW == 1) activeT = aeGetCurrentTabIndexForWindowLocked(1);
+            });
+            if (!isSafariFrontmost(safariPid) || frontW != 1 || expectedTab <= 0 || activeT != expectedTab) {
+                (void)restoreAndUnlock(NO);
+                return [CmdResult fail:@"Target Safari window or active tab changed before OS click; aborting." code:2];
+            }
         }
         didMoveCursor = YES;
         BOOL posted = isClickOs ? cgClickAt(screenPt, rightClick, doubleClick) : cgMoveTo(screenPt);
@@ -7611,12 +8616,14 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         __block BOOL focusOk = NO;
         __block NSString *titleHint = @"", *focusErr = nil;
         __block uint32_t expectedWid = 0;
+        __block int expectedTab = t;
         dispatch_sync(gAEQueue, ^{
             focusOk = aeFocusTabLocked(w, t, &focusErr);
             if (focusOk) {
                 didActivate = YES;
                 titleHint = aeGetTabPropLocked(w, t, 'pnam');
                 expectedWid = aeGetWindowIdLocked(w);
+                if (expectedTab <= 0) expectedTab = aeGetCurrentTabIndexForWindowLocked(w);
             }
         });
         if (!focusOk) {
@@ -7628,6 +8635,19 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         if (!hasWebArea || !isSafariFrontmost(safariPid)) {
             (void)restoreAndUnlock(NO);
             return [CmdResult fail:raiseErr ?: @"Target Safari window is not focused/frontmost; aborting drag." code:2];
+        }
+        if (expectedWid == 0) {
+            (void)restoreAndUnlock(NO);
+            return [CmdResult fail:@"Could not verify target Safari window ID before drag; aborting." code:2];
+        }
+        {
+            __block int refreshedW = 0;
+            dispatch_sync(gAEQueue, ^{ refreshedW = aeFindWindowIndexByIdLocked(expectedWid); });
+            if (refreshedW != 1) {
+                (void)restoreAndUnlock(NO);
+                return [CmdResult fail:[NSString stringWithFormat:@"Target Safari window (id=%u) is not frontmost after AXRaise (z-index=%d); aborting drag.", expectedWid, refreshedW] code:2];
+            }
+            w = refreshedW;
         }
         NSString *pairCall = [NSString stringWithFormat:@"window.__sctl.locatePairForOs(%@, %@, %@)",
             jsonStringLiteral(fromQ), jsonStringLiteral(toQ), isCss ? @"true" : @"false"];
@@ -7648,6 +8668,17 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             !viewportToScreenPointChecked(wb, hasWebArea, webArea, pr[@"to"], &p2, &ptErr)) {
             (void)restoreAndUnlock(NO);
             return [CmdResult fail:ptErr ?: @"Drag endpoints outside Safari viewport" code:3];
+        }
+        {
+            __block int frontW = 0, activeT = 0;
+            dispatch_sync(gAEQueue, ^{
+                frontW = aeFindWindowIndexByIdLocked(expectedWid);
+                if (frontW == 1) activeT = aeGetCurrentTabIndexForWindowLocked(1);
+            });
+            if (!isSafariFrontmost(safariPid) || frontW != 1 || expectedTab <= 0 || activeT != expectedTab) {
+                (void)restoreAndUnlock(NO);
+                return [CmdResult fail:@"Target Safari window or active tab changed before drag; aborting." code:2];
+            }
         }
         didMoveCursor = YES;
         BOOL dragged = cgDragBetween(p1, p2, steps);
@@ -7694,11 +8725,15 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
 
         __block BOOL focusOk = NO;
         __block NSString *titleHint = @"", *focusErr = nil;
+        __block uint32_t expectedWid = 0;
+        __block int expectedTab = t;
         dispatch_sync(gAEQueue, ^{
             focusOk = aeFocusTabLocked(w, t, &focusErr);
             if (focusOk) {
                 didActivate = YES;
                 titleHint = aeGetTabPropLocked(w, t, 'pnam');
+                expectedWid = aeGetWindowIdLocked(w);
+                if (expectedTab <= 0) expectedTab = aeGetCurrentTabIndexForWindowLocked(w);
             }
         });
         if (!focusOk) {
@@ -7709,6 +8744,19 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         if (!raiseSafariWindowAndReadWebArea(safariPid, w, titleHint, YES, YES, NULL, &raiseErr) || !isSafariFrontmost(safariPid)) {
             (void)restoreAndUnlock(NO);
             return [CmdResult fail:raiseErr ?: @"Target Safari window is not focused/frontmost; aborting type-os." code:2];
+        }
+        if (expectedWid == 0) {
+            (void)restoreAndUnlock(NO);
+            return [CmdResult fail:@"Could not verify target Safari window ID before type-os; aborting." code:2];
+        }
+        {
+            __block int refreshedW = 0;
+            dispatch_sync(gAEQueue, ^{ refreshedW = aeFindWindowIndexByIdLocked(expectedWid); });
+            if (refreshedW != 1) {
+                (void)restoreAndUnlock(NO);
+                return [CmdResult fail:[NSString stringWithFormat:@"Target Safari window (id=%u) is not frontmost after AXRaise (z-index=%d); aborting type-os.", expectedWid, refreshedW] code:2];
+            }
+            w = refreshedW;
         }
         if (selector.length > 0) {
             BOOL isCss = ![selector hasPrefix:@"@e"];
@@ -7734,6 +8782,17 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 invalidateTabCache();
                 (void)restoreAndUnlock(NO);
                 return [CmdResult fail:(!chk && err) ? err : @"Tab identity changed before type-os; aborting." code:2];
+            }
+        }
+        {
+            __block int frontW = 0, activeT = 0;
+            dispatch_sync(gAEQueue, ^{
+                frontW = aeFindWindowIndexByIdLocked(expectedWid);
+                if (frontW == 1) activeT = aeGetCurrentTabIndexForWindowLocked(1);
+            });
+            if (!isSafariFrontmost(safariPid) || frontW != 1 || expectedTab <= 0 || activeT != expectedTab) {
+                (void)restoreAndUnlock(NO);
+                return [CmdResult fail:@"Target Safari window or active tab changed before type-os; aborting." code:2];
             }
         }
         BOOL typed = cgTypeUnicode(text);
@@ -7767,7 +8826,8 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         if (shotLockFd < 0) {
             return [CmdResult fail:lockErr ?: @"Failed to acquire OS input lock for screenshot" code:2];
         }
-        int w = 1, t = 0, code = 0; NSString *err = nil;
+        __block int w = 1;
+        int t = 0, code = 0; NSString *err = nil;
         if (!resolveTargetConcrete(target, &w, &t, &err, &code)) {
             releaseOsInputLock(shotLockFd);
             return [CmdResult fail:err code:code];
@@ -7833,6 +8893,16 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             });
             if (activate) {
                 hasShotWebArea = raiseSafariWindowAndReadWebArea(safariPid, w, titleHint, NO, YES, fullPage ? &shotWebArea : NULL, nil);
+                if (expectedWid > 0) {
+                    __block int refreshedW = 0;
+                    dispatch_sync(gAEQueue, ^{ refreshedW = aeFindWindowIndexByIdLocked(expectedWid); });
+                    if (refreshedW <= 0) {
+                        if (capErrOut) *capErrOut = [NSString stringWithFormat:@"Target Safari window (id=%u) could not be re-located after AXRaise; aborting screenshot.", expectedWid];
+                        if (capCodeOut) *capCodeOut = 2;
+                        return NO;
+                    }
+                    w = refreshedW;
+                }
                 usleep(60000);
             } else if (fullPage && AXIsProcessTrusted()) {
                 hasShotWebArea = raiseSafariWindowAndReadWebArea(safariPid, w, titleHint, NO, NO, &shotWebArea, nil);
@@ -7945,19 +9015,21 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 }
             }
             double zoomFactor = 1.0;
+            BOOL validShotWebArea = NO;
             if (hasShotWebArea && shotWebArea.size.width > 50 && shotWebArea.size.height > 50) {
                 double z = shotWebArea.size.height / (double)innerH;
-                if (z >= 0.25 && z <= 4.0) zoomFactor = z;
-                else {
-                    double zw = shotWebArea.size.width / (double)innerW;
-                    if (zw >= 0.25 && zw <= 4.0) zoomFactor = zw;
+                double zw = shotWebArea.size.width / (double)innerW;
+                double maxZ = MAX(z, zw);
+                if (z >= 0.25 && z <= 4.0 && zw >= 0.25 && zw <= 4.0 && fabs(z - zw) <= 0.15 * maxZ) {
+                    zoomFactor = z;
+                    validShotWebArea = YES;
                 }
             }
             double cssToPngScale = backingScale * zoomFactor;
-            int chromePx = hasShotWebArea
+            int chromePx = validShotWebArea
                 ? (int)llround(MAX(0.0, shotWebArea.origin.y - wb.origin.y) * backingScale)
                 : (int)llround(MAX(0.0, wb.size.height - innerH * zoomFactor) * backingScale);
-            int bottomCropPx = hasShotWebArea
+            int bottomCropPx = validShotWebArea
                 ? (int)llround(MAX(0.0, (wb.origin.y + wb.size.height) - (shotWebArea.origin.y + shotWebArea.size.height)) * backingScale)
                 : 0;
             NSMutableArray<NSNumber *> *deltasPx = [NSMutableArray arrayWithCapacity:deltasCss.count];
@@ -8147,6 +9219,12 @@ static void handleClient(int fd) {
             }
 
             [gStateLock lock];
+            if (gShouldExit && !isDaemonCtl) {
+                [gStateLock unlock];
+                // C11: Reply REPLY_STALE (nothing executed) so both C and Python clients transparently reconnect/restart.
+                (void)sendReply(fd, REPLY_STALE, 0, @"", @"");
+                return;
+            }
             gInFlight++;
             gLastActivity = nowMono();
             [gStateLock unlock];
@@ -8186,7 +9264,7 @@ static int runDaemon(void) {
         close(lockFd); close(dirFd); return 1;
     }
     BOOL gotLock = NO;
-    for (int i = 0; i < 250; i++) { // up to 2.5s only while an exiting daemon is draining; exit immediately if a live daemon accepts on bridge.sock!
+    for (int i = 0; i < 1300; i++) { // up to 13.0s while an exiting daemon drains an OS action; exits immediately if a live daemon accepts on bridge.sock!
         if (flock(lockFd, LOCK_EX | LOCK_NB) == 0) { gotLock = YES; break; }
         if (errno != EWOULDBLOCK && errno != EAGAIN) break;
         int pfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -8292,11 +9370,14 @@ static int runDaemon(void) {
 
     close(serverFd);
     double drainStart = nowMono();
-    while (nowMono() - drainStart < 2.0) {
+    while (1) {
         [gStateLock lock];
         long left = gInFlight;
+        long osLeft = gActiveOsTx;
         [gStateLock unlock];
         if (left <= 0) break;
+        double drainLimit = (osLeft > 0) ? 12.0 : 2.0;
+        if (nowMono() - drainStart >= drainLimit) break;
         usleep(5000);
     }
     (void)unlinkat(dirFd, "bridge.sock", 0);
@@ -8332,20 +9413,43 @@ int main(int argc, char **argv) {
             [args addObject:[NSString stringWithUTF8String:argv[i]]];
         }
         NSString *stdinData = @"";
-        BOOL canReadStdin = (args.count >= 2 && [args[0] isEqualToString:@"parallel"]) ||
-                            (args.count >= 3 && ([args[0] isEqualToString:@"eval"] || [args[0] isEqualToString:@"js"] || [args[0] isEqualToString:@"batch"]));
-        if (canReadStdin) {
-            BOOL wantsStdin = NO;
-            for (NSUInteger i = 1; i < args.count; i++) {
-                if ([args[i] isEqualToString:@"--timeout"] || [args[i] isEqualToString:@"--window"] || [args[i] isEqualToString:@"--tab"]) {
-                    i++;
-                    continue;
-                }
-                if ([args[i] isEqualToString:@"-"]) { wantsStdin = YES; break; }
+        if (args.count >= 2) {
+            NSString *c0 = args[0];
+            NSSet *valued = nil;
+            BOOL allowWinTab = NO;
+            NSInteger payloadPos = -1;
+            if ([c0 isEqualToString:@"parallel"]) {
+                valued = [NSSet setWithArray:@[@"--timeout"]];
+                payloadPos = 0;
+            } else if ([c0 isEqualToString:@"eval"] || [c0 isEqualToString:@"js"]) {
+                valued = [NSSet setWithArray:@[@"--timeout", @"--window", @"--tab"]];
+                allowWinTab = YES;
+                payloadPos = 1;
+            } else if ([c0 isEqualToString:@"batch"]) {
+                valued = [NSSet setWithArray:@[@"--timeout", @"--window", @"--tab", @"--settle", @"--wait-until", @"--wait-text", @"--max-text", @"--max", @"--max-refs"]];
+                allowWinTab = YES;
+                payloadPos = 1;
             }
-            if (wantsStdin) {
-                NSData *d = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
-                stdinData = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
+            if (payloadPos >= 0) {
+                BOOL afterDD = NO, hasWinTab = NO;
+                NSMutableArray<NSString *> *pos = [NSMutableArray arrayWithCapacity:2];
+                for (NSUInteger i = 1; i < args.count; i++) {
+                    NSString *a = args[i];
+                    if (!afterDD && [a isEqualToString:@"--"]) { afterDD = YES; continue; }
+                    if (!afterDD && [valued containsObject:a]) {
+                        if (allowWinTab && ([a isEqualToString:@"--window"] || [a isEqualToString:@"--tab"])) hasWinTab = YES;
+                        i++;
+                        continue;
+                    }
+                    if (!afterDD && [a hasPrefix:@"-"] && a.length > 1) continue;
+                    if (pos.count < 2) [pos addObject:a];
+                }
+                NSInteger slot = (allowWinTab && hasWinTab) ? 0 : payloadPos;
+                BOOL wantsStdin = (slot >= 0 && (NSUInteger)slot < pos.count && [pos[(NSUInteger)slot] isEqualToString:@"-"]);
+                if (wantsStdin) {
+                    NSData *d = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
+                    stdinData = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
+                }
             }
         }
         NSString *cwd = [[NSFileManager defaultManager] currentDirectoryPath];

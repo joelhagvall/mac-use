@@ -133,9 +133,9 @@ int main(int argc, char **argv) {
             }
             puts(jsonStr(@{
                 @"types": types,
-                @"hasText": @(txt != nil),
+                @"hasText": txt ? @YES : @NO,
                 @"textLength": @(txt.length),
-                @"hasHtml": @(html != nil),
+                @"hasHtml": html ? @YES : @NO,
                 @"htmlLength": @(html.length),
                 @"image": image,
                 @"files": files,
@@ -282,7 +282,8 @@ int main(int argc, char **argv) {
             if (wantHtml) {
                 NSString *s = [board stringForType:NSPasteboardTypeHTML];
                 if (!s) fail(@"No HTML on clipboard.", 2);
-                fputs(s.UTF8String, stdout);
+                NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+                if (d.length > 0) fwrite(d.bytes, 1, d.length, stdout);
                 return 0;
             }
             if (wantFiles) {
@@ -291,7 +292,8 @@ int main(int argc, char **argv) {
             }
             NSString *s = [board stringForType:NSPasteboardTypeString];
             if (!s) fail(@"No text on clipboard.", 2);
-            fputs(s.UTF8String, stdout);
+            NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+            if (d.length > 0) fwrite(d.bytes, 1, d.length, stdout);
             return 0;
         }
 

@@ -722,7 +722,16 @@ static bool wsOpenDl(Conn *c, const char *url, double timeout, double absDeadlin
 #pragma clang diagnostic pop
     base64(sha, sizeof sha, expected);
     const char *accept = headerValue(head, "Sec-WebSocket-Accept");
-    if (strncmp(head, "HTTP/1.1 101", 12) || !accept || strncmp(accept, expected, strlen(expected))) {
+    bool acceptOk = false;
+    if (accept) {
+        size_t alen = strcspn(accept, "\r\n");
+        while (alen > 0 && (accept[alen - 1] == ' ' || accept[alen - 1] == '\t')) alen--;
+        size_t elen = strlen(expected);
+        acceptOk = (alen == elen && memcmp(accept, expected, elen) == 0);
+    }
+    bool statusOk = !strncmp(head, "HTTP/1.1 101", 12) &&
+                    (head[12] == ' ' || head[12] == '\r' || head[12] == '\n');
+    if (!statusOk || !acceptOk) {
         setErr("CDP WebSocket rejected: %.*s", (int)strcspn(head, "\r"), head);
         connClose(c);
         return false;
@@ -874,8 +883,14 @@ static J *cdpCall(Conn *c, const char *method, const char *params, size_t params
                 setErr("CDP %s error: %s", method, e.p);
                 free(e.p);
             } else {
-                if (!strcmp(method, "Page.enable")) c->pageEnabled = true;
-                if (!(out = jGet(msg, "result"))) out = jNew(J_OBJ);
+                J *res = jGet(msg, "result");
+                if (!res) {
+                    setErr("CDP %s reply missing result and error", method);
+                    out = NULL;
+                } else {
+                    if (!strcmp(method, "Page.enable")) c->pageEnabled = true;
+                    out = res;
+                }
             }
             break;
         }
@@ -1271,52 +1286,110 @@ static bool waitChromeUntilText(Conn *c, const char *needle, double deadline, lo
         jsonString(&js, needle, strlen(needle));
         bufFmt(&js, "; const remMs = %lld; ", remMs);
         bufStr(&js, "const t0 = performance.now();"
-                    "const boxOk = (el) => {"
-                    "  for (let cur = el; cur && cur.nodeType === 1; ) {"
-                    "    if (cur.hidden || (cur.localName === 'dialog' && !cur.open)) return false;"
-                    "    try { if (getComputedStyle(cur).display === 'none') return false; } catch (e) {}"
-                    "    const p = cur.parentElement;"
-                    "    if (p) { cur = p; } else { const rn = cur.getRootNode ? cur.getRootNode() : null; cur = (rn && rn.host) ? rn.host : null; }"
-                    "  }"
-                    "  return true;"
+                    "const BLOCK = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|BR|DD|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H1|H2|H3|H4|H5|H6|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TD|TH|TR|UL)$/;"
+                    "const applyTransform = (s, tt) => {"
+                    "  if (tt === 'uppercase') return s.toUpperCase();"
+                    "  if (tt === 'lowercase') return s.toLowerCase();"
+                    "  if (tt === 'capitalize') return s.replace(/(^|[\\s\\u00A0-])(\\S)/g, (m, a, b) => a + b.toUpperCase());"
+                    "  return s;"
                     "};"
-                    "const vis = (el) => {"
-                    "  if (!boxOk(el)) return false;"
-                    "  try { const v = getComputedStyle(el).visibility; if (v === 'hidden' || v === 'collapse') return false; } catch (e) {}"
-                    "  return true;"
-                    "};"
-                    "const walk = (root) => {"
-                    "  if (!root) return false;"
-                    "  if (root.nodeType === 9) {"
-                    "    const b = root.body || root.documentElement;"
-                    "    if (b && boxOk(b) && String(b.innerText || '').indexOf(needle) !== -1) return true;"
-                    "  } else {"
-                    "    if (root.host && !boxOk(root.host)) return false;"
-                    "    const hostVis = !root.host || vis(root.host);"
-                    "    const nodes = root.childNodes || [];"
-                    "    for (let i = 0; i < nodes.length; i++) {"
-                    "      const n = nodes[i];"
-                    "      if (n.nodeType === 3) {"
-                    "        if (hostVis && String(n.nodeValue || '').indexOf(needle) !== -1) return true;"
-                    "      } else if (n.nodeType === 1) {"
-                    "        const g = (n.localName || '').toLowerCase();"
-                    "        if (g === 'script' || g === 'style' || g === 'template' || g === 'noscript') continue;"
-                    "        if (!boxOk(n)) continue;"
-                    "        if (String(n.innerText || '').indexOf(needle) !== -1) return true;"
+                    "const collectRendered = (root) => {"
+                    "  if (!root) return '';"
+                    "  const chunks = [];"
+                    "  let lastPre = false;"
+                    "  const pushNewline = () => {"
+                    "    if (!lastPre && chunks.length > 0) chunks[chunks.length - 1] = chunks[chunks.length - 1].replace(/[ \\t]+$/, '');"
+                    "    chunks.push('\\n');"
+                    "    lastPre = false;"
+                    "  };"
+                    "  const seen = typeof WeakSet === 'function' ? new WeakSet() : null;"
+                    "  const walk = (node, depth, wsMode, visHidden, textTransform) => {"
+                    "    if (!node || depth > 24) return;"
+                    "    if (node.nodeType === 3) {"
+                    "      if (visHidden || !node.nodeValue) return;"
+                    "      let v = applyTransform(node.nodeValue, textTransform);"
+                    "      if (wsMode === 0) {"
+                    "        v = v.replace(/[ \\t\\r\\n\\f]+/g, ' ');"
+                    "        const prev = chunks.length > 0 ? chunks[chunks.length - 1] : '';"
+                    "        if (chunks.length === 0 || /[ \\n]$/.test(prev)) v = v.replace(/^ /, '');"
+                    "        if (!v) return;"
+                    "      } else if (wsMode === 1) {"
+                    "        v = v.replace(/\\r\\n?/g, '\\n').replace(/[ \\t\\f]+/g, ' ').replace(/ ?\\n ?/g, '\\n');"
+                    "        if (v.charCodeAt(0) === 10 && !lastPre && chunks.length > 0) chunks[chunks.length - 1] = chunks[chunks.length - 1].replace(/[ \\t]+$/, '');"
+                    "        const prev = chunks.length > 0 ? chunks[chunks.length - 1] : '';"
+                    "        if (chunks.length === 0 || /[ \\n]$/.test(prev)) v = v.replace(/^ /, '');"
+                    "        if (!v) return;"
+                    "      }"
+                    "      chunks.push(v);"
+                    "      lastPre = (wsMode === 2);"
+                    "      return;"
+                    "    }"
+                    "    if (node.nodeType !== 1) return;"
+                    "    if (seen) { if (seen.has(node)) return; seen.add(node); }"
+                    "    const tag = (node.tagName || '').toUpperCase();"
+                    "    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') return;"
+                    "    if (node.hidden || (tag === 'DIALOG' && !node.open)) return;"
+                    "    const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;"
+                    "    let nextWsMode = wsMode;"
+                    "    let nextVisHidden = Boolean(visHidden);"
+                    "    let nextTransform = textTransform;"
+                    "    let computedDisp = '';"
+                    "    try {"
+                    "      const st = win.getComputedStyle && win.getComputedStyle(node);"
+                    "      if (st) {"
+                    "        if (st.display === 'none' || parseFloat(st.opacity) === 0) return;"
+                    "        computedDisp = st.display || '';"
+                    "        if (st.visibility === 'hidden' || st.visibility === 'collapse') nextVisHidden = true;"
+                    "        else if (st.visibility === 'visible') nextVisHidden = false;"
+                    "        const ws = st.whiteSpace || '';"
+                    "        nextWsMode = (ws === 'pre-line') ? 1 : ((ws === 'pre' || ws === 'pre-wrap' || ws === 'break-spaces') ? 2 : 0);"
+                    "        nextTransform = st.textTransform || 'none';"
+                    "      }"
+                    "    } catch (e) {}"
+                    "    if (tag === 'BR') { if (!nextVisHidden) pushNewline(); return; }"
+                    "    const isBlk = computedDisp ? (!computedDisp.startsWith('inline') && computedDisp !== 'contents') : BLOCK.test(tag);"
+                    "    if (!nextVisHidden && isBlk && chunks.length > 0 && !/\\n$/.test(chunks[chunks.length - 1])) pushNewline();"
+                    "    if (tag === 'DETAILS' && !node.open) {"
+                    "      const kids = node.children || [];"
+                    "      for (let i = 0; i < kids.length; i++) {"
+                    "        if ((kids[i].tagName || '').toUpperCase() === 'SUMMARY') { walk(kids[i], depth, nextWsMode, nextVisHidden, nextTransform); if (!nextVisHidden) pushNewline(); break; }"
+                    "      }"
+                    "      return;"
+                    "    }"
+                    "    if (tag === 'IFRAME') {"
+                    "      if (nextVisHidden) return;"
+                    "      try {"
+                    "        const idoc = node.contentDocument;"
+                    "        if (idoc && (idoc.body || idoc.documentElement)) {"
+                    "          pushNewline();"
+                    "          walk(idoc.body || idoc.documentElement, depth + 1, 0, false, 'none');"
+                    "          pushNewline();"
+                    "        }"
+                    "      } catch (e) {}"
+                    "      return;"
+                    "    }"
+                    "    if (node.shadowRoot) {"
+                    "      const srKids = node.shadowRoot.childNodes;"
+                    "      for (let i = 0; i < srKids.length; i++) walk(srKids[i], depth + 1, nextWsMode, nextVisHidden, nextTransform);"
+                    "      if (!nextVisHidden && isBlk) pushNewline();"
+                    "      return;"
+                    "    }"
+                    "    if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {"
+                    "      const assigned = node.assignedNodes({ flatten: true });"
+                    "      if (assigned && assigned.length > 0) {"
+                    "        for (let i = 0; i < assigned.length; i++) walk(assigned[i], depth, nextWsMode, nextVisHidden, nextTransform);"
+                    "        return;"
                     "      }"
                     "    }"
-                    "  }"
-                    "  const all = root.querySelectorAll ? root.querySelectorAll('*') : [];"
-                    "  for (let i = 0; i < all.length; i++) {"
-                    "    const el = all[i];"
-                    "    if (el.shadowRoot && walk(el.shadowRoot)) return true;"
-                    "    if (el.localName === 'iframe') {"
-                    "      try { if (vis(el) && el.contentDocument && walk(el.contentDocument)) return true; } catch (e) {}"
-                    "    }"
-                    "  }"
-                    "  return false;"
+                    "    const kids = node.childNodes;"
+                    "    for (let i = 0; i < kids.length; i++) walk(kids[i], depth, nextWsMode, nextVisHidden, nextTransform);"
+                    "    if (!nextVisHidden && isBlk) pushNewline();"
+                    "  };"
+                    "  walk(root.body || root.documentElement || root, 0, 0, false, 'none');"
+                    "  return chunks.join('');"
                     "};"
-                    "if (walk(document)) { resolve({matched: true, waitedMs: 0}); return; }"
+                    "const hasText = () => collectRendered(document).indexOf(needle) !== -1;"
+                    "if (hasText()) { resolve({matched: true, waitedMs: 0}); return; }"
                     "let done = false, obs = null, iv = 0, tm = 0;"
                     "const finish = (ok) => {"
                     "  if (done) return; done = true;"
@@ -1324,7 +1397,7 @@ static bool waitChromeUntilText(Conn *c, const char *needle, double deadline, lo
                     "  if (obs) { try { obs.disconnect(); } catch (e) {} }"
                     "  resolve({matched: ok, waitedMs: Math.round(performance.now() - t0)});"
                     "};"
-                    "const check = () => { try { if (walk(document)) finish(true); } catch (e) {} };"
+                    "const check = () => { try { if (hasText()) finish(true); } catch (e) {} };"
                     "try {"
                     "  obs = new MutationObserver(check);"
                     "  const observeTree = (root) => {"
@@ -1735,6 +1808,10 @@ static bool containsFold(const char *hay, const char *needle) {
 static J *listTabs(const Client *cl, const char *needle) {
     J *raw = httpJson(cl, "GET", "/json/list", true);
     if (!raw) return NULL;
+    if (raw->type != J_ARR) {
+        setErr("Unexpected /json/list response (expected JSON array)");
+        return NULL;
+    }
     J *out = jNew(J_ARR);
     int idx = 0;
     for (J *p = raw->first; p; p = p->next) {
@@ -1872,21 +1949,63 @@ static J *withTab(J *data, const J *tab) {
 
 // Calls window.__sctl.<call> in the target tab in 1 CDP RTT (2 on cold/stale page).
 // Resolves via authoritative /json/list when the caller requests `tabOut` for window/tab output.
-static J *runtimeCallEx(const Client *cl, const char *target, const Buf *call, J **tabOut, bool enablePage) {
+static J *runtimeCallDl(const Client *cl, const char *target, const Buf *call, J **tabOut, bool enablePage, double deadline) {
     Conn c;
     bool borrowed = false;
-    J *tab = openTabEx(cl, target, &c, &borrowed, tabOut != NULL);
+    Client localCl = *cl;
+    if (deadline > 0) {
+        double rem = deadline - now();
+        if (rem <= 0) { setErr("timed out"); return NULL; }
+        localCl.timeout = rem;
+    }
+    J *tab = openTabDl(&localCl, target, &c, &borrowed, tabOut != NULL, deadline);
+    if (!tab) return NULL;
+    double prevDl = c.deadline;
+    if (deadline > 0) {
+        double rem = deadline - now();
+        if (rem <= 0) {
+            setErr("timed out");
+            releaseTabConn(tab, &c, borrowed, !connIsDead(&c));
+            return NULL;
+        }
+        c.deadline = deadline;
+        connSetTimeout(&c, rem);
+    }
     clearDismissedDialogs(&c);
-    if (tab && enablePage) ensurePageEnabledPipelined(&c);
-    J *out = tab ? pageJson(evalRuntimeOnConn(&c, call)) : NULL;
+    if (enablePage) ensurePageEnabledPipelined(&c);
+    J *out = pageJson(evalRuntimeOnConn(&c, call));
     attachDismissedDialogs(&c, out);
+    c.deadline = prevDl;
+    if (out && deadline > 0) connSetTimeout(&c, cl->timeout);
     releaseTabConn(tab, &c, borrowed, out != NULL);
     if (tabOut) *tabOut = tab;
     return out;
 }
 
-static J *runtimeCall(const Client *cl, const char *target, const Buf *call, J **tabOut) {
-    return runtimeCallEx(cl, target, call, tabOut, true);
+static J *runtimeCallEx(const Client *cl, const char *target, const Buf *call, J **tabOut, bool enablePage) {
+    return runtimeCallDl(cl, target, call, tabOut, enablePage, 0);
+}
+
+static void enforceRequestedSnapshot(J *out) {
+    if (!out || !jTruthy(jGet(out, "ok"))) return;
+    J *se = jGet(out, "snapshotError");
+    J *sn = jGet(out, "snapshot");
+    if ((se && se->type == J_STR && se->n > 0) || !sn || sn->type == J_NULL) {
+        jSet(out, "ok", jBool(false));
+        jSet(out, "error", jStr((se && se->type == J_STR && se->n > 0) ? se->s : "Snapshot failed after action"));
+    }
+}
+
+static bool jContainsNulStr(const J *v) {
+    if (!v) return false;
+    if (v->type == J_STR) return memchr(v->s, '\0', v->n) != NULL;
+    if (v->type == J_OBJ || v->type == J_ARR) {
+        for (J *c = v->first; c; c = c->next) {
+            if (c->key && memchr(c->key, '\0', c->keyLen) != NULL) return true;
+            if (jContainsNulStr(c)) return true;
+        }
+    }
+    return false;
 }
 
 static bool chromeBatchHasMutating(const J *steps) {
@@ -2064,10 +2183,10 @@ static J *readTab(Conn *c, long long max, bool links, bool forms, bool buttons) 
             "if(window.__sctl&&window.__sctl.v===7&&window.__sctl.build===\"%s\"&&window.__sctl.read)return window.__sctl.read({max,links:false,forms:false,buttons:false});",
             gRuntimeBuild);
         bufStr(&js,
-            "if(document.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i],[role=\"textbox\" i],[role=\"searchbox\" i],[role=\"spinbutton\" i],select,iframe'))return '__NEED_FULL__';"
+            "if(document.querySelector('[contenteditable],[role~=\"textbox\" i],[role~=\"searchbox\" i],[role~=\"spinbutton\" i],select,iframe'))return '__NEED_FULL__';"
             "if(document.documentElement){const tw=document.createTreeWalker(document.documentElement,1);for(let n=tw.currentNode;n;n=tw.nextNode()){if(n.shadowRoot)return '__NEED_FULL__';}}"
             "const fix=(s)=>{let o='',l=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF){if(i+1<s.length){const n=s.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF){i++;continue;}}o+=s.slice(l,i)+'\\uFFFD';l=i+1;}else if(c>=0xDC00&&c<=0xDFFF){o+=s.slice(l,i)+'\\uFFFD';l=i+1;}}return l?o+s.slice(l):s;};"
-            "const cut=(s,m)=>{if(s.length<=m)return fix(s);let e=m;if(e>0){const c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}return fix(s.slice(0,e));};"
+            "const cut=(s,m)=>{if(m<=0)return '';if(s.length<=m)return fix(s);let e=m;if(e>0){const c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}return fix(s.slice(0,e));};"
             "const raw=document.body?(document.body.innerText||''):'';"
             "const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
             "return JSON.stringify(Object.assign(Object.create(null),{ok:true,url:location.href,title:fix(document.title||''),readyState:document.readyState,textLength:text.length,text:cut(text,max),truncated:text.length>max}));"
@@ -2299,7 +2418,10 @@ static J *execParallelTaskOnConn(const ParallelJob *job, int idx, const J *task,
         res = navigateOnConn(c, tab, url, doWait, fast, wantSnap ? &snapJs : NULL, taskSettle, taskWaitUntil, job->timeout, job->deadline, connOkOut);
         free(snapJs.p);
     } else if (!strcmp(op, "read")) {
-        long long max = jIntOr(task, "max", 12000);
+        J *mN = jGet(task, "max");
+        const char *mKey = "max";
+        if (!mN) { mN = jGet(task, "maxText"); mKey = "maxText"; }
+        long long max = mN ? jIntOr(task, mKey, 12000) : 12000;
         res = withTab(readTab(c, max, jStrictBool(task, "links"), jStrictBool(task, "forms"), jStrictBool(task, "buttons")), tab);
     } else if (!strcmp(op, "snapshot")) {
         Buf snapJs = {0}; buildTaskSnapExpr(task, &snapJs);
@@ -2412,14 +2534,7 @@ static J *execParallelTaskOnConn(const ParallelJob *job, int idx, const J *task,
         if (res && tab) withTab(res, tab);
     }
 
-    if (wantSnap && res && jTruthy(jGet(res, "ok"))) {
-        J *se = jGet(res, "snapshotError");
-        J *sn = jGet(res, "snapshot");
-        if ((se && se->type == J_STR && se->n > 0) || !sn || sn->type == J_NULL) {
-            jSet(res, "ok", jBool(false));
-            jSet(res, "error", jStr((se && se->type == J_STR && se->n > 0) ? se->s : "Snapshot failed after action"));
-        }
-    }
+    if (wantSnap) enforceRequestedSnapshot(res);
 
     if (!res) {
         if (connOkOut) *connOkOut = false;
@@ -2876,7 +2991,56 @@ static J *mergeStatus(J *out, const J *st) {
     return out;
 }
 
+static pid_t gSpawnedChromePids[64];
+static int gSpawnedChromeCount = 0;
+
+static void reapAllSpawnedChrome(void) {
+    int out = 0;
+    for (int i = 0; i < gSpawnedChromeCount; i++) {
+        pid_t p = gSpawnedChromePids[i];
+        int st = 0;
+        pid_t r = waitpid(p, &st, WNOHANG);
+        if (r == 0) gSpawnedChromePids[out++] = p;
+    }
+    gSpawnedChromeCount = out;
+}
+
+static void trackSpawnedChrome(pid_t pid) {
+    reapAllSpawnedChrome();
+    if (pid <= 1) return;
+    for (int i = 0; i < gSpawnedChromeCount; i++) {
+        if (gSpawnedChromePids[i] == pid) return;
+    }
+    if (gSpawnedChromeCount < (int)(sizeof(gSpawnedChromePids) / sizeof(gSpawnedChromePids[0]))) {
+        gSpawnedChromePids[gSpawnedChromeCount++] = pid;
+    }
+}
+
+static bool isPidAliveReaping(pid_t pid) {
+    if (pid <= 1) return false;
+    for (int i = 0; i < gSpawnedChromeCount; i++) {
+        if (gSpawnedChromePids[i] == pid) {
+            int st = 0;
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == 0) return true;
+            // Reaped or ECHILD -> dead; remove from tracked list
+            gSpawnedChromePids[i] = gSpawnedChromePids[--gSpawnedChromeCount];
+            return false;
+        }
+    }
+    if (kill(pid, 0) != 0 && errno != EPERM) return false;
+    // Treat zombies owned by another parent (e.g. a separate chrome-ctl pipe) as exited.
+    struct kinfo_proc kp;
+    size_t ksz = sizeof kp;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    if (sysctl(mib, 4, &kp, &ksz, NULL, 0) == 0 && ksz == sizeof kp && kp.kp_proc.p_stat == SZOMB) {
+        return false;
+    }
+    return true;
+}
+
 static J *launchChrome(int port, bool headless, const char *profile, const char *url) {
+    reapAllSpawnedChrome();
     Client probe = {port, 2.0};
     J *st = status(&probe);
     if (jTruthy(jGet(st, "running")))
@@ -2927,6 +3091,7 @@ static J *launchChrome(int port, bool headless, const char *profile, const char 
     for (double deadline = now() + 10.0; now() < deadline; nap(0.05)) {
         st = status(&probe);
         if (!jTruthy(jGet(st, "running"))) continue;
+        trackSpawnedChrome(pid);
         J *out = jSet(jSet(jNew(J_OBJ), "ok", jBool(true)), "alreadyRunning", jBool(false));
         jSet(jSet(jSet(out, "pid", jInt(pid)), "headless", jBool(headless)), "profile", jStr(prof));
         return mergeStatus(out, st);
@@ -2958,21 +3123,37 @@ static bool isOurChrome(pid_t pid, int port) {
 }
 
 static J *stopChrome(int port) {
+    reapAllSpawnedChrome();
     Client probe = {port, 2.0};
     char path[PATH_MAX];
     Buf text = {0};
     pid_t pid = 0;
     bool hasPidPath = pidPath(port, path);
-    if (hasPidPath && readFile(path, &text)) pid = (pid_t)atoi(text.p);
+    if (hasPidPath && readFile(path, &text)) {
+        pid = (pid_t)atoi(text.p);
+        free(text.p);
+        text = (Buf){0};
+    }
     if (!isOurChrome(pid, port)) pid = 0;
     J *ver = httpJson(&probe, "GET", "/json/version", true);
     Conn c = {.fd = -1};
     bool closed = ver && wsOpen(&c, jText(jGet(ver, "webSocketDebuggerUrl")), probe.timeout) && cdpCall(&c, "Browser.close", "{}", 2);
     connClose(&c);
     if (pid && !closed) kill(pid, SIGTERM);
-    if (hasPidPath) unlink(path);
-    for (double deadline = now() + 3.0; pid && now() < deadline && !kill(pid, 0);) nap(0.025);
-    J *out = jSet(jSet(jNew(J_OBJ), "ok", jBool(true)), "stopped", jBool(closed || pid));
+    bool exited = true;
+    if (pid) {
+        exited = false;
+        for (double deadline = now() + 3.0; now() < deadline; nap(0.025)) {
+            if (!isPidAliveReaping(pid)) { exited = true; break; }
+        }
+        if (!exited) exited = !isPidAliveReaping(pid);
+    }
+    if (hasPidPath && exited) unlink(path);
+    if (pid && !exited) {
+        setErr("Chrome PID %d on port %d did not exit within 3s", (int)pid, port);
+        return NULL;
+    }
+    J *out = jSet(jSet(jNew(J_OBJ), "ok", jBool(true)), "stopped", jBool((closed || pid) && exited));
     return jSet(jSet(out, "port", jInt(port)), "pid", pid ? jInt(pid) : jNew(J_NULL));
 }
 
@@ -3040,7 +3221,8 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     static const char *const fClick[] = {"--css", "--text", "--strict", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fFill[] = {"--click", "--css", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fBatch[] = {"--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
-    static const char *const fPress[] = {"--allow-submit", NULL};
+    static const char *const fPress[] = {"--allow-submit", "--timeout", NULL};
+    static const char *const fScroll[] = {"--timeout", NULL};
     static const char *const fOpen[] = {"--wait", "--fast", "--snapshot", "--compact", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fNav[] = {"--wait", "--fast", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fClose[] = {"--force", NULL};
@@ -3049,7 +3231,8 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
 
     const char *const *allowed = NULL;
     if (!strcmp(cmd, "launch")) allowed = fLaunch;
-    else if (!strcmp(cmd, "stop") || !strcmp(cmd, "status") || !strcmp(cmd, "scroll") || !strcmp(cmd, "eval")) allowed = noFlags;
+    else if (!strcmp(cmd, "stop") || !strcmp(cmd, "status") || !strcmp(cmd, "eval")) allowed = noFlags;
+    else if (!strcmp(cmd, "scroll")) allowed = fScroll;
     else if (!strcmp(cmd, "tabs") || !strcmp(cmd, "list")) allowed = fTabs;
     else if (!strcmp(cmd, "read") || !strcmp(cmd, "text")) allowed = fRead;
     else if (!strcmp(cmd, "read-all")) allowed = fReadAll;
@@ -3085,18 +3268,6 @@ static bool intArg(const char *name, const char *s, long long *out) {
     if (!s || parseInt(s, out)) return true;
     setErr("%s needs a whole number, got \"%s\"", name, s);
     return false;
-}
-
-// Re-encodes user JSON (an argument, or stdin for "-") so it is safe to paste into an expression.
-static bool addUserJson(Buf *b, const char *arg) {
-    Buf in = {0};
-    if (strcmp(arg, "-")) bufStr(&in, arg);
-    else if (gPipeMode) bufAdd(&in, gPipeStdin ? gPipeStdin : "", gPipeStdinLen);
-    else if (!readFd(STDIN_FILENO, &in)) return false;
-    J *v = jParse(in.p, in.n);
-    free(in.p);
-    if (v) jDump(b, v, -1);
-    return v != NULL;
 }
 
 static void addStr(Buf *b, const char *s) { jsonString(b, s, strlen(s)); }
@@ -3266,6 +3437,8 @@ static int cmdClose(const Client *cl, const Args *a) {
     // Chrome's /json/close/<id> replies "Target is closing" asynchronously before
     // /json/list drops the target. Poll briefly so an immediate follow-up `tabs`
     // call (or pipe command) never sees the closing zombie tab.
+    bool confirmed = false;
+    bool sawValidList = false;
     double waitCap = cl->timeout < 1.0 ? cl->timeout : 1.0;
     double deadline = now() + waitCap;
     while (now() < deadline) {
@@ -3273,22 +3446,105 @@ static int cmdClose(const Client *cl, const Args *a) {
         if (remSec <= 0) break;
         Client pollCl = {cl->port, remSec < 0.25 ? remSec : 0.25};
         J *rem = httpJson(&pollCl, "GET", "/json/list", true);
-        if (!rem) { free(gErr); gErr = NULL; break; }
-        bool still = false;
-        if (rem->type == J_ARR) {
-            for (J *t = rem->first; t; t = t->next) {
-                if (!strcmp(jText(jGet(t, "id")), closedId)) { still = true; break; }
-            }
+        if (!rem || rem->type != J_ARR) {
+            free(gErr); gErr = NULL;
+            nap(0.02);
+            continue;
         }
-        if (!still) break;
+        sawValidList = true;
+        bool still = false;
+        for (J *t = rem->first; t; t = t->next) {
+            if (!strcmp(jText(jGet(t, "id")), closedId)) { still = true; break; }
+        }
+        if (!still) { confirmed = true; break; }
         nap(0.01);
     }
     if (gPipeMode) {
         poolDropByWs(jText(jGet(tab, "wsUrl")));
         gLiveDirty = true;
     }
+    if (!confirmed) {
+        setErr(sawValidList
+            ? "Tab %s remained listed after /json/close (close not confirmed)"
+            : "Could not confirm tab %s closed (/json/list failed)", closedId);
+        return fail();
+    }
     J *out = jSet(jSet(jNew(J_OBJ), "ok", jBool(true)), "closed", jCopy(jGet(tab, "id")));
     return printJson(jSet(out, "url", jCopy(jGet(tab, "url"))));
+}
+
+static bool validateBatchSteps(const J *st, const char *ctxPrefix, bool allowEmpty) {
+    if (!st || st->type != J_ARR || (!allowEmpty && !st->first)) {
+        setErr("%s requires %sarray 'steps'", ctxPrefix, allowEmpty ? "" : "non-empty ");
+        return false;
+    }
+    static const char *const stepStrKeys[] = {"ref", "query", "text", "selector", "fallback", "target", "dir", "key", NULL};
+    static const char *const stepBoolKeys[] = {"allowSubmit", "css", "fallbackCss", "literalText", "strict", "interactiveOnly", "interactive", "diff", "compact", "links", "forms", "buttons", NULL};
+    static const struct { const char *k; double lo; double hi; } stepNumBounds[] = {
+        {"px", -100000.0, 100000.0}, {"max", 0.0, 500000.0}, {"maxText", 0.0, 500000.0}, {"maxRefs", 1.0, 5000.0}, {NULL, 0, 0}
+    };
+    int si = 0;
+    for (J *step = st->first; step; step = step->next, si++) {
+        if (step->type != J_OBJ) { setErr("%s step %d must be an object", ctxPrefix, si); return false; }
+        if (jContainsNulStr(step)) { setErr("%s step %d must not contain embedded NUL bytes", ctxPrefix, si); return false; }
+        J *sopN = jGet(step, "op");
+        if (!sopN || sopN->type != J_STR || sopN->n == 0) { setErr("%s step %d missing string 'op'", ctxPrefix, si); return false; }
+        for (int ki = 0; stepStrKeys[ki]; ki++) {
+            J *sv = jGet(step, stepStrKeys[ki]);
+            if (sv && sv->type != J_STR) { setErr("%s step %d '%s' must be a string", ctxPrefix, si, stepStrKeys[ki]); return false; }
+        }
+        for (int ki = 0; stepBoolKeys[ki]; ki++) {
+            J *bv = jGet(step, stepBoolKeys[ki]);
+            if (bv && bv->type != J_TRUE && bv->type != J_FALSE) { setErr("%s step %d '%s' must be a boolean", ctxPrefix, si, stepBoolKeys[ki]); return false; }
+        }
+        for (int ki = 0; stepNumBounds[ki].k; ki++) {
+            J *nv = jGet(step, stepNumBounds[ki].k);
+            if (nv) {
+                char *end = NULL;
+                double dv = (nv->type == J_NUM && nv->s) ? strtod(nv->s, &end) : 0.0;
+                if (nv->type != J_NUM || !end || *end != '\0' || dv < stepNumBounds[ki].lo || dv > stepNumBounds[ki].hi) {
+                    setErr("%s step %d '%s' must be a number between %.0f and %.0f", ctxPrefix, si, stepNumBounds[ki].k, stepNumBounds[ki].lo, stepNumBounds[ki].hi);
+                    return false;
+                }
+            }
+        }
+        const char *sop = sopN->s;
+        if (!strcmp(sop, "click")) {
+            J *q = jGet(step, "ref"); if (!q) q = jGet(step, "query"); if (!q) q = jGet(step, "text"); if (!q) q = jGet(step, "selector");
+            if (!q || q->type != J_STR || q->n == 0) { setErr("%s step %d (click) requires ref/query/text/selector", ctxPrefix, si); return false; }
+        } else if (!strcmp(sop, "fill")) {
+            if (jGet(step, "files") || jGet(step, "_filesData")) { setErr("%s step %d (fill) 'files' upload is not supported in batch", ctxPrefix, si); return false; }
+            J *fv = jGet(step, "values");
+            J *fc = jGet(step, "checks");
+            if (fv && fv->type != J_OBJ) { setErr("%s step %d (fill) 'values' must be an object", ctxPrefix, si); return false; }
+            if (fc) {
+                if (fc->type != J_ARR) { setErr("%s step %d (fill) 'checks' must be an array of strings", ctxPrefix, si); return false; }
+                for (J *ci = fc->first; ci; ci = ci->next) {
+                    if (ci->type != J_STR || ci->n == 0) { setErr("%s step %d (fill) 'checks' entries must be non-empty strings", ctxPrefix, si); return false; }
+                }
+            }
+            if (!fv && (!fc || !fc->first)) { setErr("%s step %d (fill) requires 'values' or non-empty 'checks'", ctxPrefix, si); return false; }
+        } else if (!strcmp(sop, "press")) {
+            J *k = jGet(step, "key");
+            if (!k || k->type != J_STR || k->n == 0) { setErr("%s step %d (press) requires string 'key'", ctxPrefix, si); return false; }
+            J *mod = jGet(step, "modifiers");
+            if (mod) {
+                if (mod->type != J_OBJ) { setErr("%s step %d (press) 'modifiers' must be a JSON object", ctxPrefix, si); return false; }
+                for (J *mv = mod->first; mv; mv = mv->next) {
+                    if (mv->type != J_TRUE && mv->type != J_FALSE) {
+                        setErr("%s step %d (press) 'modifiers' values must be JSON booleans", ctxPrefix, si);
+                        return false;
+                    }
+                }
+            }
+        } else if (!strcmp(sop, "scroll") || !strcmp(sop, "read") || !strcmp(sop, "snapshot")) {
+            // Validated above via stepStrKeys/stepBoolKeys/stepNumBounds.
+        } else {
+            setErr("%s step %d has unsupported op \"%s\"", ctxPrefix, si, sop);
+            return false;
+        }
+    }
+    return true;
 }
 
 static int cmdParallel(const Client *cl, const Args *a, const char *timeoutStr) {
@@ -3320,12 +3576,13 @@ static int cmdParallel(const Client *cl, const Args *a, const char *timeoutStr) 
     int i = 0;
     for (J *t = arr->first; t; t = t->next, i++) {
         if (t->type != J_OBJ) { setErr("parallel task %d must be a JSON object", i); return fail(); }
+        if (jContainsNulStr(t)) { setErr("parallel task %d must not contain embedded NUL bytes", i); return fail(); }
         J *tgtCheck = jGet(t, "target");
         if (tgtCheck && tgtCheck->type != J_STR) { setErr("parallel task %d 'target' must be a string", i); return fail(); }
         J *maxCheck = jGet(t, "max");
-        if (maxCheck && (maxCheck->type != J_NUM || jIntOr(t, "max", 0) < 1)) { setErr("parallel task %d 'max' must be a positive integer", i); return fail(); }
+        if (maxCheck && (maxCheck->type != J_NUM || jIntOr(t, "max", -1) < 0)) { setErr("parallel task %d 'max' must be a non-negative integer", i); return fail(); }
         J *mtCheck = jGet(t, "maxText");
-        if (mtCheck && (mtCheck->type != J_NUM || jIntOr(t, "maxText", 0) < 1)) { setErr("parallel task %d 'maxText' must be a positive integer", i); return fail(); }
+        if (mtCheck && (mtCheck->type != J_NUM || jIntOr(t, "maxText", -1) < 0)) { setErr("parallel task %d 'maxText' must be a non-negative integer", i); return fail(); }
         J *mrCheck = jGet(t, "maxRefs");
         if (mrCheck && (mrCheck->type != J_NUM || jIntOr(t, "maxRefs", 0) < 1)) { setErr("parallel task %d 'maxRefs' must be a positive integer", i); return fail(); }
         J *opN = jGet(t, "op");
@@ -3396,73 +3653,9 @@ static int cmdParallel(const Client *cl, const Args *a, const char *timeoutStr) 
             if (jGet(t, "files")) { setErr("parallel task %d (fill) 'files' upload is not supported in parallel; use single-tab fill/upload", i); return fail(); }
             needTabList = true;
         } else if (!strcmp(op, "batch")) {
-            J *st = jGet(t, "steps");
-            if (!st || st->type != J_ARR || !st->first) { setErr("parallel task %d (batch) requires non-empty array 'steps'", i); return fail(); }
-            static const char *const stepStrKeys[] = {"ref", "query", "text", "selector", "fallback", "target", "dir", "key", NULL};
-            static const char *const stepBoolKeys[] = {"allowSubmit", "css", "fallbackCss", "literalText", "strict", "interactiveOnly", "interactive", "diff", "compact", "links", "forms", "buttons", NULL};
-            static const struct { const char *k; double lo; double hi; } stepNumBounds[] = {
-                {"px", -100000.0, 100000.0}, {"max", 1.0, 500000.0}, {"maxText", 0.0, 500000.0}, {"maxRefs", 1.0, 5000.0}, {NULL, 0, 0}
-            };
-            int si = 0;
-            for (J *step = st->first; step; step = step->next, si++) {
-                if (step->type != J_OBJ) { setErr("parallel task %d batch step %d must be an object", i, si); return fail(); }
-                J *sopN = jGet(step, "op");
-                if (!sopN || sopN->type != J_STR || sopN->n == 0) { setErr("parallel task %d batch step %d missing string 'op'", i, si); return fail(); }
-                for (int ki = 0; stepStrKeys[ki]; ki++) {
-                    J *sv = jGet(step, stepStrKeys[ki]);
-                    if (sv && sv->type != J_STR) { setErr("parallel task %d batch step %d '%s' must be a string", i, si, stepStrKeys[ki]); return fail(); }
-                }
-                for (int ki = 0; stepBoolKeys[ki]; ki++) {
-                    J *bv = jGet(step, stepBoolKeys[ki]);
-                    if (bv && bv->type != J_TRUE && bv->type != J_FALSE) { setErr("parallel task %d batch step %d '%s' must be a boolean", i, si, stepBoolKeys[ki]); return fail(); }
-                }
-                for (int ki = 0; stepNumBounds[ki].k; ki++) {
-                    J *nv = jGet(step, stepNumBounds[ki].k);
-                    if (nv) {
-                        char *end = NULL;
-                        double dv = (nv->type == J_NUM && nv->s) ? strtod(nv->s, &end) : 0.0;
-                        if (nv->type != J_NUM || !end || *end != '\0' || dv < stepNumBounds[ki].lo || dv > stepNumBounds[ki].hi) {
-                            setErr("parallel task %d batch step %d '%s' must be a number between %.0f and %.0f", i, si, stepNumBounds[ki].k, stepNumBounds[ki].lo, stepNumBounds[ki].hi);
-                            return fail();
-                        }
-                    }
-                }
-                const char *sop = sopN->s;
-                if (!strcmp(sop, "click")) {
-                    J *q = jGet(step, "ref"); if (!q) q = jGet(step, "query"); if (!q) q = jGet(step, "text"); if (!q) q = jGet(step, "selector");
-                    if (!q || q->type != J_STR || q->n == 0) { setErr("parallel task %d batch step %d (click) requires ref/query/text/selector", i, si); return fail(); }
-                } else if (!strcmp(sop, "fill")) {
-                    if (jGet(step, "files") || jGet(step, "_filesData")) { setErr("parallel task %d batch step %d (fill) 'files' upload is not supported in parallel", i, si); return fail(); }
-                    J *fv = jGet(step, "values");
-                    J *fc = jGet(step, "checks");
-                    if (fv && fv->type != J_OBJ) { setErr("parallel task %d batch step %d (fill) 'values' must be an object", i, si); return fail(); }
-                    if (fc) {
-                        if (fc->type != J_ARR) { setErr("parallel task %d batch step %d (fill) 'checks' must be an array of strings", i, si); return fail(); }
-                        for (J *ci = fc->first; ci; ci = ci->next) {
-                            if (ci->type != J_STR || ci->n == 0) { setErr("parallel task %d batch step %d (fill) 'checks' entries must be non-empty strings", i, si); return fail(); }
-                        }
-                    }
-                    if (!fv && (!fc || !fc->first)) { setErr("parallel task %d batch step %d (fill) requires 'values' or non-empty 'checks'", i, si); return fail(); }
-                } else if (!strcmp(sop, "press")) {
-                    J *k = jGet(step, "key");
-                    if (!k || k->type != J_STR || k->n == 0) { setErr("parallel task %d batch step %d (press) requires string 'key'", i, si); return fail(); }
-                    J *mod = jGet(step, "modifiers");
-                    if (mod) {
-                        if (mod->type != J_OBJ) { setErr("parallel task %d batch step %d (press) 'modifiers' must be a JSON object", i, si); return fail(); }
-                        for (J *mv = mod->first; mv; mv = mv->next) {
-                            if (mv->type != J_TRUE && mv->type != J_FALSE) {
-                                setErr("parallel task %d batch step %d (press) 'modifiers' values must be JSON booleans", i, si);
-                                return fail();
-                            }
-                        }
-                    }
-                } else if (!strcmp(sop, "scroll") || !strcmp(sop, "read") || !strcmp(sop, "snapshot")) {
-                    // Validated above via stepStrKeys/stepBoolKeys/stepNumBounds.
-                } else {
-                    setErr("parallel task %d batch step %d has unsupported op \"%s\"", i, si, sop);
-                    return fail();
-                }
-            }
+            char pfx[64];
+            snprintf(pfx, sizeof pfx, "parallel task %d batch", i);
+            if (!validateBatchSteps(jGet(t, "steps"), pfx, false)) return fail();
             needTabList = true;
         } else {
             setErr("parallel task %d has unsupported op \"%s\"", i, op);
@@ -3596,6 +3789,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     if (!strcmp(cmd, "read") || !strcmp(cmd, "text")) {
         long long max = 12000;
         if (!intArg("--max", maxStr, &max)) return fail();
+        if (max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
         Conn c; bool borrowed = false;
         J *tab = openTabEx(cl, target, &c, &borrowed, !compact);
         J *out = tab ? withTab(readTab(&c, max, flag(&a, "--links"), flag(&a, "--forms"), flag(&a, "--buttons")), tab) : NULL;
@@ -3645,6 +3839,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     if (!strcmp(cmd, "read-all")) {
         long long max = 4000;
         if (!intArg("--max", maxStr, &max)) return fail();
+        if (max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
         J *res = runMultiTab(cl, a.npos ? a.pos[0] : "", false, max, 0, false, false);
         if (res && compact) {
             J *tabs = jGet(res, "tabs");
@@ -3662,6 +3857,8 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     if (!strcmp(cmd, "snapshot-all")) {
         long long max = 2000, refs = 80;
         if (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs)) return fail();
+        if (max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         J *res = runMultiTab(cl, a.npos ? a.pos[0] : "", true, max, refs, interactive, compact);
         if (res && compact) {
             J *tabs = jGet(res, "tabs");
@@ -3680,6 +3877,8 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     if (!strcmp(cmd, "snapshot")) {
         long long max = 0, refs = 0;
         if (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs)) return fail();
+        if (maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         buildSnapshotExpr(&js, interactive, diff, compact, maxStr, max, refsStr, refs);
         J *tab = NULL, *out = runtimeCallEx(cl, target, &js, compact ? NULL : &tab, false);
         free(js.p);
@@ -3690,13 +3889,15 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (a.npos < 2) return usageErr("click <target> <@eN|text|css>");
         long long max = 0, refs = 0;
         if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         Buf clickJs = {0};
         bufStr(&clickJs, "window.__sctl.click("); addStr(&clickJs, a.pos[1]);
         bufFmt(&clickJs, ", %s, %s, '', false, {\"literalText\": %s, \"strict\": %s})",
                boolText(flag(&a, "--css") && strncmp(a.pos[1], "@e", 2)),
                boolText(flag(&a, "--allow-submit")), boolText(flag(&a, "--text")), boolText(flag(&a, "--strict")));
         if (!wantSnap && !waitUntilStr) {
-            J *out = runtimeCall(cl, target, &clickJs, NULL);
+            J *out = runtimeCallDl(cl, target, &clickJs, NULL, true, timeoutStr ? (now() + cmdTimeout) : 0);
             free(clickJs.p);
             return showOk(out);
         }
@@ -3705,6 +3906,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         J *out = runtimeActionAndSnapshotEx(cl, target, &clickJs, wantSnap ? &snapJs : NULL, settleMode, waitUntilStr, cmdTimeout, NULL);
         free(clickJs.p); free(snapJs.p);
         if (!out) return fail();
+        if (wantSnap) enforceRequestedSnapshot(out);
         if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
         if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
             Buf lead = {0}; bufStr(&lead, "clicked:"); bufStr(&lead, jText(jGet(out, "clicked")));
@@ -3718,6 +3920,8 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (a.npos < 2) return usageErr("batch <target> <json|->");
         long long max = 0, refs = 0;
         if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         Buf batchRaw = {0};
         if (strcmp(a.pos[1], "-")) bufStr(&batchRaw, a.pos[1]);
         else if (gPipeMode) bufAdd(&batchRaw, gPipeStdin ? gPipeStdin : "", gPipeStdinLen);
@@ -3729,6 +3933,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
             setErr("batch payload must be a JSON array");
             return usageFail();
         }
+        if (!validateBatchSteps(parsedBatch, "batch", true)) return usageFail();
         bool hasDataStep = false;
         for (J *st = parsedBatch->first; st; st = st->next) {
             if (jEq(jGet(st, "op"), "snapshot") || jEq(jGet(st, "op"), "read")) {
@@ -3747,10 +3952,11 @@ static int run(int port, const char *cmd, int argc, char **argv) {
             out = runtimeActionAndSnapshotEx(cl, target, &js, wantSnap ? &snapJs : NULL, effSettle, waitUntilStr, cmdTimeout, NULL);
             free(snapJs.p);
         } else {
-            out = runtimeCall(cl, target, &js, NULL);
+            out = runtimeCallDl(cl, target, &js, NULL, true, timeoutStr ? (now() + cmdTimeout) : 0);
         }
         free(js.p);
         if (!out) return fail();
+        if (wantSnap) enforceRequestedSnapshot(out);
         if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
         // C24: keep JSON steps when batch contains data-producing steps (read/eval/net/snapshot) so step data is never silently dropped.
         if (wantSnap && compact && !hasDataStep && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
@@ -3762,8 +3968,25 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (a.npos < 2) return usageErr("fill <target> <json|->");
         long long max = 0, refs = 0;
         if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
+        Buf fillRaw = {0};
+        if (strcmp(a.pos[1], "-")) bufStr(&fillRaw, a.pos[1]);
+        else if (gPipeMode) bufAdd(&fillRaw, gPipeStdin ? gPipeStdin : "", gPipeStdinLen);
+        else if (!readFd(STDIN_FILENO, &fillRaw)) return fail();
+        J *parsedVals = jParse(fillRaw.p, fillRaw.n);
+        free(fillRaw.p);
+        if (!parsedVals) return fail();
+        if (parsedVals->type != J_OBJ) {
+            setErr("fill payload must be a JSON object");
+            return usageFail();
+        }
+        if (jContainsNulStr(parsedVals)) {
+            setErr("fill payload must not contain embedded NUL bytes");
+            return usageFail();
+        }
         bufStr(&js, "(() => { const ss = window.__sctl.safeStringify || JSON.stringify; const f = JSON.parse(window.__sctl.fill(");
-        if (!addUserJson(&js, a.pos[1])) { free(js.p); return fail(); }
+        jDump(&js, parsedVals, -1);
         bufFmt(&js, ", {}, [], %s)); if (!f.ok) return ss(f);", boolText(flag(&a, "--allow-submit")));
         if (clickStr && *clickStr) {
             bufStr(&js, " const uv = Object.values(f.filled || {}).some(x => x && x.verified === false) || Object.values(f.checked || {}).some(x => x && x.verified === false); if (uv) { f.ok = false; f.error = 'UNVERIFIED_ASYNC_CHECK'; return ss(f); }");
@@ -3779,60 +4002,72 @@ static int run(int port, const char *cmd, int argc, char **argv) {
             out = runtimeActionAndSnapshotEx(cl, target, &js, wantSnap ? &snapJs : NULL, settleMode, waitUntilStr, cmdTimeout, NULL);
             free(snapJs.p);
         } else {
-            out = runtimeCall(cl, target, &js, NULL);
+            out = runtimeCallDl(cl, target, &js, NULL, true, timeoutStr ? (now() + cmdTimeout) : 0);
         }
         free(js.p);
         if (!out) return fail();
+        if (wantSnap) enforceRequestedSnapshot(out);
         if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
         if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
             return showCompactActionSnap(out, NULL);
         }
-        return show(out);
+        return showOk(out);
     }
     if (!strcmp(cmd, "press")) {
         if (a.npos < 2) return usageErr("press <target> <key> [selector]");
         bufStr(&js, "window.__sctl.press("); addStr(&js, a.pos[1]); bufStr(&js, ", "); addStr(&js, a.npos > 2 ? a.pos[2] : "");
         bufFmt(&js, ", [], %s)", boolText(flag(&a, "--allow-submit")));
-        J *out = runtimeCall(cl, target, &js, NULL);
+        J *out = runtimeCallDl(cl, target, &js, NULL, true, timeoutStr ? (now() + cmdTimeout) : 0);
         free(js.p);
         return showOk(out);
     }
     if (!strcmp(cmd, "scroll")) {
         if (a.npos < 2) return usageErr("scroll <target> <px|@eN|selector>");
-        long long px;
+        long long px = 0;
         bool isPx = parseInt(a.pos[1], &px);
-        bufStr(&js, "window.__sctl.scroll("); addStr(&js, isPx ? "" : a.pos[1]);
-        bufFmt(&js, ", %lld)", isPx ? px : 0);
-        J *out = runtimeCall(cl, target, &js, NULL);
+        bufStr(&js, "window.__sctl.scroll("); addStr(&js, isPx ? "down" : a.pos[1]);
+        if (isPx) bufFmt(&js, ", %lld)", px);
+        else bufStr(&js, ", null)");
+        J *out = runtimeCallDl(cl, target, &js, NULL, true, timeoutStr ? (now() + cmdTimeout) : 0);
         free(js.p);
-        return show(out);
+        return showOk(out);
     }
     if (!strcmp(cmd, "eval")) return a.npos < 2 ? usageErr("eval <target> <js|->") : cmdEval(cl, &a);
     if (!strcmp(cmd, "open")) {
         if (a.npos < 1) return usageErr("open <url> [--wait] [--fast] [--settle immediate|adaptive] [--wait-until STR] [--snapshot [--compact]]");
         long long max = 0, refs = 0;
         if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         Buf snapJs = {0};
         if (wantSnap) buildSnapshotExpr(&snapJs, interactive, false, compact, maxStr, max, refsStr, refs);
         J *out = openUrl(cl, a.pos[0], flag(&a, "--wait") || wantSnap || fast || waitUntilStr != NULL, fast, wantSnap ? &snapJs : NULL, settleMode, waitUntilStr, cmdTimeout);
         free(snapJs.p);
-        if (out && wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        if (!out) return fail();
+        if (wantSnap) enforceRequestedSnapshot(out);
+        if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+        if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
             return showCompactActionSnap(out, NULL);
         }
-        return show(out);
+        return showOk(out);
     }
     if (!strcmp(cmd, "navigate") || !strcmp(cmd, "goto")) {
         if (a.npos < 2) return usageErr("navigate <target> <url> [--wait] [--fast] [--settle immediate|adaptive] [--wait-until STR] [--snapshot [--compact] [--diff]]");
         long long max = 0, refs = 0;
         if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         Buf snapJs = {0};
         if (wantSnap) buildSnapshotExpr(&snapJs, interactive, diff, compact, maxStr, max, refsStr, refs);
         J *out = navigate(cl, target, a.pos[1], flag(&a, "--wait") || wantSnap || fast || waitUntilStr != NULL, fast, wantSnap ? &snapJs : NULL, settleMode, waitUntilStr, cmdTimeout);
         free(snapJs.p);
-        if (out && wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        if (!out) return fail();
+        if (wantSnap) enforceRequestedSnapshot(out);
+        if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+        if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
             return showCompactActionSnap(out, NULL);
         }
-        return show(out);
+        return showOk(out);
     }
     if (!strcmp(cmd, "close")) return cmdClose(cl, &a);
     if (!strcmp(cmd, "parallel")) return cmdParallel(cl, &a, timeoutStr);

@@ -477,7 +477,14 @@ func scanTree(
     seen: inout Set<AXUIElement>,
     filter: ((ControlInfo) -> Bool)? = nil
 ) -> ScanResult {
-    var queue: [AXUIElement] = roots
+    var enqueued = seen
+    var queue: [AXUIElement] = []
+    queue.reserveCapacity(min(maxNodes, max(roots.count, 16)))
+    for r in roots {
+        if enqueued.insert(r).inserted {
+            queue.append(r)
+        }
+    }
     var offscreenRows = 0
     var controls: [ControlInfo] = []
     var cursor = 0
@@ -550,16 +557,14 @@ func scanTree(
                 onscreenChildren(of: el, role: role, children: allChildren, pruneAbove: $0)
             } ?? (allChildren, 0)
             offscreenRows += skipped
-            let remainingBudget = maxNodes - queue.count
-            if remainingBudget > 0 {
-                if children.count <= remainingBudget {
-                    queue.append(contentsOf: children)
+            for child in children {
+                if !enqueued.insert(child).inserted { continue }
+                if queue.count < maxNodes {
+                    queue.append(child)
                 } else {
-                    queue.append(contentsOf: children.prefix(remainingBudget))
                     truncated = true
+                    break
                 }
-            } else {
-                truncated = true
             }
         }
     }
@@ -852,6 +857,7 @@ final class AxStateStore: @unchecked Sendable {
     private var appEpochs: [pid_t: UInt64] = [:]
     private var activeMutations: [pid_t: Int] = [:]
     private var pidLocks: [pid_t: NSLock] = [:]
+    private var pidLockRefs: [pid_t: Int] = [:]
 
     init() {
         var bytes = [UInt8](repeating: 0, count: 8)
@@ -873,11 +879,18 @@ final class AxStateStore: @unchecked Sendable {
             let created = NSLock()
             pidLocks[pid] = created
             if pidLocks.count > 256 {
-                pidLocks = pidLocks.filter { $0.key == pid || kill($0.key, 0) == 0 || errno == EPERM }
+                pidLocks = pidLocks.filter { $0.key == pid || (pidLockRefs[$0.key] ?? 0) > 0 || (activeMutations[$0.key] ?? 0) > 0 || kill($0.key, 0) == 0 || errno == EPERM }
             }
             pLock = created
         }
+        pidLockRefs[pid, default: 0] += 1
         lock.unlock()
+        defer {
+            lock.lock()
+            let left = (pidLockRefs[pid] ?? 1) - 1
+            if left <= 0 { pidLockRefs.removeValue(forKey: pid) } else { pidLockRefs[pid] = left }
+            lock.unlock()
+        }
 
         if deadlineMs == nil && cancelCheck == nil {
             pLock.lock()
@@ -2792,7 +2805,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxRet
             // Set when the clicked window is not the app's front one. A click in the front window may open a dialog,
             // which is then the new front window and what the caller needs to see.
             var backgroundWindow: AXUIElement? = nil
-            func performClick(validated: AxStateRecord?) throws -> (ControlInfo, Bool, Int, UInt64) {
+            func performClick(validated: AxStateRecord?, activateBeforePress: Bool) throws -> (ControlInfo, Bool, Int, UInt64, String?, Any?) {
                 let win: AXUIElement
                 if let rec = validated {
                     win = rec.window
@@ -2823,6 +2836,11 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxRet
                     try fail("Scan incomplete (truncated=\(res.truncated), readErrors=\(res.readErrors)); cannot guarantee unique match", code: 4)
                 }
                 let target = res.controls[0]
+                // Only activate the target app AFTER scanWindow + ambiguity checks pass, so failed lookups never steal focus or invalidate stateId.
+                if activateBeforePress {
+                    _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                    _ = resolved.runningApp?.activate(options: [])
+                }
                 let tClick = nowMs()
                 let pressErr = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
                 let clickMs = Int((nowMs() - tClick).rounded())
@@ -2831,58 +2849,60 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxRet
                 if pressErr != .success {
                     try fail("AXPress failed with AXError \(pressErr.rawValue) on \(target.role) '\(target.haystack)'", code: 3)
                 }
-                return (target, res.truncated, clickMs, mutatedEpoch)
+                let before = target.val
+                let statefulValueRoles: Set<String> = [
+                    "AXCheckBox", "AXRadioButton", "AXSwitch", "AXToggle",
+                    "AXDisclosureTriangle", "AXPopUpButton", "AXSlider", "AXIncrementor", "AXTab"
+                ]
+                var afterVal: String? = nil
+                if statefulValueRoles.contains(target.role) || !before.isEmpty {
+                    let waitStart = nowMs()
+                    while nowMs() - waitStart < 150.0 {
+                        if let raw = fetchSingleAttribute(target.element, kAXValueAttribute) {
+                            let v = stringValue(of: raw)
+                            afterVal = v.count > 120 ? String(v.prefix(120)) : v
+                            if afterVal != before { break }
+                        } else {
+                            afterVal = nil
+                            break
+                        }
+                        usleep(15_000)
+                    }
+                } else if let raw = fetchSingleAttribute(target.element, kAXValueAttribute) {
+                    let v = stringValue(of: raw)
+                    afterVal = v.count > 120 ? String(v.prefix(120)) : v
+                }
+                var successorId: Any? = nil
+                if let rec = validated {
+                    let expectFocus: pid_t? = (activateBeforePress && resolved.runningApp?.activationPolicy == .regular) ? resolved.pid : nil
+                    successorId = captureSuccessorStateId(from: rec, expectedEpoch: mutatedEpoch, expectFocusedPid: expectFocus, waitForSettle: activateBeforePress)
+                }
+                return (target, res.truncated, clickMs, mutatedEpoch, afterVal, successorId)
             }
 
             let target: ControlInfo
             let scanTruncated: Bool
             let clickMs: Int
-            let validatedRec: AxStateRecord?
-            let mutatedEpoch: UInt64
+            let afterVal: String?
+            let successorStateId: Any?
             if !noActivate {
-                (target, scanTruncated, clickMs, validatedRec, mutatedEpoch) = try withOsInputLock {
+                (target, scanTruncated, clickMs, _, afterVal, successorStateId) = try withOsInputLock {
                     return try gStateStore.withPidMutationLock(resolved.pid) {
                         let rec = try stateId.map {
                             try validateStateBound($0, target: .semantic(expectedPid: resolved.pid, windowFilter: windowFilter), isDaemon: isDaemon)
                         }
-                        _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                        _ = resolved.runningApp?.activate(options: [])
-                        let (t, tr, cm, ep) = try performClick(validated: rec)
-                        return (t, tr, cm, rec, ep)
+                        return try performClick(validated: rec, activateBeforePress: true)
                     }
                 }
             } else {
-                (target, scanTruncated, clickMs, validatedRec, mutatedEpoch) = try gStateStore.withPidMutationLock(resolved.pid) {
+                (target, scanTruncated, clickMs, _, afterVal, successorStateId) = try gStateStore.withPidMutationLock(resolved.pid) {
                     let rec = try stateId.map {
                         try validateStateBound($0, target: .semantic(expectedPid: resolved.pid, windowFilter: windowFilter), isDaemon: isDaemon)
                     }
-                    let (t, tr, cm, ep) = try performClick(validated: rec)
-                    return (t, tr, cm, rec, ep)
+                    return try performClick(validated: rec, activateBeforePress: false)
                 }
             }
             let before = target.val
-            let statefulValueRoles: Set<String> = [
-                "AXCheckBox", "AXRadioButton", "AXSwitch", "AXToggle",
-                "AXDisclosureTriangle", "AXPopUpButton", "AXSlider", "AXIncrementor", "AXTab"
-            ]
-            var afterVal: String? = nil
-            if statefulValueRoles.contains(target.role) || !before.isEmpty {
-                let waitStart = nowMs()
-                while nowMs() - waitStart < 150.0 {
-                    if let raw = fetchSingleAttribute(target.element, kAXValueAttribute) {
-                        let v = stringValue(of: raw)
-                        afterVal = v.count > 120 ? String(v.prefix(120)) : v
-                        if afterVal != before { break }
-                    } else {
-                        afterVal = nil
-                        break
-                    }
-                    usleep(15_000)
-                }
-            } else if let raw = fetchSingleAttribute(target.element, kAXValueAttribute) {
-                let v = stringValue(of: raw)
-                afterVal = v.count > 120 ? String(v.prefix(120)) : v
-            }
 
             var out: [String: Any] = [
                 "ok": true,
@@ -2896,9 +2916,8 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxRet
                 "truncated": scanTruncated,
                 "clickMs": clickMs
             ]
-            if let rec = validatedRec {
-                let expectFocus: pid_t? = (!noActivate && resolved.runningApp?.activationPolicy == .regular) ? resolved.pid : nil
-                out["stateId"] = captureSuccessorStateId(from: rec, expectedEpoch: mutatedEpoch, expectFocusedPid: expectFocus, waitForSettle: !noActivate)
+            if let nextId = successorStateId {
+                out["stateId"] = nextId
             }
             if inspectAfter {
                 // The press already happened, so a failed observation (e.g. the window closed) must not fail the click.
@@ -3509,33 +3528,39 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxRet
             var explicitTimeout: Double? = nil
             var stateId: String? = nil
             var dryRun = false
+            var stopFlags = false
             var i = 1
             while i < args.count {
-                switch args[i] {
-                case "--timeout":
+                if !stopFlags && args[i] == "--" {
+                    stopFlags = true
                     i += 1
-                    guard i < args.count else { try fail("Missing value for --timeout", code: 1) }
-                    explicitTimeout = try parseTimeoutSec(args[i])
-                case "--state-id":
-                    i += 1
-                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --state-id", code: 1) }
-                    stateId = args[i]
-                case "--dry-run":
-                    dryRun = true
-                case "--":
-                    i += 1
-                    guard i < args.count, text == nil else {
-                        try fail("Usage: mac-ax-ctl type [--timeout <sec>] [--state-id <id>] [--dry-run] [--] <text>", code: 1)
+                    continue
+                }
+                if !stopFlags {
+                    switch args[i] {
+                    case "--timeout":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --timeout", code: 1) }
+                        explicitTimeout = try parseTimeoutSec(args[i])
+                        i += 1; continue
+                    case "--state-id":
+                        i += 1
+                        guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --state-id", code: 1) }
+                        stateId = args[i]
+                        i += 1; continue
+                    case "--dry-run":
+                        dryRun = true
+                        i += 1; continue
+                    default:
+                        if args[i].hasPrefix("--") {
+                            try fail("Unknown flag '\(args[i])' for type", code: 1)
+                        }
                     }
+                }
+                if text == nil {
                     text = args[i]
-                default:
-                    if text == nil && !args[i].hasPrefix("--") {
-                        text = args[i]
-                    } else if args[i].hasPrefix("--") {
-                        try fail("Unknown flag '\(args[i])' for type", code: 1)
-                    } else {
-                        try fail("Unexpected extra argument '\(args[i])' for type", code: 1)
-                    }
+                } else {
+                    try fail("Unexpected extra argument '\(args[i])' for type", code: 1)
                 }
                 i += 1
             }

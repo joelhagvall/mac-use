@@ -1214,6 +1214,24 @@ def test_safari_readonly_batch_guards_and_validation():
     assert p_cls_empty.returncode == 1, (p_cls_empty.returncode, p_cls_empty.stderr)
     assert len(json.loads(run([SAFARI_BIN, "tabs", "--urls"])[0].stdout)) == tabs_before
 
+    # G8-R3: Two overlapping multi-step `batch active` calls must both succeed without overwriting each other's document token
+    ov_res = [None, None]
+    ov_payload = json.dumps([{"op": "sleep", "seconds": 0.15}, {"op": "eval", "js": "1+1"}])
+    def _ov_run(idx):
+        ov_res[idx] = run([SAFARI_BIN, "batch", "active", ov_payload])[0]
+    t_ov1 = threading.Thread(target=_ov_run, args=(0,))
+    t_ov2 = threading.Thread(target=_ov_run, args=(1,))
+    t_ov1.start(); time.sleep(0.03); t_ov2.start()
+    t_ov1.join(timeout=15); t_ov2.join(timeout=15)
+    for idx, pr in enumerate(ov_res):
+        assert pr is not None and pr.returncode == 0 and json.loads(pr.stdout).get("ok") is True, (idx, pr and pr.returncode, pr and pr.stdout, pr and pr.stderr)
+
+    # G23-R4: Safari parallel op:read with maxText:0 respects maxText across both fast path and needFullTok full-runtime retry
+    p_pm0, _ = run([SAFARI_BIN, "parallel", json.dumps([{"op": "read", "target": "active", "maxText": 0}])])
+    assert p_pm0.returncode == 0, (p_pm0.returncode, p_pm0.stdout, p_pm0.stderr)
+    pm0_res = json.loads(p_pm0.stdout)["results"][0]
+    assert pm0_res.get("ok") is True and pm0_res.get("text") == "", pm0_res
+
     # H2 + H6 + H8 + H10: Strict per-op batch schema validation rejects invalid types BEFORE tab resolution
     # (run against a non-existent target name so even a regression can never touch `active`!)
     bad_batches = [
@@ -2384,16 +2402,18 @@ def test_zero_inject_cold_read_and_persistent_client():
             daemon_bin=BUILD_DIR / "safari-ctld",
             runtime_path=RUNTIME_JS,
         ) as client:
-            st0 = client.daemon_status()
-            assert st0["ok"] is True and st0["running"] is True, st0
-            assert client.connect_count == 1
-            inits_before = st0["runtimeInits"]
+            # Offline daemon_status() reports running:false without auto-starting daemon (parity with ctl-client.c)
+            st_off = client.daemon_status()
+            assert st_off["ok"] is True and st_off["running"] is False, st_off
+            assert client.connect_count == 0
 
-            # Cold plain `read` uses zero-injection fast path (or already-loaded runtime) -> 0 runtimeInits!
+            # Cold plain `read` auto-starts daemon and uses zero-injection fast path -> 0 runtimeInits!
             r0 = client.read("active", max_chars=500)
             assert r0.get("ok") is True and "url" in r0, r0
+            assert client.connect_count == 1
             st1 = client.daemon_status()
-            assert st1["runtimeInits"] == inits_before, f"Expected 0 runtimeInits on plain read, got {st1['runtimeInits'] - inits_before}"
+            assert st1["ok"] is True and st1["running"] is True, st1
+            assert st1["runtimeInits"] == 0, f"Expected 0 runtimeInits on plain read, got {st1['runtimeInits']}"
 
             # 8 rapid calls on the SAME persistent socket (connect_count stays 1)
             times = []
@@ -2404,12 +2424,18 @@ def test_zero_inject_cold_read_and_persistent_client():
                 assert rr.get("ok") is True
             assert client.connect_count == 1, f"Expected single keep-alive socket, got {client.connect_count}"
 
-            # Restart daemon -> client must auto-reconnect transparently!
+            # Stop daemon -> daemon_status stays offline; next regular call auto-reconnects transparently!
             client.call("daemon", "stop")
             time.sleep(0.05)
+            st_down = client.daemon_status()
+            assert st_down["ok"] is True and st_down["running"] is False, st_down
+            r_rec = client.read("active", max_chars=200)
+            assert r_rec.get("ok") is True
             st2 = client.daemon_status()
-            assert st2["ok"] is True and st2["running"] is True
+            assert st2["ok"] is True and st2["running"] is True, st2
             assert client.connect_count >= 2, f"Expected reconnect after stop, got {client.connect_count}"
+            st_restarted = client.call("daemon", "restart").json()
+            assert st_restarted["ok"] is True and st_restarted["running"] is True, st_restarted
             client.call("daemon", "stop")
 
     med = sorted(times)[len(times) // 2]
@@ -4771,6 +4797,7 @@ def test_chrome_settle_modes_and_wait_until() -> str:
     import base64
     import hashlib
     import http.server
+    import re
     import socket
     import struct
     import threading
@@ -6499,6 +6526,1036 @@ def test_messy_realworld_sites_and_compact_tokens():
     return f"messy sites + compact tokens ok (tabs {tok_json}->{tok_cmp} tok, cold-read/inert/slotted-dialog/maxRefs/ARIA/Shadow+iframe/press/ce/wait-sel/fuzz)"
 
 
+def test_v016_deep_hunt_regressions():
+    """Permanent regression suite for all 50 Deep Hunt R1 findings across runtime, chrome-ctl, ctl-client, safari-ctld, Python client, and OS CLIs."""
+    import base64
+    import hashlib
+    import http.server
+    import re
+    import socket
+    import socketserver
+    import struct
+    import threading
+    import urllib.parse
+    import urllib.request
+
+    TEST_ENV = dict(os.environ)
+    TEST_ENV["SAFARI_CTL_RUNTIME"] = RUNTIME_JS
+    TEST_ENV["SAFARI_CTL_SOCK_DIR"] = TEST_SAFARI_SOCK_DIR
+    TEST_ENV["MAC_AX_CTL_SOCK_DIR"] = TEST_AX_SOCK_DIR
+
+    lib_dir = str(Path(__file__).resolve().parent.parent / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import safari_ctl_client as scc
+
+    # --- 1. SafariCtlClient regressions (N-F1..N-F5, G11, C13, G21, G22, Neon R2 #2/#4) ---
+    import fcntl
+    import gc
+    import warnings
+
+    assert scc._is_readonly(("wait", "active", "sideEffect()")) is False
+    assert scc._is_readonly(("screenshot", "active", "/tmp/x.png")) is False
+    assert scc._is_readonly(("cookies", "active")) is False
+    assert scc._is_readonly(("snapshot-all",)) is True
+    assert scc._command_timeout_sec(("eval", "active", "1", "--timeout", "90"), None) == 120.0
+    assert scc._command_timeout_sec(("batch", "active", "-", "--timeout", "200"), None) == 230.0
+    assert scc._command_timeout_sec(("wait", "active", "true"), None) == 180.0
+    assert scc._command_timeout_sec(("tabs",), None) == 60.0
+    assert scc._command_timeout_sec(("tabs",), 5.0) == 5.0
+    assert scc._command_timeout_sec(("eval", "active", "1", "--timeout", "10"), 5.0) == 40.0
+
+    with tempfile.TemporaryDirectory(prefix="macuse-v016-py-") as td:
+        os.chmod(td, 0o700)
+        tdp = Path(td)
+        # N-F4: mtime .999999950s must truncate via st_mtime_ns // 1e9, not round up via float
+        spawn_log = tdp / "spawn_count.txt"
+        fake_daemon = tdp / "fake-ctld"
+        fake_daemon.write_text(f"#!/bin/sh\necho x >> '{spawn_log}'\nexit 0\n", encoding="utf-8")
+        fake_daemon.chmod(0o755)
+        sec_base = 1766951400
+        os.utime(fake_daemon, ns=(sec_base * 1_000_000_000 + 999_999_950, sec_base * 1_000_000_000 + 999_999_950))
+        with scc.SafariCtlClient(sock_dir=tdp, daemon_bin=fake_daemon, runtime_path=RUNTIME_JS) as c_off:
+            assert f"v3-{sec_base}:" in c_off._compute_version_stamp(), c_off._compute_version_stamp()
+            # N-F5: offline daemon status / stop must NOT auto-start daemon
+            st_off = c_off.daemon_status()
+            assert st_off["ok"] is True and st_off["running"] is False and not (tdp / "bridge.sock").exists(), st_off
+            stop_off = c_off.call("daemon", "stop").json()
+            assert stop_off["ok"] is True and stop_off["stopped"] is False and not (tdp / "bridge.sock").exists(), stop_off
+
+            # G11 + G21: failed daemon restart (daemon_bin exits immediately) must raise SafariCtlError, spawn once, and reap PID
+            restart_failed = False
+            try:
+                c_off.call("daemon", "restart")
+            except scc.SafariCtlError as exc:
+                restart_failed = exc.returncode == 2 and "exited with code 0" in str(exc)
+            assert restart_failed, "daemon restart with exiting daemon_bin must raise SafariCtlError with exit details"
+            assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1, spawn_log.read_text(encoding="utf-8")
+
+            # G11 + C13: read-only socket drop followed by broken daemon_bin MUST raise public SafariCtlError (never _PreSendError), spawning once
+            drop_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            drop_sock.bind(str(tdp / "bridge.sock"))
+            drop_sock.listen(4)
+            def _drop_once():
+                try:
+                    drop_sock.settimeout(3.0)
+                    conn, _ = drop_sock.accept()
+                    conn.recv(4096)
+                    conn.close()
+                except Exception:
+                    pass
+                finally:
+                    drop_sock.close()
+                    (tdp / "bridge.sock").unlink(missing_ok=True)
+            t_drop = threading.Thread(target=_drop_once, daemon=True)
+            t_drop.start()
+            spawn_log.unlink(missing_ok=True)
+            ro_err = None
+            try:
+                c_off.call("tabs")
+            except Exception as exc:
+                ro_err = exc
+            t_drop.join(timeout=2)
+            assert isinstance(ro_err, scc.SafariCtlError) and not isinstance(ro_err, scc._PreSendError), (type(ro_err), ro_err)
+            assert "exited with code 0" in str(ro_err), ro_err
+            assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1, spawn_log.read_text(encoding="utf-8")
+
+            # N-F5: tabs(tsv=True) must raise SafariCtlError on non-zero returncode
+            c_off.call = lambda *a, **kw: scc.CtlReply(2, "", '{"ok":false,"error":"Safari is not running"}')
+            tsv_raised = False
+            try:
+                c_off.tabs(tsv=True)
+            except scc.SafariCtlError as exc:
+                tsv_raised = exc.returncode == 2
+            assert tsv_raised, "tabs(tsv=True) must raise SafariCtlError on non-zero exit"
+
+        # G22 + C19 + G27 + Neon R2 #4: short-lived SafariCtlClient GC'd while spawned daemon stays running emits ZERO ResourceWarnings,
+        # does NOT leak caller inheritable file descriptors into the daemon, and always kills live_pid in finally.
+        import select as _select
+        live_dir = tdp / "live-gc"
+        live_dir.mkdir(mode=0o700)
+        live_pid_file = live_dir / "daemon.pid"
+        live_daemon = tdp / "live-fake-ctld"
+        live_daemon.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, socket, struct, sys\n"
+            f"sock_path = os.path.join(os.environ['SAFARI_CTL_SOCK_DIR'], 'bridge.sock')\n"
+            f"open({str(live_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind(sock_path)\n"
+            "s.listen(8)\n"
+            "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+            "while True:\n"
+            "    c, _ = s.accept()\n"
+            "    try:\n"
+            "        raw = c.recv(4)\n"
+            "        if len(raw) < 4: continue\n"
+            "        n = struct.unpack('!I', raw)[0]\n"
+            "        got = 0\n"
+            "        while got < n:\n"
+            "            ch = c.recv(n - got)\n"
+            "            if not ch: break\n"
+            "            got += len(ch)\n"
+            "        body = b'{\"ok\":true}\\n'\n"
+            "        c.sendall(struct.pack('!IiII', 0, 0, len(body), 0) + body)\n"
+            "    finally:\n"
+            "        c.close()\n",
+            encoding="utf-8",
+        )
+        live_daemon.chmod(0o755)
+        r_pipe, w_pipe = os.pipe()
+        os.set_inheritable(w_pipe, True)
+        w_pipe_closed = False
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                c_short = scc.SafariCtlClient(sock_dir=live_dir, daemon_bin=live_daemon, runtime_path=RUNTIME_JS)
+                assert c_short.call("tabs").json()["ok"] is True
+                os.close(w_pipe)
+                w_pipe_closed = True
+                # If live_daemon inherited w_pipe, r_pipe will NOT reach EOF while live_daemon stays running!
+                rdy, _, _ = _select.select([r_pipe], [], [], 1.0)
+                assert rdy and os.read(r_pipe, 1) == b"", "Spawned daemon inherited open inheritable pipe fd!"
+                c_short.close()
+                del c_short
+                gc.collect()
+            rw = [w for w in caught if issubclass(w.category, ResourceWarning)]
+            assert not rw, [str(w.message) for w in rw]
+        finally:
+            if not w_pipe_closed:
+                os.close(w_pipe)
+            os.close(r_pipe)
+            live_pid = 0
+            if live_pid_file.is_file():
+                try:
+                    live_pid = int(live_pid_file.read_text(encoding="utf-8").strip())
+                except ValueError:
+                    live_pid = 0
+            if live_pid > 0:
+                try:
+                    os.kill(live_pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                dl_reap = time.monotonic() + 2.0
+                while time.monotonic() < dl_reap:
+                    scc._reap_spawned_pids()
+                    if live_pid not in scc._SPAWNED_DAEMON_PIDS:
+                        break
+                    time.sleep(0.02)
+
+        # G20 + G21 + C5: >3.0s daemon.lock hold followed by lock release + 60ms handoff delay succeeds in BOTH C ctl-client and Python client
+        for handoff_kind in ("c_client", "py_client"):
+            hdir = tdp / f"handoff-{handoff_kind}"
+            hdir.mkdir(mode=0o700)
+            lock_f = hdir / "daemon.lock"
+            lock_fd = os.open(str(lock_f), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            handoff_pid_file = hdir / "h.pid"
+            # Fake replacement daemon waits until daemon.lock is free, then sleeps 60ms before binding socket (simulating 10ms poll + bind handoff).
+            h_daemon = hdir / "safari-ctld"
+            h_daemon.write_text(
+                f"#!{sys.executable}\n"
+                "import fcntl, os, socket, struct, time\n"
+                "sdir = os.environ['SAFARI_CTL_SOCK_DIR']\n"
+                "lfd = os.open(os.path.join(sdir, 'daemon.lock'), os.O_CREAT | os.O_RDWR, 0o600)\n"
+                "while True:\n"
+                "    try:\n"
+                "        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "        break\n"
+                "    except OSError:\n"
+                "        time.sleep(0.02)\n"
+                "time.sleep(0.06)\n"
+                f"open({str(handoff_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "s.bind(os.path.join(sdir, 'bridge.sock'))\n"
+                "s.listen(4)\n"
+                "s.settimeout(5.0)\n"
+                "for _ in range(16):\n"
+                "    try:\n"
+                "        c, _ = s.accept()\n"
+                "    except OSError:\n"
+                "        break\n"
+                "    try:\n"
+                "        raw = c.recv(4)\n"
+                "        if len(raw) < 4: continue\n"
+                "        n = struct.unpack('!I', raw)[0]\n"
+                "        got = 0\n"
+                "        while got < n:\n"
+                "            ch = c.recv(n - got)\n"
+                "            if not ch: break\n"
+                "            got += len(ch)\n"
+                "        body = b'{\"ok\":true,\"handoff\":true}\\n'\n"
+                "        c.sendall(struct.pack('!IiII', 0, 0, len(body), 0) + body)\n"
+                "    finally:\n"
+                "        c.close()\n"
+                "s.close()\n"
+                "os.close(lfd)\n",
+                encoding="utf-8",
+            )
+            h_daemon.chmod(0o755)
+            def _release_lock_after_3200ms(fd_to_rel=lock_fd):
+                time.sleep(3.2)
+                try:
+                    fcntl.flock(fd_to_rel, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd_to_rel)
+            t_rel = threading.Thread(target=_release_lock_after_3200ms, daemon=True)
+            t_rel.start()
+            try:
+                if handoff_kind == "c_client":
+                    h_cli = hdir / "safari-ctl"
+                    shutil.copy2(SAFARI_BIN, h_cli)
+                    h_env = dict(TEST_ENV)
+                    h_env["SAFARI_CTL_SOCK_DIR"] = str(hdir)
+                    p_ho = subprocess.run([str(h_cli), "tabs"], capture_output=True, text=True, env=h_env, timeout=15)
+                    assert p_ho.returncode == 0 and json.loads(p_ho.stdout).get("handoff") is True, (p_ho.returncode, p_ho.stdout, p_ho.stderr)
+                else:
+                    with scc.SafariCtlClient(sock_dir=hdir, daemon_bin=h_daemon, runtime_path=RUNTIME_JS) as c_ho:
+                        assert c_ho.call("tabs").json().get("handoff") is True
+            finally:
+                t_rel.join(timeout=5)
+                if handoff_pid_file.is_file():
+                    try:
+                        os.kill(int(handoff_pid_file.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+                    except OSError:
+                        pass
+                scc._reap_spawned_pids()
+
+    # --- 2. OS CLI regressions: mac-ax-ctl (N-F9), clip-ctl (N-F10), mac-files-ctl (N-F11), safari-ctl (F7/F8/D05) ---
+    p_ax_dd, _ = run([str(BUILD_DIR / "mac-ax-ctld"), "--oneshot", "type", "--", "--hello", "--dry-run"])
+    assert p_ax_dd.returncode == 1 and "Unexpected extra argument" in p_ax_dd.stderr, (p_ax_dd.returncode, p_ax_dd.stdout, p_ax_dd.stderr)
+
+    clip_env = dict(TEST_ENV)
+    clip_env["CLIP_CTL_PASTEBOARD"] = "mac-use-test-pasteboard"
+    nul_html = b"<b>hi\x00there</b>"
+    p_ch = subprocess.run([str(BUILD_DIR / "clip-ctl"), "set-html", "-"], input=nul_html, capture_output=True, env=clip_env, timeout=10)
+    assert p_ch.returncode == 0, p_ch.stderr
+    p_cg = subprocess.run([str(BUILD_DIR / "clip-ctl"), "get", "--html"], capture_output=True, env=clip_env, timeout=10)
+    assert p_cg.returncode == 0 and p_cg.stdout == nul_html, (p_cg.returncode, p_cg.stdout)
+    p_ci = subprocess.run([str(BUILD_DIR / "clip-ctl"), "info"], capture_output=True, text=True, env=clip_env, timeout=10)
+    ci_obj = json.loads(p_ci.stdout)
+    assert ci_obj["hasHtml"] is True and ci_obj["hasText"] is True, ci_obj
+
+    with tempfile.TemporaryDirectory(prefix="macuse-v016-files-") as ftd:
+        ftdp = Path(ftd)
+        f1 = ftdp / "a.txt"
+        f1.write_text("hi", encoding="utf-8")
+        p_nl = subprocess.run([str(BUILD_DIR / "mac-files-ctl"), "tags-add", "foo\n6", str(f1)], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p_nl.returncode == 1 and "newline" in p_nl.stderr.lower(), (p_nl.returncode, p_nl.stderr)
+        p_tg = subprocess.run([str(BUILD_DIR / "mac-files-ctl"), "tags-get", str(f1)], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p_tg.returncode == 0 and json.loads(p_tg.stdout)[0]["tags"] == [], p_tg.stdout
+        tilde_f = ftdp / "~foo.txt"
+        tilde_f.write_text("tilde", encoding="utf-8")
+        p_tf = subprocess.run([str(BUILD_DIR / "mac-files-ctl"), "tags-get", "~foo.txt"], cwd=ftd, capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p_tf.returncode == 0 and json.loads(p_tf.stdout)[0]["path"].startswith("/") and json.loads(p_tf.stdout)[0]["path"].endswith("/~foo.txt"), p_tf.stdout
+
+        # F7: invalid numeric W:T rejected with exit 1 (never needle fallback)
+        for bad_wt in (("close", "1:0"), ("eval", "0:1", "1"), ("batch", "1:0", "[]")):
+            p_wt = subprocess.run([str(BUILD_DIR / "safari-ctld"), "--oneshot", *bad_wt], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+            assert p_wt.returncode == 1 and "Invalid window:tab target" in p_wt.stderr, (bad_wt, p_wt.returncode, p_wt.stderr)
+
+        # F8: fill --json rejects invalid JSON instead of ignoring it
+        bad_jf = ftdp / "bad.json"
+        bad_jf.write_text("{not-json", encoding="utf-8")
+        p_fj = subprocess.run([str(BUILD_DIR / "safari-ctld"), "--oneshot", "fill", "active", "--json", str(bad_jf), "--set", "a=1"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p_fj.returncode == 1 and "JSON object" in p_fj.stderr, (p_fj.returncode, p_fj.stderr)
+
+        # G13/N3 + Neon R2 #1: safari-ctld rejects negative --max/--max-refs upfront and allows parallel max:0/maxText:0
+        p_neg = subprocess.run([str(BUILD_DIR / "safari-ctld"), "--oneshot", "read", "active", "--max", "-1"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p_neg.returncode == 1 and "--max must be" in p_neg.stderr, (p_neg.returncode, p_neg.stderr)
+        p_neg_r = subprocess.run([str(BUILD_DIR / "safari-ctld"), "--oneshot", "snapshot", "active", "--max-refs", "0"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p_neg_r.returncode == 1 and "--max-refs must be" in p_neg_r.stderr, (p_neg_r.returncode, p_neg_r.stderr)
+        p_par0 = subprocess.run([str(BUILD_DIR / "safari-ctld"), "--oneshot", "parallel", '[{"op":"read","target":"1:0","max":0,"maxText":0}]'], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p_par0.returncode == 1 and "Invalid window:tab target" in p_par0.stderr, (p_par0.returncode, p_par0.stderr)
+
+        # G4/N2: safari-ctld --oneshot batch --window 1 --tab 2 - MUST read stdin (validate error mentions step 0, not empty payload!)
+        p_wt_os = subprocess.run([str(BUILD_DIR / "safari-ctld"), "--oneshot", "batch", "--window", "1", "--tab", "2", "-"], input='[{"op":"bogus_op_g4"}]', capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p_wt_os.returncode == 1 and "bogus_op_g4" in p_wt_os.stderr, (p_wt_os.returncode, p_wt_os.stdout, p_wt_os.stderr)
+
+        # D01 + G16: ctl-client pipe daemon restart/stop leaves zero zombie children under its PID (verified against recorded daemon PIDs)
+        with tempfile.TemporaryDirectory(prefix="macuse-v016-d01-") as d01_dir:
+            os.chmod(d01_dir, 0o700)
+            d01_env = dict(TEST_ENV)
+            d01_env["MAC_AX_CTL_SOCK_DIR"] = d01_dir
+            p_d01 = subprocess.Popen([AX_BIN, "pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=d01_env)
+            try:
+                daemon_pids = []
+                for cmd_line in ('["daemon","restart"]\n', '["daemon","restart"]\n'):
+                    p_d01.stdin.write(cmd_line)
+                    p_d01.stdin.flush()
+                    ln = p_d01.stdout.readline()
+                    assert ln and json.loads(ln)["exit"] == 0, ln
+                    p_d01.stdin.write('["daemon","status"]\n')
+                    p_d01.stdin.flush()
+                    st_r = json.loads(p_d01.stdout.readline())
+                    dpid = json.loads(st_r["stdout"]).get("pid")
+                    assert isinstance(dpid, int) and dpid > 0, st_r
+                    daemon_pids.append(dpid)
+                p_d01.stdin.write('["daemon","stop"]\n')
+                p_d01.stdin.flush()
+                stop_ln = p_d01.stdout.readline()
+                assert stop_ln and json.loads(stop_ln)["exit"] == 0, stop_ln
+                # Wait until stopped daemons have exited, triggering reap_spawned_daemons() via pipe commands
+                dl_z = time.monotonic() + 3.0
+                gone = False
+                while time.monotonic() < dl_z:
+                    p_d01.stdin.write('["daemon","status"]\n')
+                    p_d01.stdin.flush()
+                    st_ln = p_d01.stdout.readline()
+                    assert st_ln and json.loads(st_ln)["exit"] == 0, st_ln
+                    ps_res = subprocess.run(["ps", "-o", "pid=,ppid=,stat=", "-ax"], capture_output=True, text=True, timeout=5)
+                    assert ps_res.returncode == 0, ps_res.stderr
+                    live_pids = {int(l.split()[0]) for l in ps_res.stdout.splitlines() if len(l.split()) >= 3 and l.split()[0].isdigit()}
+                    if all(pid not in live_pids for pid in daemon_pids):
+                        gone = True
+                        break
+                    time.sleep(0.05)
+                assert gone, f"Recorded daemon PIDs {daemon_pids} still present (or zombie) in ps table"
+            finally:
+                p_d01.stdin.close()
+                p_d01.stdout.close()
+                p_d01.stderr.close()
+                p_d01.wait(timeout=10)
+
+    # --- 3. ctl-client.c regressions: D02 (drop mid-request on daemon status/stop), D03 (17MiB quotes), D04 (10000 args), D05 (needs_stdin) ---
+    with tempfile.TemporaryDirectory(prefix="macuse-v016-ctl-") as ctd:
+        os.chmod(ctd, 0o700)
+        sock_p = Path(ctd) / "bridge.sock"
+        ctl_env = dict(TEST_ENV)
+        ctl_env["SAFARI_CTL_SOCK_DIR"] = ctd
+
+        def _read_exact(conn, n):
+            out = bytearray()
+            while len(out) < n:
+                chunk = conn.recv(n - len(out))
+                if not chunk:
+                    raise EOFError()
+                out.extend(chunk)
+            return bytes(out)
+
+        # D02: daemon accepts request then drops before reply -> daemon status/stop MUST fail (exit 2), NOT report offline exit 0
+        srv_d02 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_d02.bind(str(sock_p))
+        srv_d02.listen(8)
+
+        def _d02_loop():
+            for _ in range(3):
+                try:
+                    srv_d02.settimeout(5.0)
+                    c, _ = srv_d02.accept()
+                except OSError:
+                    break
+                try:
+                    n = struct.unpack("!I", _read_exact(c, 4))[0]
+                    _read_exact(c, n)
+                except Exception:
+                    pass
+                c.close()
+
+        t_d02 = threading.Thread(target=_d02_loop, daemon=True)
+        t_d02.start()
+        for sub in ("status", "stop"):
+            p_d2 = subprocess.run([SAFARI_BIN, "daemon", sub], capture_output=True, text=True, env=ctl_env, timeout=10)
+            assert p_d2.returncode == 2, (sub, p_d2.returncode, p_d2.stdout, p_d2.stderr)
+        p_d2p = subprocess.run([SAFARI_BIN, "pipe"], input='["daemon","status"]\n', capture_output=True, text=True, env=ctl_env, timeout=10)
+        d2p_obj = json.loads(p_d2p.stdout.strip())
+        assert d2p_obj["exit"] == 2, d2p_obj
+        srv_d02.close()
+        t_d02.join(timeout=2)
+        sock_p.unlink(missing_ok=True)
+
+        # D03 + D04 + D05: fake echo daemon for 17MiB quote streaming, 10000-arg rejection, and needs_stdin parsing
+        srv_d03 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_d03.bind(str(sock_p))
+        srv_d03.listen(8)
+        big_quotes = b'"' * (17 * 1024 * 1024)
+        seen_stdin_reqs = []
+
+        def _d03_loop():
+            while True:
+                try:
+                    srv_d03.settimeout(5.0)
+                    c, _ = srv_d03.accept()
+                except OSError:
+                    break
+                try:
+                    while True:
+                        raw_len = _read_exact(c, 4)
+                        n = struct.unpack("!I", raw_len)[0]
+                        body = _read_exact(c, n)
+                        off = 0
+                        fields = []
+                        for _ in range(3):
+                            sl = struct.unpack("!I", body[off:off + 4])[0]
+                            off += 4
+                            fields.append(body[off:off + sl].decode("utf-8", errors="replace"))
+                            off += sl
+                        argc_r = struct.unpack("!I", body[off:off + 4])[0]
+                        off += 4
+                        rargs = []
+                        for _ in range(argc_r):
+                            sl = struct.unpack("!I", body[off:off + 4])[0]
+                            off += 4
+                            rargs.append(body[off:off + sl].decode("utf-8", errors="replace"))
+                            off += sl
+                        if rargs and rargs[0] == "__big__":
+                            hdr = struct.pack("!IiII", 0, 0, len(big_quotes), 0)
+                            c.sendall(hdr)
+                            c.sendall(big_quotes)
+                        else:
+                            seen_stdin_reqs.append((rargs, fields[2]))
+                            rep = json.dumps({"ok": True, "stdin": fields[2]}).encode("utf-8")
+                            c.sendall(struct.pack("!IiII", 0, 0, len(rep), 0) + rep)
+                except Exception:
+                    pass
+                finally:
+                    c.close()
+
+        t_d03 = threading.Thread(target=_d03_loop, daemon=True)
+        t_d03.start()
+        try:
+            # D03: 17 MiB quotes (34 MiB escaped) streams cleanly in pipe mode
+            p_big = subprocess.run([SAFARI_BIN, "pipe"], input=b'["__big__"]\n', capture_output=True, env=ctl_env, timeout=20)
+            assert p_big.returncode == 0, p_big.stderr
+            big_rep = json.loads(p_big.stdout.decode("utf-8"))
+            assert big_rep["exit"] == 0 and len(big_rep["stdout"]) == len(big_quotes), (big_rep["exit"], len(big_rep["stdout"]))
+
+            # D04: 10000 args rejected locally in pipe mode with exit 1
+            ten_k = json.dumps(["tabs"] + ["x"] * 9999) + "\n"
+            p_10k = subprocess.run([SAFARI_BIN, "pipe"], input=ten_k, capture_output=True, text=True, env=ctl_env, timeout=10)
+            assert json.loads(p_10k.stdout.strip())["exit"] == 1, p_10k.stdout
+
+            # D05 + G4/N2: batch active '[]' --wait-until - does NOT read stdin; eval -- --timeout - and --window/--tab - DO read stdin
+            p_nstdin = subprocess.run([SAFARI_BIN, "batch", "active", "[]", "--wait-until", "-"], input="SHOULD_NOT_READ", capture_output=True, text=True, env=ctl_env, timeout=10)
+            assert p_nstdin.returncode == 0 and json.loads(p_nstdin.stdout)["stdin"] == "", p_nstdin.stdout
+            p_ystdin = subprocess.run([SAFARI_BIN, "eval", "--", "--timeout", "-"], input="MUST_READ_THIS", capture_output=True, text=True, env=ctl_env, timeout=10)
+            assert p_ystdin.returncode == 0 and json.loads(p_ystdin.stdout)["stdin"] == "MUST_READ_THIS", p_ystdin.stdout
+            p_wt1 = subprocess.run([SAFARI_BIN, "eval", "--window", "1", "--tab", "2", "-"], input="WT_EVAL_STDIN", capture_output=True, text=True, env=ctl_env, timeout=10)
+            assert p_wt1.returncode == 0 and json.loads(p_wt1.stdout)["stdin"] == "WT_EVAL_STDIN", p_wt1.stdout
+            p_wt2 = subprocess.run([SAFARI_BIN, "batch", "--window", "1", "--tab", "2", "-"], input="WT_BATCH_STDIN", capture_output=True, text=True, env=ctl_env, timeout=10)
+            assert p_wt2.returncode == 0 and json.loads(p_wt2.stdout)["stdin"] == "WT_BATCH_STDIN", p_wt2.stdout
+            p_wt3 = subprocess.run([SAFARI_BIN, "eval", "-", "--window", "1", "--tab", "2"], input="WT_POST_STDIN", capture_output=True, text=True, env=ctl_env, timeout=10)
+            assert p_wt3.returncode == 0 and json.loads(p_wt3.stdout)["stdin"] == "WT_POST_STDIN", p_wt3.stdout
+        finally:
+            srv_d03.close()
+            t_d03.join(timeout=2)
+
+    # --- 4. chrome-ctl.c hostile protocol tests: C09 (unconfirmed close), C10 (1010 & Accept suffix), C11 (/json/list obj & empty CDP reply) ---
+    chrome_bin = str(Path(os.environ.get("CHROME_CTL_BIN") or (BUILD_DIR / "chrome-ctl")))
+
+    def _run_raw_tcp_fixture(handler_fn):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(8)
+        stop = threading.Event()
+
+        def _serve():
+            while not stop.is_set():
+                try:
+                    srv.settimeout(0.2)
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    handler_fn(c, port)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+
+        th = threading.Thread(target=_serve, daemon=True)
+        th.start()
+        return srv, port, stop, th
+
+    # C11a: /json/list returns JSON object {"error":"unavailable"} -> tabs fails
+    def _h_list_obj(c, port):
+        c.recv(4096)
+        body = b'{"error":"unavailable"}'
+        c.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+
+    srv, pt, stop, th = _run_raw_tcp_fixture(_h_list_obj)
+    try:
+        p = subprocess.run([chrome_bin, "--port", str(pt), "tabs"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p.returncode == 2 and "expected JSON array" in p.stderr, (p.returncode, p.stdout, p.stderr)
+    finally:
+        stop.set(); srv.close(); th.join(timeout=2)
+
+    # C09: /json/close succeeds, but /json/list keeps returning tab (or HTTP 500) -> close MUST fail
+    for fail_mode in ("still_listed", "http_500"):
+        close_called = {"n": 0}
+
+        def _h_close(c, port, mode=fail_mode):
+            req = c.recv(4096).decode("latin1", errors="ignore")
+            if "/json/close/" in req:
+                close_called["n"] += 1
+                body = b"Target is closing"
+                c.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            elif close_called["n"] > 0 and mode == "http_500":
+                c.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nfail")
+            else:
+                tabs_b = json.dumps([
+                    {"id": "T1", "type": "page", "url": "http://a.test/", "title": "A", "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/t1"},
+                    {"id": "T2", "type": "page", "url": "http://b.test/", "title": "B", "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/t2"},
+                ]).encode()
+                c.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(tabs_b)}\r\n\r\n".encode() + tabs_b)
+
+        srv, pt, stop, th = _run_raw_tcp_fixture(_h_close)
+        try:
+            p = subprocess.run([chrome_bin, "--port", str(pt), "close", "T2"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+            assert p.returncode == 2 and ("not confirm" in p.stderr.lower() or "remained listed" in p.stderr.lower()), (fail_mode, p.returncode, p.stdout, p.stderr)
+        finally:
+            stop.set(); srv.close(); th.join(timeout=2)
+
+    # C10 + C11b + G14: WS status 1010, Sec-WebSocket-Accept trailing suffix (assert rejected + 0 WS frames sent!), and CDP reply {"id":1} without result/error
+    for ws_mode in ("status_1010", "accept_suffix", "empty_cdp_reply"):
+        ws_extra_bytes = {"n": -1}
+        obs_done = threading.Event()
+
+        def _h_ws(c, port, mode=ws_mode, extra=ws_extra_bytes, done_ev=obs_done):
+            req = c.recv(4096).decode("latin1", errors="ignore")
+            if "GET /json/list " in req:
+                tabs_b = json.dumps([{"id": "T1", "type": "page", "url": "http://a.test/", "title": "A", "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/ws"}]).encode()
+                c.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(tabs_b)}\r\n\r\n".encode() + tabs_b)
+                return
+            m = re.search(r"Sec-WebSocket-Key:\s*([^\r\n]+)", req, re.I)
+            key = m.group(1).strip() if m else ""
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            try:
+                if mode == "status_1010":
+                    c.sendall(f"HTTP/1.1 1010 Weird\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+                    c.settimeout(0.3)
+                    try:
+                        extra["n"] = len(c.recv(4096))
+                    except socket.timeout:
+                        extra["n"] = 0
+                elif mode == "accept_suffix":
+                    c.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}xyz\r\n\r\n".encode())
+                    c.settimeout(0.3)
+                    try:
+                        extra["n"] = len(c.recv(4096))
+                    except socket.timeout:
+                        extra["n"] = 0
+                else:
+                    c.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+                    # Read first WS frame (Page.enable or Runtime.evaluate) and reply {"id":1} with neither result nor error
+                    c.recv(4096)
+                    payload = b'{"id":1}'
+                    c.sendall(bytes([0x81, len(payload)]) + payload)
+                    extra["n"] = 0
+            finally:
+                done_ev.set()
+
+        srv, pt, stop, th = _run_raw_tcp_fixture(_h_ws)
+        try:
+            p = subprocess.run([chrome_bin, "--port", str(pt), "eval", "active", "1+1"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+            assert p.returncode == 2, (ws_mode, p.returncode, p.stdout, p.stderr)
+            assert obs_done.wait(timeout=2.0), (ws_mode, "WS server handler did not finish observation")
+            if ws_mode in ("status_1010", "accept_suffix"):
+                assert "CDP WebSocket rejected" in p.stderr and ws_extra_bytes["n"] == 0, (ws_mode, p.stderr, ws_extra_bytes["n"])
+            else:
+                assert "missing result and error" in p.stderr, (ws_mode, p.stderr)
+        finally:
+            stop.set(); srv.close(); th.join(timeout=2)
+
+    # --- 5. Runtime + chrome-ctl live headless Chrome regressions (B01-B07, S01-S08, C01-C08) ---
+    chrome_app = _resolve_chrome_bin()
+    if not chrome_app:
+        if os.environ.get("CI") == "1":
+            raise AssertionError("Chrome binary required when CI=1")
+        return "v0.1.6 deep-hunt regressions (py/OS/ctl-client/protocol ok; Chrome absent)"
+
+    page_html = """<!doctype html><html><head><meta charset="utf-8"><title>DeepHunt</title></head><body>
+      <p id="top_copy">Top visible copy</p>
+      <form id="b01_form" onsubmit="event.preventDefault(); window._b01=(window._b01||0)+1;">
+        <button id="b01_btn" type="button" onfocus="this.type='submit'">NextStep</button>
+        <button id="g1_mouseup" type="button" onmouseup="this.type='submit'">MouseUpStep</button>
+        <button id="n4_focus_key" type="button" onfocus="this.type='submit'" onkeydown="if(event.key==='Enter') this.closest('form').requestSubmit()">FocusKeyStep</button>
+      </form>
+      <div id="c1_wrap" onclick="window._c1w=(window._c1w||0)+1">
+        <button id="c1_safe" type="button" onclick="window._c1s=(window._c1s||0)+1">SaveSafe</button>
+        <button id="c1_del" type="button" onclick="window._c1d=(window._c1d||0)+1">Delete item</button>
+      </div>
+      <div id="c16_modal" onclick="event.stopPropagation()"><h2>Delete project?</h2><button id="c16_cancel" type="button" onclick="window._c16c=(window._c16c||0)+1">Cancel</button></div>
+      <div id="root"><h1>React 19 Order Console</h1><button id="c16_sort" type="button" onclick="window._c16s=(window._c16s||0)+1">Sort</button><span id="c16_plain" onclick="window._c16p=(window._c16p||0)+1">Plain</span></div>
+      <div id="g6_own" onclick="window._g6=(window._g6||0)+1">Delete <span id="g6_icon">x</span></div>
+      <div id="g6_hdr_wrap" onclick="window._g6hdr=(window._g6hdr||0)+1"><header>Delete <span id="g6_hdr_icon">x</span></header></div>
+      <div id="g6_svg_wrap" onclick="window._g6svg=(window._g6svg||0)+1"><svg width="16" height="16"><title>Delete</title><path id="g6_path" d="M0 0h16v16H0z"></path></svg></div>
+      <div id="g6_use_wrap" onclick="window._g6use=(window._g6use||0)+1"><svg width="16" height="16"><use href="#trash_sym"></use></svg><span id="g6_use_sp">i</span></div>
+      <div id="g1_split_click" onclick="window._g1split=(window._g1split||0)+1"><span id="g1_split_x">x</span><span><b>Del</b>ete</span></div>
+      <div id="g1_br_click" onclick="window._g1br=(window._g1br||0)+1"><span id="g1_br_x">x</span><br><b>Del</b>ete</div>
+      <div id="g1_blk_click" onclick="window._g1blk=(window._g1blk||0)+1"><div id="g1_blk_x">x</div><b>Del</b>ete</div>
+      <div role="textbox" aria-label="Password"><span id="g2_sens_det" onmouseup="this.remove()">SECRET-DETACH-G2</span></div>
+      <dialog id="c5_dlg"><p>Opened on mousedown</p></dialog>
+      <button id="c5_modal_btn" type="button" onmousedown="document.getElementById('c5_dlg').showModal()">OpenModalDown</button>
+      <button id="g5_detach" type="button" onmousedown="this.remove()" onclick="window._g5=(window._g5||0)+1">DetachMe</button>
+      <button id="g5_up_btn" type="button" onmouseup="this.remove()" onclick="window._g5up=(window._g5up||0)+1">DetachUpBtn</button>
+      <div role="treeitem"><button id="g5_ti_btn" type="button" onmouseup="this.remove()" onclick="window._g5ti=(window._g5ti||0)+1">TreeDetachBtn</button></div>
+      <div id="c10_opt" role="option" tabindex="0" onmouseup="window._c10_up=(window._c10_up||0)+1; this.remove();" onclick="window._c10_clk=(window._c10_clk||0)+1">MouseUpSelect</div>
+      <div id="c26_opt" role="option" tabindex="0" onmouseup="window._c26_up=(window._c26_up||0)+1; this.remove();"><span id="c26_child">MouseUpChild</span></div>
+      <div role="textbox" aria-label="API token"><button id="c29_btn" type="button" onclick="window._c29=(window._c29||0)+1"><span>x</span><span>Delete</span></button></div>
+      <div id="g3_ce_click" contenteditable="true" name="password" aria-label="Delete token" onclick="window._g3c=(window._g3c||0)+1" oninput="this.removeAttribute('contenteditable')"><span id="g3_ce_span"></span></div>
+      <div id="g29_shared">Shared Label <div role="textbox" aria-labelledby="g29_shared">A</div><div role="textbox" aria-labelledby="g29_shared">B</div><div role="textbox" aria-labelledby="g29_shared">C</div></div>
+      <p id="n1_multi">
+        Order
+        confirmed
+      </p>
+      <p id="c11_adj"><b>Total: </b> 5</p>
+      <p id="c11_inline">Order <strong> confirmed</strong></p>
+      <span id="c11_upper" style="text-transform:uppercase">submitted</span>
+      <pre id="g7_pre">  indented_pre_line</pre>
+      <div id="g9_preline" style="white-space:pre-line">PreLine   Collapsed
+SecondLine</div>
+      <div id="g9_preline_span" style="white-space:pre-line"><span>PreA   </span>
+PreB</div>
+      <select id="nr35_sel"><option>SelectedOpt</option><option>HIDDEN_OPT_WU</option></select>
+      <span>Status:</span><div>Ready</div>
+      <span>InlineA</span><div style="display:inline">InlineB</div>
+      <div><span>Done</span>
+      <span>now</span></div>
+      <button id="b02_lby" aria-label="More" aria-labelledby="b02_lbl" onclick="window._b02=(window._b02||0)+1">Dots</button>
+      <span id="b02_lbl">Delete</span>
+      <button id="b02_title" aria-label="More" title="Delete" onclick="window._b02=(window._b02||0)+1">Dots2</button>
+      <div onclick="window._b03=(window._b03||0)+1" aria-label="Delete"><span id="b03_click">x</span></div>
+      <div role="BUTTON" aria-label="Delete" onclick="window._b03=(window._b03||0)+1"><span id="b03_upper">u</span></div>
+      <form id="b04_form" onsubmit="event.preventDefault(); window._b04=(window._b04||0)+1;">
+        <div id="b04_ce" contenteditable="true" role="textbox" onkeydown="if(event.ctrlKey&&event.key==='Enter') this.closest('form').requestSubmit()">hello</div>
+      </form>
+      <input id="b05_a" aria-label="Payment" placeholder="Card number" value="MARK_A">
+      <div id="b05_b" role="textbox" aria-label="Value" aria-labelledby="b05_bl">MARK_B</div><span id="b05_bl">API key</span>
+      <div id="b05_c" contenteditable="true" name="password">MARK_C</div>
+      <div id="b05_d" role="textbox " aria-label="Password">MARK_D</div>
+      <input id="b05_e" aria-label="Lo\u0308senord" value="MARK_E">
+      <input id="b06_pw" type="password" oninput="this.type='text'">
+      <div id="g3_ce" contenteditable="true" name="password" oninput="this.removeAttribute('contenteditable')"></div>
+      <button id="g3_wrap_btn" type="button">Reveal <div id="g3_ce_in_btn" contenteditable="true" name="password" oninput="this.removeAttribute('contenteditable')"></div></button>
+      <button id="safe_next" type="button" onclick="window._safeNext=(window._safeNext||0)+1">SafeNext</button>
+      <button id="slow_btn" type="button" onclick="const e=performance.now()+180; while(performance.now()<e){} window._slowDone=1;">SlowBtn</button>
+      <button id="s01_fw" type="button" onclick="window._s01=(window._s01||0)+1">\uff30\uff41\uff59</button>
+      <svg style="display:none"><defs><symbol id="trash_sym"><title>Delete</title></symbol></defs></svg>
+      <button id="s02_use" type="button" onclick="window._s02=(window._s02||0)+1"><svg width="16" height="16"><use href="#trash_sym"></use></svg></button>
+      <iframe id="s03_frame" srcdoc="<!doctype html><body><button id='rm_btn' onclick='window._rmHit=1'>RemovableBtn</button></body>" width="160" height="40"></iframe>
+      <iframe id="s04_frame" style="opacity:0" srcdoc="<!doctype html><body><p>INVIS-IFRAME-TXT</p><button id='invis_if_btn'>InvisFrameBtn</button></body>" width="160" height="40"></iframe>
+      <div id="s05_sh_host"></div>
+      <div style="visibility:hidden"><span style="visibility:visible">VIS-OVERRIDE-READ</span></div>
+      <div id="c02_unslotted_host"><span>UNSLOTTED-GHOST-TXT</span></div>
+      <div id="c02_trans_sh" style="opacity:0"></div>
+      <a id="s06_proto" href="//other.invalid/path">ProtoLink</a>
+      <div id="s07_combo" role="combobox" aria-controls="s07_lb" tabindex="0">Pick</div>
+      <div id="s07_lb" role="listbox"><div id="s07_opt" role="option" aria-disabled="true" onclick="window._s07=1">DisabledOpt</div></div>
+      <div style="height:2000px"></div>
+      <script>
+        const sh5 = document.getElementById('s05_sh_host').attachShadow({mode:'open'});
+        sh5.innerHTML = '<span>S05-SHADOW</span>';
+        const shU = document.getElementById('c02_unslotted_host').attachShadow({mode:'open'});
+        shU.innerHTML = '<span>SLOTTED-ONLY</span>';
+        const shT = document.getElementById('c02_trans_sh').attachShadow({mode:'open'});
+        shT.innerHTML = '<span>TRANSPARENT-SHADOW-TXT</span>';
+        document.getElementById('s06_proto').href = location.origin + '//other.invalid/path';
+        document.getElementById('root').onclick = () => {};
+      </script>
+    </body></html>"""
+
+    cold_html = "<!doctype html><html><head><title>ColdRead</title></head><body><p>0123456789</p></body></html>"
+    cold_role_html = '<!doctype html><html><head><title>ColdRole</title></head><body><div role="textbox " aria-label="Password">COLD_MARK_D</div></body></html>'
+    cold_iframe_html = '<!doctype html><html><head><title>ColdIframe</title></head><body><p>0123456789</p><iframe srcdoc="<p>sub</p>"></iframe></body></html>'
+
+    class _DeepHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/cold":
+                body = cold_html.encode("utf-8")
+            elif self.path == "/cold-role":
+                body = cold_role_html.encode("utf-8")
+            elif self.path == "/iframe-r3":
+                body = cold_iframe_html.encode("utf-8")
+            else:
+                body = page_html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, fmt, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DeepHandler)
+    hport = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cport = free_port()
+    with _temp_chrome_dir("macuse-v016-chrome-") as prof:
+        ch = subprocess.Popen(
+            [chrome_app, f"--remote-debugging-port={cport}", f"--user-data-dir={prof}",
+             "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+             "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            ready = False
+            dl_cdp = time.monotonic() + 12.0
+            while time.monotonic() < dl_cdp:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cport}/json/version", timeout=0.5) as resp:
+                        if resp.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.05)
+            assert ready, "headless Chrome CDP did not start"
+            cc = lambda *args: subprocess.run([chrome_bin, "--port", str(cport), *args], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+
+            # C07: cold vs warm read --max 0 parity & --max -1 rejected
+            assert cc("open", f"http://127.0.0.1:{hport}/cold", "--wait").returncode == 0
+            p_r0_cold = cc("read", "/cold", "--max", "0")
+            r0_cold = json.loads(p_r0_cold.stdout)
+            assert p_r0_cold.returncode == 0 and r0_cold["text"] == "" and r0_cold["truncated"] is True, r0_cold
+            assert cc("snapshot", "/cold", "--compact").returncode == 0
+            p_r0_warm = cc("read", "/cold", "--max", "0")
+            r0_warm = json.loads(p_r0_warm.stdout)
+            assert p_r0_warm.returncode == 0 and r0_warm["text"] == "" and r0_warm["truncated"] is True, r0_warm
+            assert cc("read", "/cold", "--max", "-1").returncode == 1
+
+            # C06 + G23: parallel read maxText:2 and cold iframe retry with maxText:0 + nested snapshot interactive:true
+            assert cc("open", f"http://127.0.0.1:{hport}/iframe-r3", "--wait").returncode == 0
+            p_par = cc("parallel", json.dumps([
+                {"op": "read", "target": "/cold", "maxText": 2},
+                {"op": "read", "target": "/iframe-r3", "maxText": 0},
+                {"op": "batch", "target": "/cold", "steps": [{"op": "snapshot", "interactive": True}]},
+            ]))
+            par_obj = json.loads(p_par.stdout)
+            assert p_par.returncode == 0 and par_obj["results"][0]["text"] == "01", par_obj
+            assert par_obj["results"][1]["text"] == "" and par_obj["results"][1]["truncated"] is True, par_obj
+            assert "text" not in par_obj["results"][2]["receipt"][0], par_obj
+
+            # G2/N3: cold tab with ONLY <div role="textbox " aria-label="Password"> must trigger full runtime redaction in BOTH chrome-ctl and safari-ctld fast-read JS
+            assert cc("open", f"http://127.0.0.1:{hport}/cold-role", "--wait").returncode == 0
+            p_cr = cc("read", "/cold-role", "--max", "1000")
+            assert p_cr.returncode == 0 and "COLD_MARK_D" not in p_cr.stdout and "[REDACTED]" in p_cr.stdout, p_cr.stdout
+            ctld_src = (Path(__file__).resolve().parent.parent / "src" / "safari-ctld.m").read_text(encoding="utf-8")
+            assert '[contenteditable],[role~=\\"textbox\\" i],[role~=\\"searchbox\\" i],[role~=\\"spinbutton\\" i],select,iframe' in ctld_src
+            assert 'if(m<=0)return \'\';' in ctld_src
+
+            # Open main deep-hunt page
+            assert cc("open", f"http://127.0.0.1:{hport}/deep", "--wait").returncode == 0
+
+            # B01 + G1 + N4: onfocus, onmouseup, and press-after-focus mutating button type to submit all blocked before activation
+            p_b01 = cc("click", "/deep", "#b01_btn", "--css")
+            assert p_b01.returncode == 3 and json.loads(p_b01.stdout).get("reason") == "SUBMIT_GUARD", p_b01.stdout
+            p_g1 = cc("click", "/deep", "#g1_mouseup", "--css")
+            assert p_g1.returncode == 3 and json.loads(p_g1.stdout).get("reason") == "SUBMIT_GUARD", p_g1.stdout
+            p_n4 = cc("press", "/deep", "Enter", "#n4_focus_key")
+            assert p_n4.returncode == 3 and json.loads(p_n4.stdout).get("reason") == "SUBMIT_GUARD", p_n4.stdout
+            assert cc("eval", "/deep", "window._b01||0").stdout.strip() == "0"
+
+            # C1/C16/G6/C14/N-R3-1: onclick wrapper allows sibling Save, modal Cancel, and #root controls while blocking
+            # own Delete text, SVG <title> on <path>, and SVG <use> under onclick
+            p_c1_ok = cc("click", "/deep", "#c1_safe", "--css")
+            assert p_c1_ok.returncode == 0 and cc("eval", "/deep", "window._c1s").stdout.strip() == "1", p_c1_ok.stdout
+            p_c16_ok = cc("click", "/deep", "#c16_cancel", "--css")
+            assert p_c16_ok.returncode == 0 and cc("eval", "/deep", "window._c16c").stdout.strip() == "1", p_c16_ok.stdout
+            p_c16_s = cc("click", "/deep", "#c16_sort", "--css")
+            assert p_c16_s.returncode == 0 and cc("eval", "/deep", "window._c16s").stdout.strip() == "1", p_c16_s.stdout
+            p_c16_p = cc("click", "/deep", "#c16_plain", "--css")
+            assert p_c16_p.returncode == 0 and cc("eval", "/deep", "window._c16p").stdout.strip() == "1", p_c16_p.stdout
+            for blk_sel in ("#c1_del", "#g6_icon", "#g6_hdr_icon", "#g6_path", "#g6_use_sp", "#g1_split_x", "#g1_br_x", "#g1_blk_x"):
+                p_blk = cc("click", "/deep", blk_sel, "--css")
+                assert p_blk.returncode == 3 and json.loads(p_blk.stdout).get("reason") == "SUBMIT_GUARD", (blk_sel, p_blk.stdout)
+            assert cc("eval", "/deep", "JSON.stringify([window._g6||0,window._g6hdr||0,window._g6svg||0,window._g6use||0,window._g1split||0,window._g1br||0,window._g1blk||0])").stdout.strip() == "[0,0,0,0,0,0,0]"
+
+            # G2: child inside sensitive textbox detaching on mouseup must keep label redacted
+            p_g2d = cc("click", "/deep", "#g2_sens_det", "--css")
+            g2d_obj = json.loads(p_g2d.stdout)
+            assert p_g2d.returncode == 3 and g2d_obj.get("error") == "DETACHED" and g2d_obj.get("label") == "[REDACTED]" and "SECRET-DETACH-G2" not in p_g2d.stdout, g2d_obj
+
+            # C5: button opening a modal dialog on mousedown returns INERT with partial:true
+            p_c5 = cc("click", "/deep", "#c5_modal_btn", "--css")
+            c5_obj = json.loads(p_c5.stdout)
+            assert p_c5.returncode == 3 and c5_obj.get("error") == "INERT" and c5_obj.get("partial") is True, c5_obj
+            assert cc("eval", "/deep", "document.getElementById('c5_dlg').close(); 'closed'").returncode == 0
+
+            # G5 + C10 + C26 + N-R5-5: mousedown detachment AND regular-button mouseup detachment (including inside treeitem)
+            # error DETACHED & stop batch; mouseup self-detaching option (option itself & child span) succeeds and skips el.click()
+            p_g5 = cc("batch", "/deep", '[{"op":"click","selector":"#g5_detach","css":true},{"op":"click","selector":"#safe_next","css":true}]')
+            g5_obj = json.loads(p_g5.stdout)
+            assert p_g5.returncode == 3 and g5_obj["receipt"][0].get("error") == "DETACHED" and len(g5_obj["receipt"]) == 1, g5_obj
+            p_g5u = cc("batch", "/deep", '[{"op":"click","selector":"#g5_up_btn","css":true},{"op":"click","selector":"#safe_next","css":true}]')
+            g5u_obj = json.loads(p_g5u.stdout)
+            assert p_g5u.returncode == 3 and g5u_obj["receipt"][0].get("error") == "DETACHED" and len(g5u_obj["receipt"]) == 1, g5u_obj
+            p_g5ti = cc("batch", "/deep", '[{"op":"click","selector":"#g5_ti_btn","css":true},{"op":"click","selector":"#safe_next","css":true}]')
+            g5ti_obj = json.loads(p_g5ti.stdout)
+            assert p_g5ti.returncode == 3 and g5ti_obj["receipt"][0].get("error") == "DETACHED" and len(g5ti_obj["receipt"]) == 1, g5ti_obj
+            assert cc("eval", "/deep", "JSON.stringify([window._g5up||0,window._g5ti||0,window._safeNext||0])").stdout.strip() == "[0,0,0]"
+            p_c10 = cc("batch", "/deep", '[{"op":"click","selector":"#c10_opt","css":true},{"op":"click","selector":"#c26_child","css":true},{"op":"click","selector":"#safe_next","css":true}]')
+            c10_obj = json.loads(p_c10.stdout)
+            assert p_c10.returncode == 0 and c10_obj["ok"] is True and len(c10_obj["receipt"]) == 3, c10_obj
+            assert cc("eval", "/deep", "JSON.stringify([window._c10_up||0,window._c10_clk||0,window._c26_up||0,window._safeNext||0])").stdout.strip() == "[1,0,1,1]"
+            assert cc("eval", "/deep", "window._safeNext=0; 'reset'").returncode == 0
+
+            # C29: button with split spans (x + Delete) inside sensitive textbox stays blocked with [REDACTED] label
+            p_c29 = cc("click", "/deep", "#c29_btn", "--css")
+            c29_obj = json.loads(p_c29.stdout)
+            assert p_c29.returncode == 3 and c29_obj.get("reason") == "SUBMIT_GUARD" and c29_obj.get("label") == "[REDACTED]", c29_obj
+            assert cc("eval", "/deep", "window._c29||0").stdout.strip() == "0"
+
+            # B02, B03, S01, S02: hidden aria-labelledby/title, onclick/uppercase role ancestor, fullwidth Pay, SVG <use>
+            for sel in ("#b02_lby", "#b02_title", "#b03_click", "#b03_upper", "#s01_fw", "#s02_use"):
+                pg = cc("click", "/deep", sel, "--css")
+                assert pg.returncode == 3 and json.loads(pg.stdout).get("reason") == "SUBMIT_GUARD", (sel, pg.stdout)
+            assert cc("eval", "/deep", "JSON.stringify([window._b02||0,window._b03||0,window._s01||0,window._s02||0])").stdout.strip() == "[0,0,0,0]"
+
+            # B04: Ctrl+Enter inside contenteditable textbox in form blocked
+            p_b04 = cc("batch", "/deep", json.dumps([{"op": "press", "selector": "#b04_ce", "key": "Enter", "modifiers": {"ctrl": True}}]))
+            assert p_b04.returncode == 3 and json.loads(p_b04.stdout)["receipt"][0].get("reason") == "SUBMIT_GUARD", p_b04.stdout
+            assert cc("eval", "/deep", "window._b04||0").stdout.strip() == "0"
+
+            # B05 + S05 + S06 + S04: redaction, visibility override, protocol-relative href, opacity:0 iframe
+            p_snap = cc("snapshot", "/deep", "--compact")
+            assert p_snap.returncode == 0, p_snap.stderr
+            for secret in ("MARK_A", "MARK_B", "MARK_C", "MARK_D", "MARK_E"):
+                assert secret not in p_snap.stdout, (secret, p_snap.stdout)
+            assert f"http://127.0.0.1:{hport}//other.invalid/path" in p_snap.stdout, p_snap.stdout
+            assert "#invis_if_btn" not in p_snap.stdout, p_snap.stdout
+            p_rd = cc("read", "/deep", "--max", "8000")
+            rd_txt = json.loads(p_rd.stdout)["text"]
+            for secret in ("MARK_A", "MARK_B", "MARK_C", "MARK_D", "MARK_E"):
+                assert secret not in rd_txt, (secret, rd_txt)
+            assert "VIS-OVERRIDE-READ" in rd_txt, rd_txt
+
+            # B06 + G3 + G29 + N-R3-2: oninput changing password->text OR removing contenteditable (including inside <button>,
+            # direct click with guard word in value, and shared aria-labelledby textboxes without recursive blowup) must stay redacted & fast
+            p_b06 = cc("fill", "/deep", '{"b06_pw":"TOPSECRET_B06","g3_ce":"Delete TOPSECRET_G3_CE","g3_ce_in_btn":"TOPSECRET_G3_BTN"}', "--snapshot", "--settle", "immediate")
+            b06_obj = json.loads(p_b06.stdout)
+            assert p_b06.returncode == 0, p_b06.stdout
+            for s_tok in ("TOPSECRET_B06", "TOPSECRET_G3_CE", "TOPSECRET_G3_BTN"):
+                assert s_tok not in p_b06.stdout, (s_tok, p_b06.stdout)
+            assert b06_obj["filled"]["b06_pw"]["value"] == "[REDACTED]" and b06_obj["filled"]["g3_ce"]["value"] == "[REDACTED]" and b06_obj["filled"]["g3_ce_in_btn"]["value"] == "[REDACTED]", b06_obj
+            t_g29 = time.monotonic()
+            p_b06_s = cc("snapshot", "/deep", "--compact")
+            g29_ms = (time.monotonic() - t_g29) * 1000.0
+            assert p_b06_s.returncode == 0 and g29_ms < 2500.0 and '#b06_pw val="[REDACTED]"' in p_b06_s.stdout, (g29_ms, p_b06_s.stdout)
+            for s_tok in ("TOPSECRET_B06", "TOPSECRET_G3_CE", "TOPSECRET_G3_BTN"):
+                assert s_tok not in p_b06_s.stdout, (s_tok, p_b06_s.stdout)
+            p_g3_rd = cc("read", "/deep", "--max", "8000")
+            assert p_g3_rd.returncode == 0 and "TOPSECRET_G3_CE" not in p_g3_rd.stdout and "TOPSECRET_G3_BTN" not in p_g3_rd.stdout and "[REDACTED]" in p_g3_rd.stdout, p_g3_rd.stdout
+            p_g3_clk = cc("click", "/deep", "#g3_wrap_btn", "--css")
+            assert p_g3_clk.returncode == 0 and "TOPSECRET_G3_BTN" not in p_g3_clk.stdout, p_g3_clk.stdout
+            # G3-R4 + G3-R5 + N-R5-1: direct click on former sensitive contenteditable AND child click inside former sensitive onclick contenteditable must redact SUBMIT_GUARD label
+            p_g3_dir = cc("click", "/deep", "#g3_ce", "--css")
+            g3_dir_obj = json.loads(p_g3_dir.stdout)
+            assert p_g3_dir.returncode == 3 and g3_dir_obj.get("reason") == "SUBMIT_GUARD" and g3_dir_obj.get("label") == "[REDACTED]" and "TOPSECRET_G3_CE" not in p_g3_dir.stdout, g3_dir_obj
+            assert cc("fill", "/deep", '{"g3_ce_click":"Delete TOPSECRET_G3_SPAN"}').returncode == 0
+            assert cc("eval", "/deep", "const s=document.createElement('span');s.id='g3_ce_child';s.textContent='x';document.getElementById('g3_ce_click').appendChild(s);'ok'").returncode == 0
+            p_g3_ch = cc("click", "/deep", "#g3_ce_child", "--css")
+            g3_ch_obj = json.loads(p_g3_ch.stdout)
+            assert p_g3_ch.returncode == 3 and g3_ch_obj.get("reason") == "SUBMIT_GUARD" and g3_ch_obj.get("label") == "[REDACTED]" and "TOPSECRET_G3_SPAN" not in p_g3_ch.stdout, g3_ch_obj
+
+            # B07 + C05: invalid fill/batch rejects upfront before executing any click
+            assert cc("fill", "/deep", "null", "--click", "SafeNext").returncode == 1
+            assert cc("batch", "/deep", '[{"op":"fill","values":false},{"op":"click","query":"SafeNext"}]').returncode == 1
+            assert cc("batch", "/deep", '[{"op":"click","query":"SafeNext"},null]').returncode == 1
+            assert cc("eval", "/deep", "window._safeNext||0").stdout.strip() == "0"
+
+            # S03: removed iframe ref -> STALE_REF
+            m_rm = re.search(r"(@e\d+)\s+button#rm_btn\b", p_snap.stdout)
+            assert m_rm, p_snap.stdout
+            assert cc("eval", "/deep", "document.getElementById('s03_frame').remove(); 'gone'").returncode == 0
+            p_s03 = cc("click", "/deep", m_rm.group(1))
+            assert p_s03.returncode == 3 and json.loads(p_s03.stdout).get("error") == "STALE_REF", p_s03.stdout
+
+            # S04: button in opacity:0 iframe not clickable by text
+            p_s04 = cc("click", "/deep", "InvisFrameBtn")
+            assert p_s04.returncode == 3 and json.loads(p_s04.stdout).get("error") == "NOT_FOUND", p_s04.stdout
+
+            # S07: aria-disabled option rejected
+            p_s07 = cc("eval", "/deep", "window.__sctl.select('#s07_combo', true, 'DisabledOpt', false)")
+            assert json.loads(p_s07.stdout).get("error") == "DISABLED", p_s07.stdout
+            assert cc("eval", "/deep", "window._s07||0").stdout.strip() == "0"
+
+            # S08 + C08: scroll 0 stays at 0; scroll '#nothing' returns exit 3
+            assert cc("scroll", "/deep", "top").returncode == 0
+            p_sc0 = cc("scroll", "/deep", "0")
+            assert p_sc0.returncode == 0 and json.loads(p_sc0.stdout)["scrollY"] == 0, p_sc0.stdout
+            p_scnf = cc("scroll", "/deep", "#nothing_xyz")
+            assert p_scnf.returncode == 3 and json.loads(p_scnf.stdout).get("error") == "NOT_FOUND", p_scnf.stdout
+
+            # C01: embedded NUL in parallel JSON rejected
+            p_c01 = cc("parallel", '[{"op":"click","target":"/deep","query":"SafeNext","waitUntil":"\\u0000missing"}]')
+            assert p_c01.returncode == 2 and "NUL" in p_c01.stderr, (p_c01.returncode, p_c01.stderr)
+
+            # C02 + N1/G7/C11/N-R3-5: --wait-until ignores invisible text & <option>s, uses computed display for block boundaries,
+            # and matches normalized multiline, adjacent spaces, text-transform, inline <div>, and <pre> indentation
+            for ghost in ("INVIS-IFRAME-TXT", "TRANSPARENT-SHADOW-TXT", "UNSLOTTED-GHOST-TXT", "HIDDEN_OPT_WU", "Status:Ready"):
+                p_c02 = cc("click", "/deep", "#safe_next", "--css", "--wait-until", ghost, "--timeout", "0.12")
+                assert p_c02.returncode == 3 and json.loads(p_c02.stdout).get("timeout") is True, (ghost, p_c02.returncode, p_c02.stdout)
+            for visible_txt in ("Order confirmed", "Done now", "Total: 5", "SUBMITTED", "  indented_pre_line", "PreLine Collapsed\nSecondLine", "PreA\nPreB", "Status:\nReady", "InlineAInlineB"):
+                p_vis_wu = cc("click", "/deep", "#safe_next", "--css", "--wait-until", visible_txt, "--timeout", "1.0")
+                assert p_vis_wu.returncode == 0 and json.loads(p_vis_wu.stdout).get("verified") is True, (visible_txt, p_vis_wu.returncode, p_vis_wu.stdout, p_vis_wu.stderr)
+
+            # C28/G34 + G5 + C10: evaluate the actual shipped coalesced _docId wrapper under Prototype.js Array.prototype.toJSON,
+            # AND evaluate the actual shipped skipIfVerified absolute-deadline guard against a slow verify & past deadline (0 clicks!)
+            m_doc_wrap = re.search(r'@"\(\(\)=>\{const _d=[^"]+\)"', ctld_src)
+            assert m_doc_wrap, "coalesced _docId wrapper not found in src/safari-ctld.m"
+            doc_wrap_tpl = m_doc_wrap.group(0)[2:-1]
+            doc_wrap_js = (
+                "Array.prototype.toJSON = () => 'BROKEN';"
+                "try { return "
+                + doc_wrap_tpl.replace("%@", '"DOC_T"', 1).replace("%@", "", 1).replace("%@", "window.__sctl.runDomBatch([{op:'read',max:10}], false)", 1)
+                + "; } finally { delete Array.prototype.toJSON; }"
+            )
+            p_dw = cc("eval", "/deep", f"(()=>{{ {doc_wrap_js} }})()")
+            dw_obj = json.loads(p_dw.stdout)
+            assert p_dw.returncode == 0 and isinstance(dw_obj.get("receipt"), list) and dw_obj.get("_docId"), dw_obj
+
+            m_skip_wrap = re.search(r'@"\(\(\)=>\{const _ss=window\.__sctl\.safeStringify\|\|JSON\.stringify;const _dl=[^"]+\)"', ctld_src)
+            assert m_skip_wrap, "skipIfVerified absolute-deadline wrapper not found in src/safari-ctld.m"
+            skip_tpl = m_skip_wrap.group(0)[2:-1]
+            assert cc("eval", "/deep", "window._safeNext=0; 'reset'").returncode == 0
+            slow_ver = "(()=>{const e=Date.now()+40;while(Date.now()<e){}return false;})()"
+            now_ms = int(time.time() * 1000)
+            for dl_ms, ver_js in ((now_ms + 15, slow_ver), (now_ms - 10, "false")):
+                skip_js = (
+                    skip_tpl.replace("%lld", str(dl_ms), 1)
+                    .replace("%@", ver_js, 1)
+                    .replace("%@", "window.__sctl.click('#safe_next', true, false, '', false, {})", 1)
+                )
+                p_sw = cc("eval", "/deep", skip_js)
+                sw_obj = json.loads(p_sw.stdout)
+                assert p_sw.returncode == 0 and sw_obj.get("ok") is False and sw_obj.get("reason") == "BATCH_TIMEOUT", (dl_ms, sw_obj)
+            assert cc("eval", "/deep", "window._safeNext||0").stdout.strip() == "0"
+
+            # C12 + C20 + G28: extract the actual shipped JS template from buildNavTokenClassifyJS in src/safari-ctld.m
+            # and evaluate it in headless Chrome for both identical #hash ('same') and cross-document navigation ('new')
+            assert "b.hash!==a.hash" not in ctld_src and ctld_src.count("buildNavTokenClassifyJS(") >= 3
+            m_nav_fn = re.search(r"static NSString \*buildNavTokenClassifyJS\([^)]*\)\s*\{(.*?)\n\}", ctld_src, re.S)
+            assert m_nav_fn, "buildNavTokenClassifyJS not found in src/safari-ctld.m"
+            nav_tpl = "".join(re.findall(r'@"([^"]*)"', m_nav_fn.group(1)))
+            assert nav_tpl.count("%@") == 2, nav_tpl
+            same_js = nav_tpl.replace("%@", '"TOK1"', 1).replace("%@", '"#sec1"', 1)
+            new_js = nav_tpl.replace("%@", '"TOK2"', 1).replace("%@", '"/other-doc"', 1)
+            assert cc("eval", "/deep", f"history.replaceState(null,'','#sec1'); {same_js}").stdout.strip() == "same"
+            assert cc("eval", "/deep", new_js).stdout.strip() == "new"
+
+            # C03: standalone click --timeout without --snapshot/--wait-until enforces deadline
+            p_c03 = cc("click", "/deep", "#slow_btn", "--css", "--timeout", "0.04")
+            assert p_c03.returncode == 2 and "timed out" in p_c03.stderr.lower(), (p_c03.returncode, p_c03.stdout, p_c03.stderr)
+
+            # C04 + G15: standalone click succeeds, forced snapshot failure triggers enforceRequestedSnapshot -> exit 3, ok:false, snapshot:null, snapshotError
+            assert cc("eval", "/deep", "window.__origSnap = window.__sctl.snapshot; window.__sctl.snapshot = () => { throw new Error('forced-snap-fail'); }; 'armed'").returncode == 0
+            p_c04 = cc("click", "/deep", "#safe_next", "--css", "--snapshot", "--settle", "immediate")
+            c04_obj = json.loads(p_c04.stdout)
+            assert p_c04.returncode == 3 and c04_obj.get("ok") is False and c04_obj.get("snapshot") is None and "forced-snap-fail" in (c04_obj.get("snapshotError") or ""), c04_obj
+            assert cc("eval", "/deep", "window.__sctl.snapshot = window.__origSnap; 'restored'").returncode == 0
+
+            # C12 + G16: launch --headless + stop in SAME chrome-ctl pipe reaps recorded Chrome PID promptly with zero zombies
+            pipe_port = free_port()
+            with _temp_chrome_dir("macuse-v016-c12-") as c12_prof:
+                p_c12 = subprocess.Popen([chrome_bin, "--port", str(pipe_port), "pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=TEST_ENV)
+                try:
+                    p_c12.stdin.write(json.dumps(["launch", "--headless", "--profile", c12_prof, "about:blank"]) + "\n")
+                    p_c12.stdin.flush()
+                    l_rep = json.loads(p_c12.stdout.readline())
+                    l_body = json.loads(l_rep["stdout"])
+                    c12_pid = l_body.get("pid")
+                    assert l_rep["exit"] == 0 and l_body.get("ok") is True and isinstance(c12_pid, int) and c12_pid > 0, l_rep
+                    t_stop0 = time.monotonic()
+                    p_c12.stdin.write('["stop"]\n')
+                    p_c12.stdin.flush()
+                    s_rep = json.loads(p_c12.stdout.readline())
+                    stop_s = time.monotonic() - t_stop0
+                    assert s_rep["exit"] == 0 and json.loads(s_rep["stdout"]).get("stopped") is True and stop_s < 2.5, (s_rep, stop_s)
+                    dl_c12 = time.monotonic() + 2.0
+                    c12_gone = False
+                    while time.monotonic() < dl_c12:
+                        ps_res = subprocess.run(["ps", "-o", "pid=,ppid=,stat=", "-ax"], capture_output=True, text=True, timeout=5)
+                        assert ps_res.returncode == 0, ps_res.stderr
+                        live_pids = {int(l.split()[0]) for l in ps_res.stdout.splitlines() if len(l.split()) >= 3 and l.split()[0].isdigit()}
+                        if c12_pid not in live_pids:
+                            c12_gone = True
+                            break
+                        time.sleep(0.05)
+                    assert c12_gone, f"Chrome PID {c12_pid} still present (or zombie) after chrome-ctl pipe stop"
+                finally:
+                    p_c12.stdin.close()
+                    p_c12.stdout.close()
+                    p_c12.stderr.close()
+                    p_c12.wait(timeout=10)
+        finally:
+            ch.terminate()
+            try:
+                ch.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ch.kill()
+            srv.shutdown()
+            srv.server_close()
+
+    return "v0.1.6 deep-hunt regressions ok (py-client/OS-CLIs/ctl-client-D02..D05/chrome-proto-C09..C11/runtime-B01..B07+S01..S08+C01..C08)"
+
+
 if __name__ == "__main__":
     print(f"Testing AX_BIN={AX_BIN}")
     print(f"Testing SAFARI_BIN={SAFARI_BIN}")
@@ -6538,6 +7595,7 @@ if __name__ == "__main__":
     test("CLI hygiene: 6x --version, side-effect-free --help, unknown flags, English notify", test_cli_hygiene_and_version_contract, ci=True)
     test("v0.1.1 adversarial regressions (URL/surrogates/guard/redaction/alert/client/Prototype)", test_v011_adversarial_regressions, ci=True)
     test("messy real-world sites + tabs --compact tokens (inert/dialog/ARIA/Shadow+iframe/press/ce)", test_messy_realworld_sites_and_compact_tokens, ci=True)
+    test("v0.1.6 deep-hunt regressions (B01-B07/S01-S08/C01-C13/D01-D05/F7-F8/N-F1..N-F11)", test_v016_deep_hunt_regressions, ci=True)
     test("harness-retro regressions (flags/fill-css/js/wait/TSV-parity/H1-py)", test_harness_retro_regressions)
 
     test("native CLIs + custom SHARE_DIR isolated install", test_standalone_native_clis_and_custom_install)

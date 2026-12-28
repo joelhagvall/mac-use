@@ -12,14 +12,74 @@
   const collapseWsKeepBom = (s) => String(s).replace(WS_NO_BOM_RE, ' ').trim();
   const matchesSubmitGuard = (s) => {
     if (!s) return false;
-    const nfc = String(s).normalize('NFC');
-    if (SUBMIT_GUARD_RE.test(nfc)) return true;
-    const stripped = nfc.replace(INVISIBLE_FORMAT_RE, '');
-    return stripped !== nfc && SUBMIT_GUARD_RE.test(stripped.normalize('NFC'));
+    const nfkc = String(s).normalize('NFKC');
+    if (SUBMIT_GUARD_RE.test(nfkc)) return true;
+    const stripped = nfkc.replace(INVISIBLE_FORMAT_RE, '');
+    return stripped !== nfkc && SUBMIT_GUARD_RE.test(stripped.normalize('NFKC'));
   };
   const SENSITIVE_FIELD_RE = /(?:passw|pwd|lösenord|losenord|secret|token|cvv|cvc|csc|pin\b|ssn|personnummer|credit[-_ ]?card|card[-_ ]?num|(?:^|[^a-z])cc[-_ ]?(?:num|number|no\b|exp|csc|cvv|cvc)|kortnummer|expir(?:y|ation)(?:[-_ ]?date)?|utgångsdatum|iban|kontonummer|bankkonto|bankid|passphrase|api[-_ ]?key|security[-_ ]?code|verification[-_ ]?code)/i;
+  const matchesSensitiveMeta = (s) => Boolean(s && SENSITIVE_FIELD_RE.test(String(s).normalize('NFKC')));
   const SENSITIVE_AUTOCOMPLETE_RE = /\b(?:current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp|cc-exp-month|cc-exp-year|cc-name|cc-given-name|cc-family-name|cc-type)\b/i;
-  const ACTIVATABLE_ANCESTOR_SEL = 'button, a, label, summary, [role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], input[type="submit"], input[type="image"], input[type="button"], input[type="reset"]';
+  const ACTIVATABLE_ROLES = Object.create(null);
+  ACTIVATABLE_ROLES.button = 1;
+  ACTIVATABLE_ROLES.link = 1;
+  ACTIVATABLE_ROLES.menuitem = 1;
+  ACTIVATABLE_ROLES.menuitemcheckbox = 1;
+  ACTIVATABLE_ROLES.menuitemradio = 1;
+  ACTIVATABLE_ROLES.option = 1;
+  ACTIVATABLE_ROLES.tab = 1;
+  ACTIVATABLE_ROLES.checkbox = 1;
+  ACTIVATABLE_ROLES.radio = 1;
+  ACTIVATABLE_ROLES.switch = 1;
+
+  const MOUSEUP_OPTION_ROLES = Object.create(null);
+  MOUSEUP_OPTION_ROLES.option = 1;
+  MOUSEUP_OPTION_ROLES.menuitem = 1;
+  MOUSEUP_OPTION_ROLES.menuitemcheckbox = 1;
+  MOUSEUP_OPTION_ROLES.menuitemradio = 1;
+  MOUSEUP_OPTION_ROLES.treeitem = 1;
+
+  const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+
+  const getRoleTokens = (el) => {
+    const raw = el && el.getAttribute && el.getAttribute('role');
+    if (!raw) return [];
+    const trimmed = String(raw).trim().toLowerCase();
+    return trimmed ? trimmed.split(/\s+/) : [];
+  };
+
+  const hasRoleInSet = (el, roleSet) => {
+    const toks = getRoleTokens(el);
+    for (let i = 0; i < toks.length; i++) {
+      if (roleSet[toks[i]]) return true;
+    }
+    return false;
+  };
+
+  const getFirstRoleInSet = (el, roleSet) => {
+    const toks = getRoleTokens(el);
+    for (let i = 0; i < toks.length; i++) {
+      if (roleSet[toks[i]]) return toks[i];
+    }
+    return '';
+  };
+
+  const isSemanticActivatableAncestor = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'BUTTON' || tag === 'A' || tag === 'LABEL' || tag === 'SUMMARY') return true;
+    if (tag === 'INPUT') {
+      const t = String(el.type || '').toLowerCase();
+      if (t === 'submit' || t === 'image' || t === 'button' || t === 'reset') return true;
+    }
+    if (hasRoleInSet(el, ACTIVATABLE_ROLES)) return true;
+    return false;
+  };
+
+  const isHandlerOnlyAncestor = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    return Boolean((el.hasAttribute && (el.hasAttribute('onclick') || el.hasAttribute('jsaction'))) || typeof el.onclick === 'function');
+  };
 
   const CONTENTEDITABLE_SEL = '[contenteditable="true" i], [contenteditable=""], [contenteditable="plaintext-only" i]';
 
@@ -119,46 +179,77 @@
 
   const isAriaTextRole = (role) => role === 'textbox' || role === 'searchbox' || role === 'spinbutton';
 
+  const hasAriaTextRole = (el) => {
+    const toks = getRoleTokens(el);
+    for (let i = 0; i < toks.length; i++) {
+      if (isAriaTextRole(toks[i])) return true;
+    }
+    return false;
+  };
+
+  const nodeMetadataIsSensitive = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    const ac = String((node.getAttribute && node.getAttribute('autocomplete')) || '');
+    if (ac && (SENSITIVE_AUTOCOMPLETE_RE.test(ac) || matchesSensitiveMeta(ac))) return true;
+    const attrName = (node.getAttribute && node.getAttribute('name')) || '';
+    const propName = (typeof node.name === 'string' ? node.name : '') || '';
+    if (matchesSensitiveMeta(attrName) || matchesSensitiveMeta(propName) || matchesSensitiveMeta(node.id || '')) return true;
+    if (node.getAttribute) {
+      if (matchesSensitiveMeta(node.getAttribute('aria-label')) ||
+          matchesSensitiveMeta(node.getAttribute('placeholder')) ||
+          matchesSensitiveMeta(node.getAttribute('title')) ||
+          matchesSensitiveMeta(node.getAttribute('alt'))) return true;
+    }
+    try {
+      const rn = node.getRootNode ? node.getRootNode() : (node.ownerDocument || document);
+      const srcs = collectAllLabelSources(node, rn, false, true, null, false);
+      for (let i = 0; i < srcs.length; i++) {
+        if (matchesSensitiveMeta(srcs[i])) return true;
+      }
+    } catch (e) {}
+    return false;
+  };
+
+  // Persist per-element sensitive classification across DOM mutations (e.g. oninput="this.type='text'" or
+  // removing contenteditable) so follow-up snapshot/read/label extraction stay redacted.
+  const EVER_SENSITIVE_ELS = (typeof WeakSet === 'function')
+    ? (window.__sctlEverSensitive || (window.__sctlEverSensitive = new WeakSet()))
+    : null;
+  const markEverSensitive = (el) => {
+    if (EVER_SENSITIVE_ELS && el) {
+      EVER_SENSITIVE_ELS.add(el);
+      window.__sctlEverSensitiveAny = true;
+    }
+  };
+
   const isSensitiveInput = (el) => {
     if (!el) return false;
+    if (EVER_SENSITIVE_ELS && EVER_SENSITIVE_ELS.has(el)) return true;
     const tag = (el.tagName || '').toUpperCase();
-    const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
-    const isTextCtrl = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || isAriaTextRole(role) || isContentEditableEl(el);
+    const isTextCtrl = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || hasAriaTextRole(el) || isContentEditableEl(el);
     if (!isTextCtrl) return false;
     if (tag === 'INPUT') {
       const t = String(el.type || '').toLowerCase();
-      if (t === 'password') return true;
+      if (t === 'password') { markEverSensitive(el); return true; }
       if (t === 'checkbox' || t === 'radio' || t === 'button' || t === 'submit' || t === 'reset' || t === 'image' || t === 'file') return false;
     }
-    const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '');
-    if (ac && SENSITIVE_AUTOCOMPLETE_RE.test(ac)) return true;
-    const meta = (el.name || '') + ' ' + (el.id || '') + ' ' + ac + ' ' +
-      ((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title'))) || '');
-    if (SENSITIVE_FIELD_RE.test(meta)) return true;
-    try {
-      const rn = el.getRootNode ? el.getRootNode() : (el.ownerDocument || document);
-      const lbl = getLabelForRaw(el, rn, null, false, true);
-      if (lbl && SENSITIVE_FIELD_RE.test(lbl)) return true;
-    } catch (e) {}
+    if (nodeMetadataIsSensitive(el)) { markEverSensitive(el); return true; }
     // Walk flat-tree ancestors (including assignedSlot and shadow hosts) for sensitive wrappers.
     let anc = flatParentSameDoc(el);
     for (let d = 0; anc && d < 512; d++, anc = flatParentSameDoc(anc)) {
-      const aRole = ((anc.getAttribute && anc.getAttribute('role')) || '').toLowerCase();
-      if (isAriaTextRole(aRole) || isContentEditableEl(anc)) {
-        const aAc = String((anc.getAttribute && anc.getAttribute('autocomplete')) || '');
-        if (aAc && SENSITIVE_AUTOCOMPLETE_RE.test(aAc)) return true;
-        const aMeta = (anc.id || '') + ' ' + aAc + ' ' +
-          ((anc.getAttribute && (anc.getAttribute('name') || anc.getAttribute('aria-label') || anc.getAttribute('placeholder') || anc.getAttribute('title'))) || '');
-        if (SENSITIVE_FIELD_RE.test(aMeta)) return true;
-        try {
-          const arn = anc.getRootNode ? anc.getRootNode() : (anc.ownerDocument || document);
-          const albl = getLabelForRaw(anc, arn, null, false, true);
-          if (albl && SENSITIVE_FIELD_RE.test(albl)) return true;
-        } catch (e) {}
+      if (hasAriaTextRole(anc) || isContentEditableEl(anc)) {
+        if (nodeMetadataIsSensitive(anc)) { markEverSensitive(el); return true; }
       }
     }
     return false;
   };
+
+  const CHECKABLE_ROLES = Object.create(null);
+  CHECKABLE_ROLES.checkbox = 1;
+  CHECKABLE_ROLES.radio = 1;
+  CHECKABLE_ROLES.switch = 1;
+  CHECKABLE_ROLES.menuitemcheckbox = 1;
+  CHECKABLE_ROLES.menuitemradio = 1;
 
   const isCheckableControl = (el) => {
     if (!el) return false;
@@ -166,8 +257,7 @@
       const t = String(el.type || '').toLowerCase();
       return t === 'checkbox' || t === 'radio';
     }
-    const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
-    return role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio';
+    return hasRoleInSet(el, CHECKABLE_ROLES);
   };
 
   // Includes controls disabled indirectly via an enclosing <fieldset disabled> (:disabled pseudo-class).
@@ -193,8 +283,7 @@
       const t = String(el.type || '').toLowerCase();
       return !(t === 'button' || t === 'submit' || t === 'reset' || t === 'image' || t === 'checkbox' || t === 'radio' || t === 'file');
     }
-    const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
-    if (role === 'textbox' || role === 'searchbox' || role === 'spinbutton') return true;
+    if (hasAriaTextRole(el)) return true;
     const attr = el.getAttribute && el.getAttribute('contenteditable');
     if (attr !== null && attr !== undefined) {
       const low = String(attr).toLowerCase();
@@ -206,10 +295,11 @@
   const isSensitiveBodyNode = (el) => {
     if (!el || el.nodeType !== 1) return false;
     const tag = (el.tagName || '').toUpperCase();
-    const rawRole = el.getAttribute && el.getAttribute('role');
-    const role = rawRole ? rawRole.toLowerCase() : '';
+    if (EVER_SENSITIVE_ELS && EVER_SENSITIVE_ELS.has(el)) {
+      return tag !== 'INPUT' && tag !== 'TEXTAREA';
+    }
     const isCe = (el.isContentEditable || (el.hasAttribute && el.hasAttribute('contenteditable'))) && isContentEditableEl(el);
-    return (isCe || isAriaTextRole(role) || tag === 'SELECT') && isSensitiveInput(el);
+    return (isCe || hasAriaTextRole(el) || tag === 'SELECT') && isSensitiveInput(el);
   };
 
   const hasSensitiveAncestor = (el, sensMemo) => {
@@ -323,6 +413,27 @@
 
   const isRefSpec = (s) => typeof s === 'string' && /^@e\d+$/.test(s);
 
+  const isConnectedToTop = (el) => {
+    if (!el || !el.isConnected) return false;
+    let doc = el.ownerDocument;
+    if (!doc) return false;
+    let guard = 0;
+    while (doc && doc !== document && guard++ < 16) {
+      let fe = null;
+      try {
+        const w = doc.defaultView;
+        if (!w) return false;
+        fe = w.frameElement;
+        if (!fe || !fe.isConnected) return false;
+        if (fe.contentDocument !== doc) return false;
+      } catch (e) {
+        return false;
+      }
+      doc = fe.ownerDocument;
+    }
+    return doc === document;
+  };
+
   const resolveRef = (refId) => {
     const store = window.__sctlRefs;
     const seq = Number(window.__sctlRefSeq || 0);
@@ -334,7 +445,7 @@
       return { ok: false, error: 'UNKNOWN_REF', ref: refId };
     }
     const el = store.byId[refId];
-    if (!el || !el.isConnected || (store.doc && store.doc !== document)) {
+    if (!el || !isConnectedToTop(el) || (store.doc && store.doc !== document)) {
       return { ok: false, error: 'STALE_REF', ref: refId };
     }
     return { ok: true, el };
@@ -433,10 +544,12 @@
     return false;
   };
 
-  const isVisible = (el, clipMemo) => {
-    if (!el || !el.isConnected) return false;
+  const isVisible = (el, clipMemo, frameDepth) => {
+    if (!el || !isConnectedToTop(el)) return false;
+    if ((frameDepth || 0) > 16) return false;
     try {
-      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const doc = el.ownerDocument || document;
+      const win = doc.defaultView || window;
       if (typeof el.checkVisibility === 'function') {
         if (!el.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) return false;
       } else {
@@ -470,6 +583,10 @@
         if (!hasBox) return false;
       }
       if (hasCollapsedClipAncestor(el, win, clipMemo)) return false;
+      if (doc !== document) {
+        const fe = win.frameElement;
+        if (!fe || !isVisible(fe, clipMemo, (frameDepth || 0) + 1)) return false;
+      }
       return true;
     } catch (e) {
       return el.offsetParent !== null;
@@ -660,7 +777,7 @@
   const getDeepActiveElement = () => getDeepActiveElementForDoc(document) || document.body;
 
   const BLOCK_TAGS = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|BR|DD|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H1|H2|H3|H4|H5|H6|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TD|TH|TR|UL)$/;
-  const EDITABLE_OR_TEXTBOX_SEL = '[contenteditable="true" i], [contenteditable=""], [contenteditable="plaintext-only" i], [role="textbox" i], [role="searchbox" i], [role="spinbutton" i], select';
+  const EDITABLE_OR_TEXTBOX_SEL = '[contenteditable="true" i], [contenteditable=""], [contenteditable="plaintext-only" i], [role~="textbox" i], [role~="searchbox" i], [role~="spinbutton" i], select';
 
   // Extract label text excluding the associated control and any nested form/contenteditable/textbox controls (H7).
   // Inserts spaces at block/flex/computed-non-inline boundaries and <br> so inline markup (<u>D</u>elete,
@@ -673,8 +790,14 @@
     if (!container) return '';
     if (!allowContainerRoot && container.nodeType === 1) {
       if (isContentEditableEl(container)) return '';
-      const cRole = ((container.getAttribute && container.getAttribute('role')) || '').toLowerCase();
-      if (isAriaTextRole(cRole)) return '';
+      if (hasAriaTextRole(container)) return '';
+      if (skipEditableAncestors && EVER_SENSITIVE_ELS && window.__sctlEverSensitiveAny) {
+        // O(depth) direct WeakSet check avoids calling isSensitiveBodyNode/nodeMetadataIsSensitive recursively (G29).
+        let anc = container;
+        for (let d = 0; anc && d < 512; d++, anc = flatParentSameDoc(anc)) {
+          if (EVER_SENSITIVE_ELS.has(anc)) return '';
+        }
+      }
       if (skipEditableAncestors && container.closest) {
         try { if (container.closest(EDITABLE_OR_TEXTBOX_SEL)) return ''; } catch (e) {}
       }
@@ -691,11 +814,11 @@
       const tag = (node.tagName || '').toUpperCase();
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'SCRIPT' || tag === 'STYLE') return;
       if (!allowContainerRoot || node !== container) {
+        if (EVER_SENSITIVE_ELS && window.__sctlEverSensitiveAny && EVER_SENSITIVE_ELS.has(node)) return;
         if (forceSpaceMode) {
           if (isOwnTextEntryRoot(node)) return;
         } else {
-          const role = ((node.getAttribute && node.getAttribute('role')) || '').toLowerCase();
-          if (isContentEditableEl(node) || isAriaTextRole(role)) return;
+          if (isContentEditableEl(node) || hasAriaTextRole(node)) return;
         }
       }
       let compSt = null;
@@ -861,6 +984,73 @@
     return preserveBom ? collapseWsKeepBom(label) : collapseWs(label);
   };
 
+  const collectAllLabelSources = (el, root, forceSpaceAll, forClassification, sensMemo, preserveBom) => {
+    const out = [];
+    if (!el || el.nodeType !== 1) return out;
+    const doc = el.ownerDocument || document;
+    const rn = root || (el.getRootNode ? el.getRootNode() : doc);
+    const scope = rn && rn.querySelectorAll ? rn : doc;
+    const norm = (s) => (preserveBom ? collapseWsKeepBom(s) : collapseWs(s));
+    const add = (s) => {
+      const v = norm(s || '');
+      if (v) out.push(v);
+    };
+    const tag = (el.tagName || '').toUpperCase();
+    if (el.id && isLabelableTag(tag)) {
+      const sel = 'label[for="' + CSS.escape(el.id) + '"]';
+      const seenLbls = [];
+      const scanScope = (sc) => {
+        try {
+          const nl = sc.querySelectorAll(sel);
+          for (let i = 0; i < nl.length; i++) {
+            let dup = false;
+            for (let j = 0; j < seenLbls.length; j++) { if (seenLbls[j] === nl[i]) { dup = true; break; } }
+            if (!dup) {
+              seenLbls.push(nl[i]);
+              if (forClassification || !hasSensitiveAncestor(nl[i], sensMemo)) {
+                add(extractLabelTextExcluding(nl[i], el, false, forceSpaceAll, false, preserveBom));
+              }
+            }
+          }
+        } catch (e) {}
+      };
+      scanScope(scope);
+      if (scope !== doc) scanScope(doc);
+    }
+    if (el.getAttribute) {
+      add(el.getAttribute('aria-label'));
+      const lby = el.getAttribute('aria-labelledby');
+      if (lby) {
+        const ids = lby.trim().split(/\s+/);
+        const parts = [];
+        for (let i = 0; i < ids.length; i++) {
+          if (!ids[i]) continue;
+          const n = (scope.getElementById ? scope.getElementById(ids[i]) : null) || (doc.getElementById ? doc.getElementById(ids[i]) : null);
+          if (n && (forClassification || !hasSensitiveAncestor(n, sensMemo))) {
+            const nt = extractLabelTextExcluding(n, el, false, forceSpaceAll, !forClassification, preserveBom);
+            if (nt) {
+              add(nt);
+              parts.push(nt);
+            }
+          }
+        }
+        if (parts.length > 1) add(parts.join(' '));
+      }
+    }
+    if (el.closest && isLabelableTag(tag)) {
+      const wrap = el.closest('label');
+      if (wrap && (forClassification || !hasSensitiveAncestor(wrap, sensMemo))) {
+        add(extractLabelTextExcluding(wrap, el, false, forceSpaceAll, false, preserveBom));
+      }
+    }
+    if (el.getAttribute) {
+      add(el.getAttribute('placeholder'));
+      add(el.getAttribute('title'));
+      add(el.getAttribute('alt'));
+    }
+    return out;
+  };
+
   const getLabelFor = (el, root, labelMap, sensMemo) => safeSlice(getLabelForRaw(el, root, labelMap, false, false, sensMemo), 120);
 
   const hasDescendantShadow = (el) => {
@@ -902,7 +1092,7 @@
     // Never leak nested or slotted sensitive input/select/contenteditable/textbox text through an outer interactive container.
     if (el.shadowRoot || (el.children && el.children.length > 0 && el.querySelector)) {
       try {
-        if (el.shadowRoot || hasDescendantShadow(el) || el.querySelector('input, textarea, select, [contenteditable], [role="textbox" i], [role="searchbox" i], [role="spinbutton" i]')) {
+        if (el.shadowRoot || window.__sctlEverSensitiveAny || hasDescendantShadow(el) || el.querySelector('input, textarea, select, [contenteditable], [role~="textbox" i], [role~="searchbox" i], [role~="spinbutton" i]')) {
           const clean = extractLabelTextExcluding(el, null, true);
           if (clean) return clean;
           const safeAttr = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt'))) || '';
@@ -932,6 +1122,7 @@
     for (let qi = 0; qi < queue.length && qi < 128; qi++) {
       let cur = queue[qi];
       let steps = 0;
+      let passedInteractive = false;
       while (cur && steps++ < 1024) {
         if (cur !== queue[qi]) {
           let already = false;
@@ -951,28 +1142,175 @@
           }
           if (ctrl) enqueue(ctrl);
         }
-        let checkThis = (cur === el || cur === queue[qi]);
-        if (!checkThis && cur.matches) {
-          try { checkThis = cur.matches(ACTIVATABLE_ANCESTOR_SEL); } catch (e) {}
+        const semanticAct = (cur === el || cur === queue[qi]) || isSemanticActivatableAncestor(cur);
+        const handlerOnly = !semanticAct && isHandlerOnlyAncestor(cur);
+        if (handlerOnly) {
+          // For containers that qualify only via onclick/jsaction (e.g. React wrappers holding sibling Save + Delete buttons,
+          // modal backdrops, or #root containers), inspect own ARIA/title/alt labels always, and inspect own non-interactive
+          // text/icons ONLY when the click target itself had no closer semantic/handler element and cur is not a page/portal root (C16/G6).
+          const findOwnHit = (list) => {
+            for (let li = 0; li < list.length; li++) {
+              if (matchesSubmitGuard(list[li])) return list[li];
+            }
+            return '';
+          };
+          const sensHandler = hasSensitiveAncestor(cur) || isSensitiveInput(cur);
+          const ownSafe = findOwnHit(collectAllLabelSources(cur, null, false, false, null, true));
+          const ownRaw = !ownSafe && Boolean(findOwnHit(collectAllLabelSources(cur, null, false, true, null, true)));
+          if (ownSafe || ownRaw) {
+            return { ok: false, blocked: true, reason: 'SUBMIT_GUARD', label: (sensHandler || ownRaw) ? '[REDACTED]' : safeSlice(ownSafe, 100) };
+          }
+          const curId = String(cur.id || '').toLowerCase();
+          const curDoc = cur.ownerDocument || document;
+          const isRootOrPortal = (tag === 'HTML' || tag === 'BODY' || curId === 'root' || curId === 'app' || curId === '__next' ||
+            Boolean(cur.hasAttribute && (cur.hasAttribute('data-reactroot') || cur.hasAttribute('data-portal'))) ||
+            (cur.parentElement === curDoc.body && Boolean(cur.querySelector && cur.querySelector('main, [role~="main" i], [role~="dialog" i], [role~="alertdialog" i]'))));
+          if (!passedInteractive && !isRootOrPortal && !isOwnTextEntryRoot(cur) && !isSensitiveBodyNode(cur) && !isSensitiveInput(cur)) {
+            const ownTextParts = [];
+            const ownChildSepCandidates = [];
+            const ownAttrParts = [];
+            const ownSeen = typeof WeakSet === 'function' ? new WeakSet() : null;
+            const collectHandlerOwn = (node, depth, fromUse) => {
+              if (!node || depth > 12) return '';
+              if (node.nodeType === 3) {
+                if (node.nodeValue) {
+                  ownTextParts.push(node.nodeValue);
+                  return node.nodeValue;
+                }
+                return '';
+              }
+              if (node.nodeType !== 1) return '';
+              if (ownSeen) { if (ownSeen.has(node)) return ''; ownSeen.add(node); }
+              const nt = (node.tagName || '').toUpperCase();
+              if (node !== cur) {
+                if (isSemanticActivatableAncestor(node) || isHandlerOnlyAncestor(node) || isOwnTextEntryRoot(node) ||
+                    isSensitiveBodyNode(node) || isSensitiveInput(node)) return '';
+                if (nt === 'SCRIPT' || nt === 'STYLE' || nt === 'NOSCRIPT' || nt === 'TEMPLATE') return '';
+                if (nt === 'TITLE' && node.parentElement && (node.parentElement.namespaceURI || '').indexOf('svg') !== -1) {
+                  if (node.textContent) ownAttrParts.push(node.textContent);
+                  return '';
+                }
+                let nodeIsBlock = false;
+                if (!fromUse) {
+                  if (node.hidden || (nt === 'DIALOG' && !node.open)) return '';
+                  try {
+                    const nw = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+                    const nst = nw.getComputedStyle && nw.getComputedStyle(node);
+                    if (nst) {
+                      if (nst.display === 'none' || nst.visibility === 'hidden' || nst.visibility === 'collapse') return '';
+                      if (nst.display && !nst.display.startsWith('inline') && nst.display !== 'contents') nodeIsBlock = true;
+                    }
+                  } catch (e) {}
+                }
+                if (nt === 'DETAILS' && !node.open) {
+                  const dkids = node.children || [];
+                  for (let di = 0; di < dkids.length; di++) {
+                    if ((dkids[di].tagName || '').toUpperCase() === 'SUMMARY') { return collectHandlerOwn(dkids[di], depth + 1, fromUse); }
+                  }
+                  return '';
+                }
+                if (nt === 'BR') {
+                  ownTextParts.push('\n');
+                  return '\n';
+                }
+                if (nt === 'IMG' && node.getAttribute) {
+                  const alt = node.getAttribute('alt');
+                  if (alt) ownAttrParts.push(alt);
+                }
+                if (node.getAttribute) {
+                  const al = node.getAttribute('aria-label');
+                  const ti = node.getAttribute('title');
+                  if (al) ownAttrParts.push(al);
+                  if (ti) ownAttrParts.push(ti);
+                }
+                if (nt === 'USE' && node.getAttribute) {
+                  const href = node.getAttribute('href') || node.getAttribute('xlink:href') || '';
+                  if (href.startsWith('#') && href.length > 1) {
+                    const uid = href.slice(1);
+                    const urn = node.getRootNode ? node.getRootNode() : (node.ownerDocument || document);
+                    const udoc = node.ownerDocument || document;
+                    const sym = (urn && urn.getElementById ? urn.getElementById(uid) : null) || (udoc && udoc.getElementById ? udoc.getElementById(uid) : null);
+                    if (sym) collectHandlerOwn(sym, depth + 1, true);
+                  }
+                }
+                if (nodeIsBlock) ownTextParts.push('\n');
+                const walkSub = (list) => {
+                  const sub = [];
+                  for (let li = 0; li < list.length; li++) {
+                    const part = collectHandlerOwn(list[li], depth + 1, fromUse);
+                    if (part) sub.push(part);
+                  }
+                  if (sub.length > 1) ownChildSepCandidates.push(sub.join(' '));
+                  return sub.join('');
+                };
+                let innerRes = '';
+                if (node.shadowRoot) innerRes = walkSub(node.shadowRoot.childNodes);
+                else if (nt === 'SLOT' && typeof node.assignedNodes === 'function') {
+                  const an = node.assignedNodes({ flatten: true });
+                  innerRes = (an && an.length > 0) ? walkSub(an) : walkSub(node.childNodes);
+                } else {
+                  innerRes = walkSub(node.childNodes);
+                }
+                if (nodeIsBlock) {
+                  ownTextParts.push('\n');
+                  return innerRes ? ('\n' + innerRes + '\n') : '';
+                }
+                return innerRes;
+              }
+              const walkList = (list) => {
+                const sub = [];
+                for (let li = 0; li < list.length; li++) {
+                  const part = collectHandlerOwn(list[li], depth + 1, fromUse);
+                  if (part) sub.push(part);
+                }
+                if (sub.length > 1) ownChildSepCandidates.push(sub.join(' '));
+                return sub.join('');
+              };
+              if (node.shadowRoot) return walkList(node.shadowRoot.childNodes);
+              if (nt === 'SLOT' && typeof node.assignedNodes === 'function') {
+                const an = node.assignedNodes({ flatten: true });
+                if (an && an.length > 0) return walkList(an);
+              }
+              return walkList(node.childNodes);
+            };
+            collectHandlerOwn(cur, 0, false);
+            const ownCandidates = [];
+            if (ownTextParts.length > 0) {
+              ownCandidates.push(collapseWsKeepBom(ownTextParts.join('')));
+              ownCandidates.push(collapseWsKeepBom(ownTextParts.join(' ')));
+            }
+            for (let ci = 0; ci < ownChildSepCandidates.length; ci++) {
+              ownCandidates.push(collapseWsKeepBom(ownChildSepCandidates[ci]));
+            }
+            for (let ai = 0; ai < ownAttrParts.length; ai++) {
+              ownCandidates.push(collapseWsKeepBom(ownAttrParts[ai]));
+            }
+            const ownTextHit = findOwnHit(ownCandidates);
+            if (ownTextHit) {
+              return { ok: false, blocked: true, reason: 'SUBMIT_GUARD', label: sensHandler ? '[REDACTED]' : safeSlice(collapseWs(ownTextHit), 100) };
+            }
+          }
         }
-        if (checkThis) {
+        if (semanticAct) {
           const sensAnc = hasSensitiveAncestor(cur);
+          const sensSelf = isSensitiveInput(cur);
+          const sensRedacted = sensAnc || sensSelf;
           const ownTextRoot = isOwnTextEntryRoot(cur);
           const hasSh = Boolean(cur.shadowRoot || hasDescendantShadow(cur));
           const typeAttr = (cur.getAttribute && (cur.getAttribute('type') || '').toLowerCase()) || '';
           const inputType = (tag === 'INPUT' ? String(cur.type || '').toLowerCase() : '');
           const isInputBtn = (inputType === 'button' || inputType === 'reset' || inputType === 'submit' || inputType === 'image');
           const fullTxt = getElText(cur);
-          // Internal unredacted text check for non-text controls inside sensitive containers or Shadow hosts slotting into sensitive inputs;
-          // returned label stays redacted when triggered only via rawGuardTxt.
-          const rawGuardTxt = (!ownTextRoot && (sensAnc || hasSh))
-            ? collapseWs(cur.innerText || (isInputBtn ? cur.value : '') || (sensAnc ? cur.textContent : '') || '')
+          // Internal unredacted text check for non-text controls inside sensitive containers, former sensitive fields (G3),
+          // or Shadow hosts slotting into sensitive inputs; returned label stays redacted when triggered only via rawGuardTxt.
+          const rawGuardTxt = (!ownTextRoot && (sensRedacted || hasSh))
+            ? collapseWs(cur.innerText || (isInputBtn ? cur.value : '') || (sensRedacted ? cur.textContent : '') || '')
             : '';
-          const bomTxt = (!ownTextRoot && !sensAnc)
+          const bomTxt = (!ownTextRoot && !sensRedacted)
             ? (tag === 'INPUT' ? (isInputBtn ? collapseWsKeepBom(cur.value || '') : '') : extractLabelTextExcluding(cur, null, true, false, false, true))
             : '';
-          const rawBomTxt = (!ownTextRoot && (sensAnc || hasSh))
-            ? collapseWsKeepBom(cur.innerText || (isInputBtn ? cur.value : '') || (sensAnc ? cur.textContent : '') || '')
+          const rawBomTxt = (!ownTextRoot && (sensRedacted || hasSh))
+            ? collapseWsKeepBom(cur.innerText || (isInputBtn ? cur.value : '') || (sensRedacted ? cur.textContent : '') || '')
             : '';
           const childSepTxt = (cur.children && cur.children.length > 0 && !ownTextRoot)
             ? extractLabelTextExcluding(cur, null, true, 'children', false, true)
@@ -980,15 +1318,16 @@
           const sepTxt = (cur.children && cur.children.length > 0 && !ownTextRoot)
             ? extractLabelTextExcluding(cur, null, true, true, false, true)
             : '';
-          const fullAssoc = getLabelForRaw(cur);
-          const bomAssoc = getLabelForRaw(cur, null, null, false, false, null, true);
-          const childSepAssoc = getLabelForRaw(cur, null, null, 'children', false, null, true);
-          const sepAssoc = getLabelForRaw(cur, null, null, true, false, null, true);
-          const rawFullAssoc = getLabelForRaw(cur, null, null, false, true);
-          const rawBomAssoc = getLabelForRaw(cur, null, null, false, true, null, true);
-          const rawChildSepAssoc = getLabelForRaw(cur, null, null, 'children', true, null, true);
-          const rawSepAssoc = getLabelForRaw(cur, null, null, true, true, null, true);
-          const altTxt = (cur.getAttribute && cur.getAttribute('alt')) || '';
+          const findGuardMatch = (list) => {
+            for (let li = 0; li < list.length; li++) {
+              if (matchesSubmitGuard(list[li])) return list[li];
+            }
+            return '';
+          };
+          const safeAssocHit =
+            findGuardMatch(collectAllLabelSources(cur, null, false, false, null, true)) ||
+            findGuardMatch(collectAllLabelSources(cur, null, 'children', false, null, true)) ||
+            findGuardMatch(collectAllLabelSources(cur, null, true, false, null, true));
           const explicitSubmit = (typeAttr === 'submit' || typeAttr === 'image');
           const isFormSubmit = Boolean((tag === 'BUTTON' || tag === 'INPUT') && (cur.type === 'submit' || cur.type === 'image') && (cur.form || cur.hasAttribute('form')));
           const safeHit = explicitSubmit || isFormSubmit ||
@@ -996,33 +1335,25 @@
               matchesSubmitGuard(bomTxt) ||
               matchesSubmitGuard(childSepTxt) ||
               matchesSubmitGuard(sepTxt) ||
-              matchesSubmitGuard(fullAssoc) ||
-              matchesSubmitGuard(bomAssoc) ||
-              matchesSubmitGuard(childSepAssoc) ||
-              matchesSubmitGuard(sepAssoc) ||
-              matchesSubmitGuard(altTxt);
+              Boolean(safeAssocHit);
           const rawOnlyHit = !safeHit && (
               matchesSubmitGuard(rawGuardTxt) ||
               matchesSubmitGuard(rawBomTxt) ||
-              matchesSubmitGuard(rawFullAssoc) ||
-              matchesSubmitGuard(rawBomAssoc) ||
-              matchesSubmitGuard(rawChildSepAssoc) ||
-              matchesSubmitGuard(rawSepAssoc));
+              Boolean(findGuardMatch(collectAllLabelSources(cur, null, false, true, null, true))) ||
+              Boolean(findGuardMatch(collectAllLabelSources(cur, null, 'children', true, null, true))) ||
+              Boolean(findGuardMatch(collectAllLabelSources(cur, null, true, true, null, true))));
           if (safeHit || rawOnlyHit) {
-            const safeLbl = (sensAnc || rawOnlyHit) ? '[REDACTED]' : safeSlice(fullTxt || bomTxt || childSepTxt || sepTxt || fullAssoc || bomAssoc || childSepAssoc || sepAssoc || altTxt || typeAttr || tag, 100);
+            const safeLbl = (sensRedacted || rawOnlyHit) ? '[REDACTED]' : safeSlice(safeAssocHit || fullTxt || bomTxt || childSepTxt || sepTxt || typeAttr || tag, 100);
             return { ok: false, blocked: true, reason: 'SUBMIT_GUARD', label: safeLbl };
           }
-          // Inspect icon-only descendants ONLY on the clicked element or an activatable ancestor (never unrelated wrappers queued via assignedSlot).
-          let scanDesc = (cur === el);
-          if (!scanDesc && cur.matches) {
-            try { scanDesc = cur.matches(ACTIVATABLE_ANCESTOR_SEL); } catch (e) {}
-          }
+          // Inspect icon-only descendants ONLY on the clicked element or a semantic activatable ancestor.
+          const scanDesc = (cur === el) || isSemanticActivatableAncestor(cur);
           if (scanDesc && (cur.shadowRoot || (cur.children && cur.children.length > 0))) {
             try {
               const seenDesc = typeof Set === 'function' ? new Set() : null;
               const win = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
               // Iterative DFS testing each icon candidate inline (no candidate/node cap; shadow depth capped at 24, seenDesc prevents cycles).
-              const stack = [{ node: cur, sd: 0, visHidden: false }];
+              const stack = [{ node: cur, sd: 0, visHidden: false, fromUse: false }];
               while (stack.length > 0) {
                 const item = stack.pop();
                 const node = item.node;
@@ -1034,7 +1365,7 @@
                 const nTag = (node.tagName || '').toUpperCase();
                 let selfVisHidden = item.visHidden;
                 if (node !== cur) {
-                  if (nTag !== 'TITLE') {
+                  if (nTag !== 'TITLE' && !item.fromUse) {
                     let st = null;
                     try { st = win.getComputedStyle(node); } catch (e) {}
                     if (st) {
@@ -1062,12 +1393,26 @@
                     }
                   }
                 }
+                if (nTag === 'USE' && node.namespaceURI === 'http://www.w3.org/2000/svg') {
+                  const useHref = (node.getAttribute && (
+                    node.getAttribute('href') ||
+                    (node.getAttributeNS && node.getAttributeNS('http://www.w3.org/1999/xlink', 'href')) ||
+                    node.getAttribute('xlink:href')
+                  )) || '';
+                  if (useHref && useHref.charCodeAt(0) === 35 && useHref.length > 1) {
+                    const refId = useHref.slice(1);
+                    const rn = node.getRootNode ? node.getRootNode() : (node.ownerDocument || document);
+                    const doc = node.ownerDocument || document;
+                    const refEl = (rn && rn.getElementById ? rn.getElementById(refId) : null) || (doc && doc.getElementById ? doc.getElementById(refId) : null);
+                    if (refEl) stack.push({ node: refEl, sd: item.sd + 1, visHidden: selfVisHidden, fromUse: true });
+                  }
+                }
                 if (nTag === 'DETAILS' && !node.open) {
                   const dKids = node.children;
                   if (dKids) {
                     for (let di = 0; di < dKids.length; di++) {
                       if ((dKids[di].tagName || '').toUpperCase() === 'SUMMARY') {
-                        stack.push({ node: dKids[di], sd: item.sd, visHidden: selfVisHidden });
+                        stack.push({ node: dKids[di], sd: item.sd, visHidden: selfVisHidden, fromUse: false });
                         break;
                       }
                     }
@@ -1079,7 +1424,7 @@
                   if (assigned && assigned.length > 0) {
                     for (let ai = assigned.length - 1; ai >= 0; ai--) {
                       if (assigned[ai] && assigned[ai].nodeType === 1) {
-                        stack.push({ node: assigned[ai], sd: item.sd, visHidden: selfVisHidden });
+                        stack.push({ node: assigned[ai], sd: item.sd, visHidden: selfVisHidden, fromUse: false });
                       }
                     }
                     continue;
@@ -1088,20 +1433,21 @@
                 if (node.shadowRoot) {
                   const srKids = node.shadowRoot.children;
                   for (let si = srKids.length - 1; si >= 0; si--) {
-                    stack.push({ node: srKids[si], sd: item.sd + 1, visHidden: selfVisHidden });
+                    stack.push({ node: srKids[si], sd: item.sd + 1, visHidden: selfVisHidden, fromUse: false });
                   }
                   continue;
                 }
                 const kids = node.children;
                 if (kids) {
                   for (let ki = kids.length - 1; ki >= 0; ki--) {
-                    stack.push({ node: kids[ki], sd: item.sd, visHidden: selfVisHidden });
+                    stack.push({ node: kids[ki], sd: item.sd, visHidden: selfVisHidden, fromUse: false });
                   }
                 }
               }
             } catch (e) {}
           }
         }
+        if (isSemanticActivatableAncestor(cur) || isHandlerOnlyAncestor(cur)) passedInteractive = true;
         // Follow full Shadow DOM composed path: assignedSlot (plus light-DOM parent!) -> parentElement -> shadow host
         if (cur.assignedSlot) {
           if (cur.parentElement) enqueue(cur.parentElement);
@@ -1162,14 +1508,36 @@
     return { ox, oy };
   };
 
-  const firePointerClick = (el) => {
+  const firePointerClick = (el, allowSubmit) => {
     const doc = el.ownerDocument || document;
     const win = doc.defaultView || window;
+    // G2: Snapshot sensitivity before any pointer/mouse event can detach el from a sensitive ancestor.
+    const preSens = hasSensitiveAncestor(el) || isSensitiveInput(el);
+    const errLabel = () => (preSens || hasSensitiveAncestor(el) || isSensitiveInput(el)) ? '[REDACTED]' : safeSlice(getElText(el), 100);
+    const checkPostGuard = () => {
+      const g = checkSubmitGuard(el, allowSubmit === true);
+      if (g && preSens) return Object.assign({}, g, { label: '[REDACTED]' });
+      return g;
+    };
     try { el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (e) {}
     const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     const common = { bubbles: true, cancelable: true, composed: true, view: win, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    const recheckBeforeNext = () => {
+      const postGuard = checkPostGuard();
+      if (postGuard) return postGuard;
+      if (!isConnectedToTop(el)) {
+        return { ok: false, error: 'DETACHED', detached: true, label: errLabel(), tag: el.tagName, url: location.href };
+      }
+      if (isInert(el, createModalContext())) {
+        return { ok: false, error: 'INERT', partial: true, label: errLabel(), tag: el.tagName, url: location.href };
+      }
+      if (isDisabledControl(el)) {
+        return { ok: false, error: 'DISABLED', label: errLabel(), tag: el.tagName, url: location.href };
+      }
+      return null;
+    };
     if (typeof win.PointerEvent === 'function') {
       el.dispatchEvent(new win.PointerEvent('pointerover', common));
       el.dispatchEvent(new win.PointerEvent('pointerdown', common));
@@ -1177,16 +1545,41 @@
     el.dispatchEvent(new win.MouseEvent('mouseover', common));
     el.dispatchEvent(new win.MouseEvent('mousedown', common));
     try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
+    const afterFocusErr = recheckBeforeNext();
+    if (afterFocusErr) return afterFocusErr;
     const upOpts = Object.assign({}, common, { buttons: 0 });
     if (typeof win.PointerEvent === 'function') {
       el.dispatchEvent(new win.PointerEvent('pointerup', upOpts));
     }
     el.dispatchEvent(new win.MouseEvent('mouseup', upOpts));
+    // Re-check again right before el.click() so pointerup/mouseup handlers cannot mutate type='submit'/inert/disabled.
+    // If an option/menuitem (e.g. Select2 dropdown option) applied its selection on mouseup and synchronously detached itself,
+    // skip el.click() and treat the completed gesture as success (C10); regular buttons detaching before onclick still error DETACHED (G5).
+    const postUpGuard = checkPostGuard();
+    if (postUpGuard) return postUpGuard;
+    if (!isConnectedToTop(el)) {
+      let isMouseUpOption = false;
+      let curUp = el;
+      for (let d = 0; curUp && d < 8; d++, curUp = flatParentSameDoc(curUp)) {
+        const tg = (curUp.tagName || '').toUpperCase();
+        if (tg === 'OPTION' || hasRoleInSet(curUp, MOUSEUP_OPTION_ROLES)) { isMouseUpOption = true; break; }
+        if (isSemanticActivatableAncestor(curUp)) break;
+      }
+      if (isMouseUpOption) return null;
+      return { ok: false, error: 'DETACHED', detached: true, label: errLabel(), tag: el.tagName, url: location.href };
+    }
+    if (isInert(el, createModalContext())) {
+      return { ok: false, error: 'INERT', partial: true, label: errLabel(), tag: el.tagName, url: location.href };
+    }
+    if (isDisabledControl(el)) {
+      return { ok: false, error: 'DISABLED', label: errLabel(), tag: el.tagName, url: location.href };
+    }
     if (typeof el.click === 'function') {
       el.click();
     } else {
       el.dispatchEvent(new win.MouseEvent('click', upOpts));
     }
+    return null;
   };
 
   const findCm6View = (el) => {
@@ -1266,7 +1659,10 @@
       const isNativeChk = tag === 'INPUT' && (String(el.type || '').toLowerCase() === 'checkbox' || String(el.type || '').toLowerCase() === 'radio');
       const wantAttr = wantTrue ? 'true' : 'false';
       const curAttr = isNativeChk ? (el.checked ? 'true' : 'false') : readAriaCheckedState(el);
-      if (curAttr !== wantAttr) firePointerClick(el);
+      if (curAttr !== wantAttr) {
+        const clickErr = firePointerClick(el, allowSubmit === true);
+        if (clickErr) return Object.assign({}, clickErr, { mode: 'checkable' });
+      }
       let finAttr = isNativeChk ? (el.checked ? 'true' : 'false') : readAriaCheckedState(el);
       // Tri-state ARIA checkbox starting at "mixed" often transitions mixed -> true on first click; click once more when false was requested.
       if (!isNativeChk && curAttr === 'mixed' && wantAttr === 'false' && finAttr === 'true') {
@@ -1275,7 +1671,8 @@
         if (isDisabledControl(el)) {
           return { ok: false, error: 'DISABLED', mode: 'checkable', checked: true };
         }
-        firePointerClick(el);
+        const clickErr2 = firePointerClick(el, allowSubmit === true);
+        if (clickErr2) return Object.assign({}, clickErr2, { mode: 'checkable', checked: true });
         finAttr = readAriaCheckedState(el);
       }
       if (finAttr !== wantAttr) {
@@ -1288,12 +1685,13 @@
       }
       return { ok: true, mode: 'checkable', checked: wantTrue };
     }
+    const wasSens = isSensitiveInput(el) || hasSensitiveAncestor(el);
     const cmView = findCm6View(el);
     if (cmView) {
       if (isInert(el, mctx)) return { ok: false, error: 'INERT', mode: 'cm6' };
       if (isDisabledControl(el)) return { ok: false, error: 'DISABLED', mode: 'cm6' };
       cmView.dispatch({ changes: { from: 0, to: cmView.state.doc.length, insert: strVal } });
-      const sensCm = isSensitiveInput(el);
+      const sensCm = wasSens || isSensitiveInput(el) || hasSensitiveAncestor(el);
       return { mode: 'cm6', value: sensCm ? '[REDACTED]' : safeSlice(cmView.state.doc.toString(), 80), redacted: sensCm || undefined, length: cmView.state.doc.length };
     }
     if (isContentEditableEl(el)) {
@@ -1323,7 +1721,7 @@
       el.dispatchEvent(new win.Event('blur', { bubbles: true, composed: true }));
       const rawGot = el.innerText || el.textContent || '';
       const got = (strVal === '' && rawGot.trim().length === 0) ? '' : rawGot;
-      const sensCe = isSensitiveInput(el);
+      const sensCe = wasSens || isSensitiveInput(el) || hasSensitiveAncestor(el);
       return { mode: 'contenteditable', value: sensCe ? '[REDACTED]' : safeSlice(got, 80), redacted: sensCe || undefined, length: got.length };
     }
     if (tag === 'SELECT') {
@@ -1331,7 +1729,7 @@
       if (selGuard) return selGuard;
       if (isInert(el, mctx)) return { ok: false, error: 'INERT', mode: 'select' };
       if (isDisabledControl(el)) return { ok: false, error: 'DISABLED', mode: 'select' };
-      const sensSel = isSensitiveInput(el);
+      const sensSelPre = wasSens;
       const hit = findSelectOption(el, strVal);
       if (!hit) {
         const curText = el.selectedOptions && el.selectedOptions[0] ? el.selectedOptions[0].text : '';
@@ -1339,10 +1737,10 @@
           ok: false,
           error: 'OPTION_NOT_FOUND',
           mode: 'select',
-          wanted: sensSel ? '[REDACTED]' : safeSlice(strVal, 80),
-          value: sensSel ? '[REDACTED]' : el.value,
-          label: sensSel ? '[REDACTED]' : safeSlice(curText, 100),
-          redacted: sensSel || undefined,
+          wanted: sensSelPre ? '[REDACTED]' : safeSlice(strVal, 80),
+          value: sensSelPre ? '[REDACTED]' : el.value,
+          label: sensSelPre ? '[REDACTED]' : safeSlice(curText, 100),
+          redacted: sensSelPre || undefined,
           matched: false,
           length: (el.value || '').length,
         };
@@ -1355,7 +1753,7 @@
           matchesSubmitGuard(optText) ||
           matchesSubmitGuard(optVal)
       )) {
-        return { ok: false, blocked: true, reason: 'SUBMIT_GUARD', mode: 'select', label: sensSel ? '[REDACTED]' : safeSlice(optLabel || optText || optVal, 100), redacted: sensSel || undefined, matched: false };
+        return { ok: false, blocked: true, reason: 'SUBMIT_GUARD', mode: 'select', label: sensSelPre ? '[REDACTED]' : safeSlice(optLabel || optText || optVal, 100), redacted: sensSelPre || undefined, matched: false };
       }
       // Set exact selectedIndex so duplicate option.value attributes NEVER pick the wrong option!
       const idxSetter = Object.getOwnPropertyDescriptor(win.HTMLSelectElement.prototype, 'selectedIndex')?.set;
@@ -1364,6 +1762,7 @@
       el.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
       el.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
       el.dispatchEvent(new win.Event('blur', { bubbles: true, composed: true }));
+      const sensSel = sensSelPre || isSensitiveInput(el) || hasSensitiveAncestor(el);
       const selOpt = el.selectedOptions && el.selectedOptions[0] ? el.selectedOptions[0] : null;
       const selText = selOpt ? getOptionDisplayLabel(selOpt) : '';
       return {
@@ -1393,14 +1792,14 @@
           strVal.length > 0 && el.value === '') {
         if (setter) setter.call(el, prevVal);
         else el.value = prevVal;
-        const sensBad = isSensitiveInput(el);
+        const sensBad = wasSens || isSensitiveInput(el) || hasSensitiveAncestor(el);
         return { ok: false, error: 'INVALID_VALUE', mode: 'input', type: t, wanted: sensBad ? '[REDACTED]' : safeSlice(strVal, 80) };
       }
     }
     el.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
     el.dispatchEvent(new win.Event('blur', { bubbles: true, composed: true }));
-    const sens = isSensitiveInput(el);
+    const sens = wasSens || isSensitiveInput(el) || hasSensitiveAncestor(el);
     return { mode: 'input', value: sens ? '[REDACTED]' : safeSlice(el.value || '', 80), redacted: sens || undefined, length: (el.value || '').length };
   };
 
@@ -1439,7 +1838,7 @@
       if (!exactInert && p.inertFallback) exactInert = p.inertFallback;
     }
     const needle = key.toLowerCase();
-    const candidates = queryAllDeepMeta('input, textarea, select, ' + CONTENTEDITABLE_SEL + ', [role="combobox"], [role="textbox"], [role="searchbox"], [role="spinbutton"]');
+    const candidates = queryAllDeepMeta('input, textarea, select, ' + CONTENTEDITABLE_SEL + ', [role~="combobox" i], [role~="textbox" i], [role~="searchbox" i], [role~="spinbutton" i]');
     let partialMatch = null;
     let labelInert = null;
     for (let i = 0; i < candidates.length; i++) {
@@ -1499,8 +1898,7 @@
     if (tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'SUMMARY') return true;
     if (tag === 'A') return hasAnchorHref(el);
     if (tag === 'INPUT') return (el.type || '').toLowerCase() !== 'hidden';
-    const role = el.getAttribute && el.getAttribute('role');
-    if (role && INTERACTIVE_ROLES[role.toLowerCase()]) return true;
+    if (hasRoleInSet(el, INTERACTIVE_ROLES)) return true;
     if (el.hasAttribute && el.hasAttribute('contenteditable')) return isContentEditableEl(el);
     return false;
   };
@@ -1529,9 +1927,10 @@
     }
     const chunks = [];
     const visited = typeof WeakSet === 'function' ? new WeakSet() : null;
-    const walkText = (node, depth, preserveWs) => {
+    const walkText = (node, depth, preserveWs, visHidden) => {
       if (!node || depth > 24) return;
       if (node.nodeType === 3) {
+        if (visHidden) return;
         const val = node.nodeValue;
         if (!val) return;
         chunks.push(preserveWs ? val : val.replace(/[ \t\r\n]+/g, ' '));
@@ -1548,41 +1947,47 @@
       if (node.hidden || (tag === 'DIALOG' && !node.open)) return;
       const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
       let nextPreserveWs = preserveWs;
+      let nextVisHidden = Boolean(visHidden);
       try {
         const st = win.getComputedStyle && win.getComputedStyle(node);
         if (st) {
-          if (st.display === 'none' || st.visibility === 'hidden') return;
+          if (st.display === 'none') return;
+          if (st.visibility === 'hidden' || st.visibility === 'collapse') nextVisHidden = true;
+          else if (st.visibility === 'visible') nextVisHidden = false;
           const ws = st.whiteSpace || '';
           nextPreserveWs = ws.startsWith('pre') || ws === 'break-spaces';
         }
       } catch (e) {}
       if (isSensitiveBodyNode(node)) {
-        const hasVal = ((node.innerText || node.textContent || '').trim()).length > 0;
-        if (hasVal) chunks.push('[REDACTED]');
-        if (BLOCK_TAGS.test(tag)) chunks.push('\n');
+        if (!nextVisHidden) {
+          const hasVal = ((node.innerText || node.textContent || '').trim()).length > 0;
+          if (hasVal) chunks.push('[REDACTED]');
+          if (BLOCK_TAGS.test(tag)) chunks.push('\n');
+        }
         return;
       }
       if (tag === 'BR') {
-        chunks.push('\n');
+        if (!nextVisHidden) chunks.push('\n');
         return;
       }
       if (tag === 'DETAILS' && !node.open) {
         const kids = node.children || [];
         for (let i = 0; i < kids.length; i++) {
           if ((kids[i].tagName || '').toUpperCase() === 'SUMMARY') {
-            walkText(kids[i], depth, nextPreserveWs);
-            chunks.push('\n');
+            walkText(kids[i], depth, nextPreserveWs, nextVisHidden);
+            if (!nextVisHidden) chunks.push('\n');
             break;
           }
         }
         return;
       }
       if (tag === 'IFRAME') {
+        if (nextVisHidden) return;
         try {
           const idoc = node.contentDocument;
           if (idoc && idoc.body) {
             chunks.push('\n');
-            walkText(idoc.body, depth + 1, false);
+            walkText(idoc.body, depth + 1, false, false);
             chunks.push('\n');
           }
         } catch (e) {}
@@ -1590,22 +1995,22 @@
       }
       if (node.shadowRoot) {
         const srKids = node.shadowRoot.childNodes;
-        for (let i = 0; i < srKids.length; i++) walkText(srKids[i], depth + 1, nextPreserveWs);
-        if (BLOCK_TAGS.test(tag)) chunks.push('\n');
+        for (let i = 0; i < srKids.length; i++) walkText(srKids[i], depth + 1, nextPreserveWs, nextVisHidden);
+        if (!nextVisHidden && BLOCK_TAGS.test(tag)) chunks.push('\n');
         return;
       }
       if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {
         const assigned = node.assignedNodes({ flatten: true });
         if (assigned && assigned.length > 0) {
-          for (let i = 0; i < assigned.length; i++) walkText(assigned[i], depth, nextPreserveWs);
+          for (let i = 0; i < assigned.length; i++) walkText(assigned[i], depth, nextPreserveWs, nextVisHidden);
           return;
         }
       }
       const kids = node.childNodes;
-      for (let i = 0; i < kids.length; i++) walkText(kids[i], depth, nextPreserveWs);
-      if (BLOCK_TAGS.test(tag)) chunks.push('\n');
+      for (let i = 0; i < kids.length; i++) walkText(kids[i], depth, nextPreserveWs, nextVisHidden);
+      if (!nextVisHidden && BLOCK_TAGS.test(tag)) chunks.push('\n');
     };
-    walkText(document.body, 0, false);
+    walkText(document.body, 0, false, false);
     return sanitizeSurrogates(chunks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim());
   };
 
@@ -1633,7 +2038,9 @@
         if (pageBase && href.startsWith(pageBase) && href.charCodeAt(pageBase.length) === 35) {
           return href.slice(pageBase.length);
         }
-        return href.slice(pageOrigin.length);
+        const rel = href.slice(pageOrigin.length);
+        if (rel.charCodeAt(0) === 47 && rel.charCodeAt(1) === 47) return href;
+        return rel;
       }
       const schemeEnd = href.indexOf('://');
       if (schemeEnd > 0) {
@@ -1644,7 +2051,9 @@
             const u = new URL(href);
             if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin === pageOrigin) {
               if (u.pathname === location.pathname && u.search === location.search && u.hash) return u.hash;
-              return u.pathname + u.search + u.hash;
+              const rel = u.pathname + u.search + u.hash;
+              if (rel.charCodeAt(0) === 47 && rel.charCodeAt(1) === 47) return href;
+              return rel;
             }
           } catch (e) {}
         }
@@ -1731,9 +2140,9 @@
 
   const snapshot = (opts) => {
     const o = opts || {};
-    const maxText = Number(o.maxText || 4000);
-    const maxRefs = Number(o.maxRefs || 150);
-    const interactiveOnly = Boolean(o.interactiveOnly);
+    const maxText = (o.maxText !== undefined && o.maxText !== null) ? Number(o.maxText) : 4000;
+    const maxRefs = (o.maxRefs !== undefined && o.maxRefs !== null) ? Number(o.maxRefs) : 150;
+    const interactiveOnly = Boolean(o.interactiveOnly || o.interactive);
     const wantDiff = Boolean(o.diff);
     const wantCompact = Boolean(o.compact);
     const prevStore = window.__sctlRefs || null;
@@ -1782,8 +2191,8 @@
       }
       store.byId[refId] = el;
       if (store.byEl) store.byEl.set(el, refId);
-      const rawRole = el.getAttribute && el.getAttribute('role');
-      const role = (rawRole ? rawRole.toLowerCase() : '')
+      const roleToks = getRoleTokens(el);
+      const role = getFirstRoleInSet(el, INTERACTIVE_ROLES) || (roleToks[0] || '')
         || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'select' ? 'combobox' : tag === 'textarea' ? 'textbox' : (el.type || tag));
       const text = (tag === 'input' || tag === 'textarea' || tag === 'select')
         ? ''
@@ -1895,7 +2304,7 @@
       const d = deferredLabelRefs[i];
       const lbl = safeSlice(getLabelFor(d.el, d.root, labelMap, sensMemo), 90);
       if (lbl && lbl !== d.text) d.entry.label = lbl;
-      if (d.entry.value && d.entry.value !== '[REDACTED]' && lbl && SENSITIVE_FIELD_RE.test(lbl)) {
+      if (d.entry.value && d.entry.value !== '[REDACTED]' && lbl && matchesSensitiveMeta(lbl)) {
         d.entry.value = '[REDACTED]';
       }
     }
@@ -2113,7 +2522,11 @@
 
   const read = (opts) => {
     const o = opts || {};
-    const maxChars = Number(o.max || 12000);
+    const rawMax = o.max !== undefined ? o.max : o.maxText;
+    const maxChars = (rawMax !== undefined && rawMax !== null) ? Number(rawMax) : 12000;
+    if (!Number.isFinite(maxChars) || maxChars < 0) {
+      return safeStringify({ ok: false, error: 'INVALID_MAX', message: 'max must be >= 0' });
+    }
     const includeLinks = Boolean(o.links);
     const includeForms = Boolean(o.forms);
     const includeButtons = Boolean(o.buttons);
@@ -2199,7 +2612,7 @@
         const lbl = getLabelFor(df.el, df.root, labelMap);
         if (lbl) {
           df.entry.label = lbl;
-          if (df.entry.value && df.entry.value !== '[REDACTED]' && SENSITIVE_FIELD_RE.test(lbl)) {
+          if (df.entry.value && df.entry.value !== '[REDACTED]' && matchesSensitiveMeta(lbl)) {
             df.entry.value = '[REDACTED]';
           }
         }
@@ -2269,12 +2682,12 @@
         return ex.length > 0 ? ex.concat(pt) : pt;
       };
       let hits = matchSelector(
-        'button, a, [role="button"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="treeitem"], [role="searchbox"], [role="spinbutton"], [role="slider"], summary, label, input[type="button"], input[type="submit"]',
+        'button, a, [role~="button" i], [role~="tab" i], [role~="menuitem" i], [role~="menuitemcheckbox" i], [role~="menuitemradio" i], [role~="option" i], [role~="link" i], [role~="checkbox" i], [role~="radio" i], [role~="switch" i], [role~="treeitem" i], [role~="searchbox" i], [role~="spinbutton" i], [role~="slider" i], summary, label, input[type="button"], input[type="submit"]',
         false
       );
       if (hits.length === 0) {
         hits = matchSelector(
-          '[role="row"], [role="gridcell"], [role="listitem"], [tabindex]:not([tabindex="-1"]), [onclick], [jsaction]',
+          '[role~="row" i], [role~="gridcell" i], [role~="listitem" i], [tabindex]:not([tabindex="-1"]), [onclick], [jsaction]',
           true
         );
       }
@@ -2315,7 +2728,8 @@
     if (isDisabledControl(el)) {
       return safeStringify({ ok: false, error: 'DISABLED', label, tag: el.tagName, url: location.href });
     }
-    firePointerClick(el);
+    const clickErr = firePointerClick(el, allowSubmit === true);
+    if (clickErr) return safeStringify(clickErr);
     return safeStringify({
       ok: true,
       clicked: label,
@@ -2328,6 +2742,15 @@
 
   const fill = (values, files, checks, allowSubmit) => {
     const allow = allowSubmit === true;
+    if (values !== undefined && !isPlainObject(values)) {
+      return safeStringify({ ok: false, error: 'INVALID_VALUES', message: 'fill values must be a JSON object' });
+    }
+    if (files !== undefined && !isPlainObject(files)) {
+      return safeStringify({ ok: false, error: 'INVALID_FILES', message: 'fill files must be a JSON object' });
+    }
+    if (checks !== undefined && !Array.isArray(checks)) {
+      return safeStringify({ ok: false, error: 'INVALID_CHECKS', message: 'fill checks must be an array' });
+    }
     const vals = values || {};
     const fileMap = files || {};
     const chkList = checks || [];
@@ -2405,7 +2828,16 @@
       // M5: Native <input type=checkbox|radio> checks ONLY el.checked (never fooled by stale aria-checked="true"!)
       const isNativeChk = (el.tagName || '').toUpperCase() === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
       const currentlyChecked = isNativeChk ? Boolean(el.checked) : (readAriaCheckedState(el) === 'true');
-      if (!currentlyChecked) { firePointerClick(el); mutatedAny = true; }
+      if (!currentlyChecked) {
+        const clickErr = firePointerClick(el, allow);
+        mutatedAny = true;
+        if (clickErr) {
+          checked[key] = clickErr;
+          allOk = false;
+          if (clickErr.blocked) anyBlocked = true;
+          continue;
+        }
+      }
       const finState = isNativeChk ? (el.checked ? 'true' : 'false') : readAriaCheckedState(el);
       if (finState !== 'true') {
         if (!isNativeChk) {
@@ -2429,7 +2861,7 @@
     const mctx = modalCtx || createModalContext();
     walkElements(container, (el) => {
       try {
-        if (el.matches && el.matches('[role="option"], [role="menuitemradio"], [role="menuitem"]') && isVisible(el) && !isInert(el, mctx)) {
+        if (el.matches && el.matches('[role~="option" i], [role~="menuitemradio" i], [role~="menuitem" i]') && isVisible(el) && !isInert(el, mctx)) {
           out.push(el);
         }
       } catch (e) {}
@@ -2465,7 +2897,7 @@
       const localBoxes = [];
       walkElements(localHost, (el) => {
         try {
-          if (el !== combo && el.matches && el.matches('[role="listbox"], [role="menu"]') && isVisible(el) && !isInert(el, mctx)) {
+          if (el !== combo && el.matches && el.matches('[role~="listbox" i], [role~="menu" i]') && isVisible(el) && !isInert(el, mctx)) {
             localBoxes.push(el);
           }
         } catch (e) {}
@@ -2476,7 +2908,7 @@
       }
     }
     // 3. Global fallback ONLY when unambiguous (at most 1 visible non-inert listbox/menu in the page)
-    const allBoxes = queryAllDeep('[role="listbox"], [role="menu"]');
+    const allBoxes = queryAllDeep('[role~="listbox" i], [role~="menu" i]');
     const visBoxes = [];
     for (let i = 0; i < allBoxes.length; i++) {
       if (isVisible(allBoxes[i]) && !isInert(allBoxes[i], mctx)) visBoxes.push(allBoxes[i]);
@@ -2487,7 +2919,7 @@
     if (visBoxes.length === 1) {
       return { scoped: false, opts: collectOptionsFromContainer(visBoxes[0], mctx) };
     }
-    const looseOpts = queryAllDeep('[role="option"], [role="menuitemradio"], [role="menuitem"]');
+    const looseOpts = queryAllDeep('[role~="option" i], [role~="menuitemradio" i], [role~="menuitem" i]');
     const visLoose = [];
     for (let i = 0; i < looseOpts.length; i++) {
       if (isVisible(looseOpts[i]) && !isInert(looseOpts[i], mctx)) visLoose.push(looseOpts[i]);
@@ -2528,8 +2960,11 @@
     }
     const guard = checkSubmitGuard(best, allowSubmit === true);
     if (guard) return safeStringify(guard);
+    if (isInert(best, modalCtx)) return safeStringify({ ok: false, pending: false, error: 'INERT', target: spec, wanted: targetVal });
+    if (isDisabledControl(best)) return safeStringify({ ok: false, pending: false, error: 'DISABLED', target: spec, wanted: targetVal });
     const chosenText = safeSlice(getElText(best), 100);
-    firePointerClick(best);
+    const clickErr = firePointerClick(best, allowSubmit === true);
+    if (clickErr) return safeStringify(clickErr);
     if (comboToken && map) delete map[comboToken];
     return safeStringify({ ok: true, mode: 'aria-combobox', target: spec, chosen: chosenText, url: location.href });
   };
@@ -2572,7 +3007,11 @@
     if (!window.__sctlCombos) window.__sctlCombos = Object.create(null);
     window.__sctlCombos[comboToken] = el;
     window.__sctlActiveCombo = el;
-    firePointerClick(el);
+    const clickErr = firePointerClick(el, allowSubmit === true);
+    if (clickErr) {
+      delete window.__sctlCombos[comboToken];
+      return safeStringify(clickErr);
+    }
     return pickOption(spec, targetVal, allowSubmit, comboToken);
   };
 
@@ -2596,42 +3035,51 @@
       el = getDeepActiveElement();
     }
     if (!el) return safeStringify({ ok: false, error: 'NO_ACTIVE_ELEMENT' });
-    if ((k === 'Enter' || k === ' ' || k === 'Space' || k === 'Spacebar') && allowSubmit !== true) {
-      const guard = checkSubmitGuard(el, false);
-      if (guard) return safeStringify(guard);
-      if (k === 'Enter') {
-        const tag = (el.tagName || '').toUpperCase();
-        let inForm = Boolean(el.form || (el.closest && el.closest('form')));
-        if (!inForm) {
-          let anc = flatParentSameDoc(el);
-          for (let d = 0; anc && d < 64; d++, anc = flatParentSameDoc(anc)) {
-            if ((anc.tagName || '').toUpperCase() === 'FORM') { inForm = true; break; }
+    const checkPressAllowed = (curModalCtx) => {
+      if (!isConnectedToTop(el)) return { ok: false, error: 'DETACHED', detached: true, selector: selector || '' };
+      if ((k === 'Enter' || k === ' ' || k === 'Space' || k === 'Spacebar') && allowSubmit !== true) {
+        const guard = checkSubmitGuard(el, false);
+        if (guard) return guard;
+        if (k === 'Enter') {
+          const tag = (el.tagName || '').toUpperCase();
+          let inForm = Boolean(el.form || (el.closest && el.closest('form')));
+          if (!inForm) {
+            let anc = flatParentSameDoc(el);
+            for (let d = 0; anc && d < 64; d++, anc = flatParentSameDoc(anc)) {
+              if ((anc.tagName || '').toUpperCase() === 'FORM') { inForm = true; break; }
+            }
           }
-        }
-        if (inForm) {
-          const inpType = String(el.type || '').toLowerCase();
-          const isSubmittableInput = tag === 'INPUT' && inpType !== 'button' && inpType !== 'reset';
-          const isShortcutTextarea = tag === 'TEXTAREA' && Boolean(m.meta || m.ctrl);
-          if (isSubmittableInput || isShortcutTextarea) {
-            return safeStringify({
-              ok: false,
-              blocked: true,
-              reason: 'SUBMIT_GUARD',
-              label: safeSlice(getLabelForRaw(el) || el.name || el.id || 'form', 100),
-            });
+          if (inForm) {
+            const inpType = String(el.type || '').toLowerCase();
+            const isSubmittableInput = tag === 'INPUT' && inpType !== 'button' && inpType !== 'reset';
+            const isShortcutEditable = (tag === 'TEXTAREA' || isContentEditableEl(el) || hasAriaTextRole(el)) && Boolean(m.meta || m.ctrl);
+            if (isSubmittableInput || isShortcutEditable) {
+              return {
+                ok: false,
+                blocked: true,
+                reason: 'SUBMIT_GUARD',
+                label: safeSlice(getLabelForRaw(el) || el.name || el.id || 'form', 100),
+              };
+            }
           }
         }
       }
-    }
-    if (isInert(el, modalCtx)) {
-      return safeStringify({ ok: false, error: 'INERT', selector: selector || '' });
-    }
-    const isActivationKey = k === 'Enter' || k === ' ' || k === 'Space' || k === 'Spacebar';
-    if (isNativelyDisabledControl(el) ? (k !== 'Escape' && k !== 'Tab') : (isActivationKey && isDisabledControl(el))) {
-      return safeStringify({ ok: false, error: 'DISABLED', selector: selector || '' });
-    }
+      if (isInert(el, curModalCtx)) {
+        return { ok: false, error: 'INERT', selector: selector || '' };
+      }
+      const isActivationKey = k === 'Enter' || k === ' ' || k === 'Space' || k === 'Spacebar';
+      if (isNativelyDisabledControl(el) ? (k !== 'Escape' && k !== 'Tab') : (isActivationKey && isDisabledControl(el))) {
+        return { ok: false, error: 'DISABLED', selector: selector || '' };
+      }
+      return null;
+    };
+    const prePressErr = checkPressAllowed(modalCtx);
+    if (prePressErr) return safeStringify(prePressErr);
     if (selector) {
       try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
+      // Re-check after focus() so onfocus handlers cannot mutate type='submit'/inert/disabled or detach el before keydown.
+      const postFocusErr = checkPressAllowed(createModalContext());
+      if (postFocusErr) return safeStringify(postFocusErr);
     }
     const doc = el.ownerDocument || document;
     const win = doc.defaultView || window;
@@ -2660,7 +3108,9 @@
 
   const scroll = (targetSpec, px) => {
     const target = String(targetSpec || 'down');
-    const dist = Number(px || 600);
+    const hasPx = px !== undefined && px !== null && px !== '';
+    const dist = hasPx ? Number(px) : 600;
+    if (!Number.isFinite(dist)) return safeStringify({ ok: false, error: 'INVALID_PX', target });
     if (target === 'top') window.scrollTo({ top: 0, behavior: 'instant' });
     else if (target === 'bottom') window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });
     else if (target === 'down') window.scrollBy({ top: dist, behavior: 'instant' });
@@ -2715,19 +3165,46 @@
   };
 
   const runDomBatch = (steps, allowSubmit) => {
+    if (!Array.isArray(steps)) {
+      return safeStringify({ ok: false, failedStep: 0, exitCode: 1, error: 'batch steps must be an array', receipt: [] });
+    }
+    for (let vi = 0; vi < steps.length; vi++) {
+      const vs = steps[vi];
+      const vIdx = (isPlainObject(vs) && vs._stepIdx !== undefined) ? vs._stepIdx : vi;
+      if (!isPlainObject(vs)) {
+        return safeStringify({ ok: false, failedStep: vIdx, exitCode: 1, error: 'batch step ' + vIdx + ' must be a JSON object', receipt: [] });
+      }
+      if (typeof vs.op !== 'string' || !vs.op) {
+        return safeStringify({ ok: false, failedStep: vIdx, exitCode: 1, error: 'batch step ' + vIdx + ' missing string op', receipt: [] });
+      }
+      if (vs.op === 'fill') {
+        if (vs.values !== undefined && !isPlainObject(vs.values)) {
+          return safeStringify({ ok: false, failedStep: vIdx, exitCode: 1, error: 'batch step ' + vIdx + ' (fill) values must be a JSON object', receipt: [] });
+        }
+        if (vs.checks !== undefined && !Array.isArray(vs.checks)) {
+          return safeStringify({ ok: false, failedStep: vIdx, exitCode: 1, error: 'batch step ' + vIdx + ' (fill) checks must be an array', receipt: [] });
+        }
+      } else if (vs.op !== 'read' && vs.op !== 'snapshot' && vs.op !== 'click' && vs.op !== 'press' && vs.op !== 'scroll' && vs.op !== 'upload') {
+        return safeStringify({ ok: false, failedStep: vIdx, exitCode: 1, error: 'Unsupported coalesced op: ' + vs.op, receipt: [] });
+      }
+    }
     const receipt = [];
     for (let i = 0; i < steps.length; i++) {
       const s = steps[i];
       const op = s.op;
       const stepIdx = s._stepIdx !== undefined ? s._stepIdx : i;
       if (op === 'read') {
-        const r = JSON.parse(read({ max: s.max || 12000, links: s.links, forms: s.forms, buttons: s.buttons }));
-        receipt.push(Object.assign({ step: stepIdx, op, ok: true }, r));
+        const readMax = s.max !== undefined ? s.max : (s.maxText !== undefined ? s.maxText : 12000);
+        const r = JSON.parse(read({ max: readMax, links: s.links, forms: s.forms, buttons: s.buttons }));
+        receipt.push(Object.assign({ step: stepIdx, op }, r));
+        if (!r.ok) {
+          return safeStringify({ ok: false, failedStep: stepIdx, exitCode: 1, receipt });
+        }
       } else if (op === 'snapshot') {
         const r = JSON.parse(snapshot({
-          maxText: s.maxText || 4000,
-          maxRefs: s.maxRefs || 150,
-          interactiveOnly: Boolean(s.interactiveOnly),
+          maxText: s.maxText !== undefined ? s.maxText : (s.max !== undefined ? s.max : 4000),
+          maxRefs: s.maxRefs !== undefined ? s.maxRefs : 150,
+          interactiveOnly: Boolean(s.interactiveOnly || s.interactive),
           diff: Boolean(s.diff),
           compact: Boolean(s.compact),
         }));
@@ -2746,7 +3223,7 @@
           return safeStringify({ ok: false, failedStep: stepIdx, exitCode: (r.blocked || r.ambiguous) ? 4 : 3, receipt });
         }
       } else if (op === 'fill') {
-        const r = JSON.parse(fill(s.values || {}, s._filesData || {}, s.checks || [], Boolean(allowSubmit === true && s.allowSubmit === true)));
+        const r = JSON.parse(fill(s.values !== undefined ? s.values : {}, s._filesData || {}, s.checks !== undefined ? s.checks : [], Boolean(allowSubmit === true && s.allowSubmit === true)));
         receipt.push(Object.assign({ step: stepIdx, op }, r));
         if (!r.ok) {
           return safeStringify({ ok: false, failedStep: stepIdx, exitCode: r.blocked ? 4 : 3, receipt });
@@ -2768,7 +3245,7 @@
           return safeStringify({ ok: false, failedStep: stepIdx, exitCode: r.blocked ? 4 : 3, receipt });
         }
       } else if (op === 'scroll') {
-        const r = JSON.parse(scroll(s.ref || s.target || s.dir || 'down', s.px || 600));
+        const r = JSON.parse(scroll(s.ref || s.target || s.dir || 'down', s.px !== undefined ? s.px : 600));
         receipt.push(Object.assign({ step: stepIdx, op }, r));
         if (!r.ok) {
           return safeStringify({ ok: false, failedStep: stepIdx, exitCode: 3, receipt });
@@ -2807,7 +3284,7 @@
     }
     const re = compileMatcher(query, literalText);
     const qLower = String(query).trim().toLowerCase();
-    const nl = queryAllDeep('button, a, input, textarea, select, summary, [role="button"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="link"], label, [draggable="true"]');
+    const nl = queryAllDeep('button, a, input, textarea, select, summary, [role~="button" i], [role~="tab" i], [role~="menuitem" i], [role~="menuitemcheckbox" i], [role~="menuitemradio" i], [role~="option" i], [role~="link" i], label, [draggable="true"]');
     const exact = [];
     const partial = [];
     for (let i = 0; i < nl.length; i++) {

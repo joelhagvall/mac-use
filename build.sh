@@ -87,22 +87,35 @@ if [[ "${INSTALL:-0}" == "1" ]]; then
   "$BIN_DIR/safari-ctl" daemon stop >/dev/null 2>&1 || true
   "$BIN_DIR/mac-ax-ctl" daemon stop >/dev/null 2>&1 || true
 
-  cp "$DIR/src/safari-runtime.js" "$SHARE_DIR/safari-runtime.js.tmp"
-  mv -f "$SHARE_DIR/safari-runtime.js.tmp" "$SHARE_DIR/safari-runtime.js"
+  install_tmp_files=()
+  cleanup_install_tmps() {
+    for f in "${install_tmp_files[@]:-}"; do
+      [[ -n "$f" ]] && rm -f "$f"
+    done
+  }
+  trap cleanup_install_tmps EXIT
 
-  cp "$DIR/lib/safari_ctl_client.py" "$SHARE_DIR/safari_ctl_client.py.tmp"
-  mv -f "$SHARE_DIR/safari_ctl_client.py.tmp" "$SHARE_DIR/safari_ctl_client.py"
+  atomic_install() {
+    local src="$1" dest_dir="$2" name="$3" mode="${4:-}"
+    local tmp
+    tmp="$(mktemp "$dest_dir/.${name}.tmp.XXXXXX")"
+    install_tmp_files+=("$tmp")
+    cp "$src" "$tmp"
+    if [[ -n "$mode" ]]; then
+      chmod "$mode" "$tmp"
+    fi
+    mv -f "$tmp" "$dest_dir/$name"
+  }
+
+  atomic_install "$DIR/src/safari-runtime.js" "$SHARE_DIR" "safari-runtime.js" "0644"
+  atomic_install "$DIR/lib/safari_ctl_client.py" "$SHARE_DIR" "safari_ctl_client.py" "0644"
 
   for d in safari-ctld mac-ax-ctld; do
-    cp "$BUILD_DIR/$d" "$SHARE_DIR/$d.tmp"
-    chmod +x "$SHARE_DIR/$d.tmp"
-    mv -f "$SHARE_DIR/$d.tmp" "$SHARE_DIR/$d"
+    atomic_install "$BUILD_DIR/$d" "$SHARE_DIR" "$d" "0755"
   done
 
   for bin in safari-ctl mac-ax-ctl chrome-ctl clip-ctl mac-files-ctl mac-notify; do
-    cp "$BUILD_DIR/$bin" "$BIN_DIR/$bin.tmp"
-    chmod +x "$BIN_DIR/$bin.tmp"
-    mv -f "$BIN_DIR/$bin.tmp" "$BIN_DIR/$bin"
+    atomic_install "$BUILD_DIR/$bin" "$BIN_DIR" "$bin" "0755"
   done
 
   echo "Installed mac-use (safari-ctl+safari-ctld, safari_ctl_client.py, chrome-ctl, mac-ax-ctl+mac-ax-ctld, clip-ctl, mac-files-ctl, mac-notify) to $BIN_DIR"

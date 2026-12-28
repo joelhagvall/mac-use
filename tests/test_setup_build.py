@@ -753,7 +753,53 @@ class TestBuildAndSetup(unittest.TestCase):
             "gAEQueue guard must catch off-queue call to non-static/multi-line *Locked helper",
         )
 
-        # 3. Exact byte-budget ratchet on AGENTS.md (fails on growth and on slack so shrinks lower the ceiling)
+        # 3. build.sh INSTALL=1 cleans up temporary files and preserves existing targets if install fails
+        # AFTER mktemp succeeds and BEFORE mv completes (N-F12/G19), using isolated_env so repo build/ is never touched.
+        with tempfile.TemporaryDirectory(prefix="macuse-atomic-fail-") as td:
+            tdp = Path(td)
+            env_fail = isolated_env(tdp)
+            env_fail["INSTALL"] = "1"
+            fake_bin = Path(env_fail["BIN_DIR"])
+            fake_share = Path(env_fail["SHARE_DIR"])
+            fake_bin.mkdir(parents=True, exist_ok=True)
+            fake_share.mkdir(parents=True, exist_ok=True)
+            sentinel = fake_bin / "safari-ctl"
+            sentinel.write_text("KEEP-EXISTING", encoding="utf-8")
+            seen_tmp_log = tdp / "seen_tmp.txt"
+            shim_dir = tdp / "shim"
+            shim_dir.mkdir()
+            mv_shim = shim_dir / "mv"
+            mv_shim.write_text(
+                "#!/bin/sh\n"
+                f'if [ "$3" = "{sentinel}" ]; then\n'
+                f'  printf "%s\\n" "$2" > "{seen_tmp_log}"\n'
+                '  echo "INJECTED_MV_FAILURE" >&2\n'
+                "  exit 42\n"
+                "fi\n"
+                'exec /bin/mv "$@"\n',
+                encoding="utf-8",
+            )
+            mv_shim.chmod(0o755)
+            env_fail["PATH"] = f"{shim_dir}:{env_fail['PATH']}"
+            p_fail = subprocess.run(
+                ["bash", str(REPO / "build.sh")],
+                cwd=REPO,
+                env=env_fail,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(p_fail.returncode, 42, (p_fail.stdout, p_fail.stderr))
+            self.assertIn("INJECTED_MV_FAILURE", p_fail.stderr)
+            self.assertTrue(seen_tmp_log.is_file(), "mv shim was never reached after mktemp")
+            created_tmp = Path(seen_tmp_log.read_text(encoding="utf-8").strip())
+            self.assertTrue(created_tmp.name.startswith(".safari-ctl.tmp."), str(created_tmp))
+            self.assertFalse(created_tmp.exists(), f"cleanup_install_tmps did not remove {created_tmp}")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP-EXISTING")
+            leftover = list(fake_share.glob(".*tmp*")) + list(fake_bin.glob(".*tmp*"))
+            self.assertEqual(leftover, [], f"Leftover temp files after failed INSTALL=1: {leftover}")
+
+        # 4. Exact byte-budget ratchet on AGENTS.md (fails on growth and on slack so shrinks lower the ceiling)
         agents_bytes = (REPO / "AGENTS.md").stat().st_size
         self.assertLessEqual(
             agents_bytes,

@@ -28,15 +28,18 @@ static NSString *validateTagArg(const char *raw) {
     if ([[t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0) {
         fail(@"Tag cannot be empty", 1);
     }
+    if ([t rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location != NSNotFound) {
+        fail(@"Tag cannot contain newline characters", 1);
+    }
     return t;
 }
 
 static NSString *expandPath(const char *raw) {
     NSString *s = utf8Arg(raw, @"Path");
     if (s.length == 0) fail(@"Path cannot be empty", 1);
-    if ([s hasPrefix:@"~"]) return [s stringByExpandingTildeInPath];
-    if ([s hasPrefix:@"/"]) return s;
-    return [[[NSFileManager defaultManager] currentDirectoryPath] stringByAppendingPathComponent:s];
+    NSString *expanded = [s hasPrefix:@"~"] ? [s stringByExpandingTildeInPath] : s;
+    if ([expanded hasPrefix:@"/"]) return expanded;
+    return [[[NSFileManager defaultManager] currentDirectoryPath] stringByAppendingPathComponent:expanded];
 }
 
 static NSArray<NSString *> *readTagsOrFail(NSURL *url) {
@@ -208,9 +211,11 @@ int main(int argc, char **argv) {
                                                errorHandler:nil];
             for (NSURL *item in en) {
                 NSNumber *isReg = nil;
-                [item getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil];
-                if (![isReg boolValue]) continue;
-                NSArray *tags = readTagsOrFail(item);
+                if (![item getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil] || ![isReg boolValue]) continue;
+                id rawTags = nil;
+                NSError *tErr = nil;
+                if (![item getResourceValue:&rawTags forKey:NSURLTagNamesKey error:&tErr]) continue;
+                NSArray *tags = [rawTags isKindOfClass:[NSArray class]] ? rawTags : @[];
                 BOOL has = NO;
                 for (NSString *t in tags) {
                     if ([t.lowercaseString isEqualToString:needle]) { has = YES; break; }

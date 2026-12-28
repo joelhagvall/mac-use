@@ -302,7 +302,22 @@ static int connect_sock(const char *sock_path, int timeout_sec) {
     return fd;
 }
 
+static pid_t g_spawned_daemons[64];
+static int g_spawned_daemon_count = 0;
+
+static void reap_spawned_daemons(void) {
+    int out = 0;
+    for (int i = 0; i < g_spawned_daemon_count; i++) {
+        pid_t p = g_spawned_daemons[i];
+        int st = 0;
+        pid_t r = waitpid(p, &st, WNOHANG);
+        if (r == 0) g_spawned_daemons[out++] = p;
+    }
+    g_spawned_daemon_count = out;
+}
+
 static void spawn_daemon(const char *daemon_path) {
+    reap_spawned_daemons();
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
@@ -315,30 +330,65 @@ static void spawn_daemon(const char *daemon_path) {
 
     char *argv[] = {(char *)daemon_path, (char *)"--daemon", NULL};
     pid_t pid = 0;
-    (void)posix_spawn(&pid, daemon_path, &fa, &attr, argv, environ);
+    int rc = posix_spawn(&pid, daemon_path, &fa, &attr, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
+    if (rc == 0 && pid > 1 && g_spawned_daemon_count < (int)(sizeof(g_spawned_daemons) / sizeof(g_spawned_daemons[0]))) {
+        g_spawned_daemons[g_spawned_daemon_count++] = pid;
+    }
+}
+
+static int str_in_list(const char *s, const char *const *list) {
+    for (int i = 0; list && list[i]; i++) {
+        if (strcmp(s, list[i]) == 0) return 1;
+    }
+    return 0;
 }
 
 static int needs_stdin(int argc, char **argv) {
     if (argc < 2) return 0;
+    static const char *const parallel_valued[] = {"--timeout", NULL};
+    static const char *const eval_valued[] = {"--timeout", "--window", "--tab", NULL};
+    static const char *const batch_valued[] = {
+        "--timeout", "--window", "--tab", "--settle", "--wait-until", "--wait-text",
+        "--max-text", "--max", "--max-refs", NULL
+    };
+    const char *const *valued = NULL;
+    int allow_win_tab = 0;
+    int payload_pos = -1;
     if (strcmp(argv[0], "parallel") == 0) {
-        for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "--timeout") == 0) { i++; continue; }
-            if (strcmp(argv[i], "-") == 0) return 1;
-        }
+        valued = parallel_valued;
+        payload_pos = 0;
+    } else if (strcmp(argv[0], "eval") == 0 || strcmp(argv[0], "js") == 0) {
+        valued = eval_valued;
+        allow_win_tab = 1;
+        payload_pos = 1;
+    } else if (strcmp(argv[0], "batch") == 0) {
+        valued = batch_valued;
+        allow_win_tab = 1;
+        payload_pos = 1;
+    } else {
         return 0;
     }
-    if (argc < 3) return 0;
-    if (strcmp(argv[0], "eval") != 0 && strcmp(argv[0], "js") != 0 && strcmp(argv[0], "batch") != 0) return 0;
+    const char *pos[2] = {NULL, NULL};
+    int npos = 0;
+    int has_win_tab = 0;
+    int after_dd = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--timeout") == 0 || strcmp(argv[i], "--window") == 0 || strcmp(argv[i], "--tab") == 0) {
+        const char *a = argv[i];
+        if (!after_dd && strcmp(a, "--") == 0) { after_dd = 1; continue; }
+        if (!after_dd && str_in_list(a, valued)) {
+            if (allow_win_tab && (strcmp(a, "--window") == 0 || strcmp(a, "--tab") == 0)) has_win_tab = 1;
+            if (i + 1 >= argc) return 0;
             i++;
             continue;
         }
-        if (strcmp(argv[i], "-") == 0) return 1;
+        if (!after_dd && a[0] == '-' && a[1] != '\0') continue;
+        if (npos < 2) pos[npos] = a;
+        npos++;
     }
-    return 0;
+    int slot = (allow_win_tab && has_win_tab) ? 0 : payload_pos;
+    return (slot >= 0 && slot < 2 && pos[slot] != NULL && strcmp(pos[slot], "-") == 0);
 }
 
 static int is_readonly_cmd(int argc, char **argv) {
@@ -515,14 +565,48 @@ static int send_on_fd(int fd, const uint8_t *frame, size_t frame_len,
     return SEND_OK;
 }
 
+static int is_daemon_lock_held(const char *sock_path) {
+    const char *slash = strrchr(sock_path, '/');
+    if (!slash) return 0;
+    size_t dlen = (size_t)(slash - sock_path);
+    char lock_path[PATH_MAX];
+    if (dlen + 13 >= sizeof(lock_path)) return 0;
+    memcpy(lock_path, sock_path, dlen);
+    memcpy(lock_path + dlen, "/daemon.lock", 13);
+    int lfd = open(lock_path, O_RDWR | O_NOFOLLOW);
+    if (lfd < 0) return 0;
+    int held = 0;
+    if (flock(lfd, LOCK_EX | LOCK_NB) == 0) {
+        (void)flock(lfd, LOCK_UN);
+    } else if (errno == EWOULDBLOCK || errno == EAGAIN) {
+        held = 1;
+    }
+    close(lfd);
+    return held;
+}
+
 static int connect_or_start_daemon(const char *sock_path, const char *daemon_path, int auto_start, int timeout_sec) {
     int fd = connect_sock(sock_path, timeout_sec);
     if (fd < 0 && auto_start) {
         spawn_daemon(daemon_path);
-        for (int i = 0; i < 1500; i++) { // up to 3.0s, 2ms poll (exceeds 2.5s daemon lock handoff)
+        // Wait 3.0s normally, or up to 13.5s while a stopping daemon holds daemon.lock, plus a 1.0s handoff grace
+        // after the lock reads free so the replacement daemon (polling every 10ms) has time to acquire it and bind.
+        int saw_lock = 0;
+        int free_since = -1;
+        for (int i = 0; i < 6750; i++) {
             usleep(2000);
             fd = connect_sock(sock_path, timeout_sec);
             if (fd >= 0) break;
+            if (i >= 1400) {
+                if (is_daemon_lock_held(sock_path)) {
+                    saw_lock = 1;
+                    free_since = -1;
+                } else if (i >= 1500) {
+                    if (!saw_lock) break;
+                    if (free_since < 0) free_since = i;
+                    else if (i - free_since >= 500) break;
+                }
+            }
         }
     }
     return fd;
@@ -540,12 +624,13 @@ static int send_request(const char *sock_path, const char *daemon_path, const ui
     return rc;
 }
 
-// M2: Wait until BOTH the listening socket is unreachable AND daemon.lock is released (up to 3.0s).
+// Wait until BOTH the listening socket is unreachable AND daemon.lock is released (up to 15.0s for active OS drain).
 static int wait_daemon_down(const char *runtime_dir, const char *sock_path) {
     char lock_path[PATH_MAX];
     int ln = snprintf(lock_path, sizeof(lock_path), "%s/daemon.lock", runtime_dir);
     int has_lock_path = (ln > 0 && (size_t)ln < sizeof(lock_path));
-    for (int i = 0; i < 1500; i++) { // up to 3.0s at 2ms poll (exceeds 2.0s daemon drain)
+    for (int i = 0; i < 7500; i++) { // up to 15.0s at 2ms poll (exceeds 12.0s OS-tx daemon drain)
+        reap_spawned_daemons();
         int fd = connect_sock(sock_path, 1);
         if (fd >= 0) {
             close(fd);
@@ -562,16 +647,21 @@ static int wait_daemon_down(const char *runtime_dir, const char *sock_path) {
         if (flock(lfd, LOCK_EX | LOCK_NB) == 0) {
             (void)flock(lfd, LOCK_UN);
             close(lfd);
+            reap_spawned_daemons();
             return 0;
         }
         close(lfd);
         usleep(2000);
     }
+    reap_spawned_daemons();
     return -1;
 }
 
+#define MAX_PROTOCOL_ARGS 9999
+
 static uint8_t *build_frame(const char *version, const char *cwd, const char *stdin_buf, size_t stdin_len,
                             int argc, char **argv, size_t *out_len) {
+    if (argc < 0 || argc > MAX_PROTOCOL_ARGS) return NULL;
     uint8_t *buf = NULL;
     size_t len = 0, cap = 0;
     if (append_str(&buf, &len, &cap, version, strlen(version)) != 0 ||
@@ -785,7 +875,7 @@ static int pipe_parse_str_array(const char **p, const char *end, char ***out_arg
             free(argv);
             return -1;
         }
-        if (argc >= 10000) {
+        if (argc >= MAX_PROTOCOL_ARGS) {
             free(s);
             for (int i = 0; i < argc; i++) free(argv[i]);
             free(argv);
@@ -904,24 +994,76 @@ static char *format_offline_status_json(const char *sock_path, int pretty, size_
     return NULL;
 }
 
+typedef struct {
+    char buf[16384];
+    size_t n;
+    int err;
+} PipeOut;
+
+static void pipe_out_flush(PipeOut *po) {
+    if (po->err || po->n == 0) return;
+    if (write_all(STDOUT_FILENO, po->buf, po->n) != 0) po->err = 1;
+    po->n = 0;
+}
+
+static void pipe_out_bytes(PipeOut *po, const char *s, size_t n) {
+    if (po->err || n == 0) return;
+    while (n > 0) {
+        size_t avail = sizeof(po->buf) - po->n;
+        if (avail == 0) {
+            pipe_out_flush(po);
+            if (po->err) return;
+            avail = sizeof(po->buf);
+        }
+        size_t take = n < avail ? n : avail;
+        memcpy(po->buf + po->n, s, take);
+        po->n += take;
+        s += take;
+        n -= take;
+    }
+}
+
+static void pipe_out_json_escaped(PipeOut *po, const char *s, size_t n) {
+    pipe_out_bytes(po, "\"", 1);
+    for (size_t i = 0; i < n && !po->err;) {
+        size_t run = i;
+        while (run < n && (unsigned char)s[run] >= 0x20 && s[run] != '"' && s[run] != '\\') run++;
+        if (run > i) {
+            pipe_out_bytes(po, s + i, run - i);
+            i = run;
+            continue;
+        }
+        unsigned char c = (unsigned char)s[i++];
+        char esc[8];
+        size_t elen = 0;
+        switch (c) {
+            case '"': esc[0] = '\\'; esc[1] = '"'; elen = 2; break;
+            case '\\': esc[0] = '\\'; esc[1] = '\\'; elen = 2; break;
+            case '\n': esc[0] = '\\'; esc[1] = 'n'; elen = 2; break;
+            case '\r': esc[0] = '\\'; esc[1] = 'r'; elen = 2; break;
+            case '\t': esc[0] = '\\'; esc[1] = 't'; elen = 2; break;
+            case '\b': esc[0] = '\\'; esc[1] = 'b'; elen = 2; break;
+            case '\f': esc[0] = '\\'; esc[1] = 'f'; elen = 2; break;
+            default: elen = (size_t)snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c); break;
+        }
+        pipe_out_bytes(po, esc, elen);
+    }
+    pipe_out_bytes(po, "\"", 1);
+}
+
 static void pipe_write_reply(int32_t exit_code, const char *sout, size_t sout_len, const char *serr, size_t serr_len) {
-    char *line = NULL;
-    size_t len = 0, cap = 0;
+    PipeOut po;
+    po.n = 0;
+    po.err = 0;
     char head[64];
     int hn = snprintf(head, sizeof(head), "{\"exit\":%d,\"stdout\":", (int)exit_code);
-    if (hn <= 0 ||
-        pipe_append_bytes(&line, &len, &cap, head, (size_t)hn) != 0 ||
-        pipe_append_json_escaped(&line, &len, &cap, sout ? sout : "", sout_len) != 0 ||
-        pipe_append_bytes(&line, &len, &cap, ",\"stderr\":", 10) != 0 ||
-        pipe_append_json_escaped(&line, &len, &cap, serr ? serr : "", serr_len) != 0 ||
-        pipe_append_bytes(&line, &len, &cap, "}\n", 2) != 0) {
-        free(line);
-        const char *oom = "{\"exit\":2,\"stdout\":\"\",\"stderr\":\"pipe reply allocation failed\"}\n";
-        (void)write_all(STDOUT_FILENO, oom, strlen(oom));
-        return;
-    }
-    (void)write_all(STDOUT_FILENO, line, len);
-    free(line);
+    if (hn <= 0) return;
+    pipe_out_bytes(&po, head, (size_t)hn);
+    pipe_out_json_escaped(&po, sout ? sout : "", sout_len);
+    pipe_out_bytes(&po, ",\"stderr\":", 10);
+    pipe_out_json_escaped(&po, serr ? serr : "", serr_len);
+    pipe_out_bytes(&po, "}\n", 2);
+    pipe_out_flush(&po);
 }
 
 static void pipe_reply_oneshot_help(const char *daemon_path) {
@@ -1114,8 +1256,9 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
             if (pargc >= 2 && strcmp(pargv[0], "daemon") == 0 &&
                 (strcmp(pargv[1], "stop") == 0 || strcmp(pargv[1], "restart") == 0)) {
                 close(sock_fd); sock_fd = -1;
+                reap_spawned_daemons();
             }
-        } else if (sr != SEND_OK && !auto_start) {
+        } else if (sr == SEND_ERR_CONNECT && !auto_start) {
             if (pargc >= 2 && strcmp(pargv[1], "stop") == 0) {
                 const char *stopped = "{\"ok\":true,\"stopped\":false}\n";
                 pipe_write_reply(0, stopped, strlen(stopped), "", 0);
@@ -1140,9 +1283,11 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
         free(out_buf); free(err_buf); free(frame);
         for (int i = 0; i < pargc; i++) free(pargv[i]);
         free(pargv); free(pstdin);
+        reap_spawned_daemons();
     }
     free(line);
     if (sock_fd >= 0) close(sock_fd);
+    reap_spawned_daemons();
     return 0;
 }
 
@@ -1308,7 +1453,7 @@ int main(int argc, char **argv) {
                           &status, &exit_code, &out_buf, &out_len, &err_buf, &err_len);
 
     // Handle daemon status/stop when not running
-    if (sr != SEND_OK && !auto_start) {
+    if (sr == SEND_ERR_CONNECT && !auto_start) {
         if (clean_argc >= 2 && strcmp(clean_argv[1], "stop") == 0) {
             const char *stopped = "{\n  \"ok\" : true,\n  \"stopped\" : false\n}\n";
             (void)write_all(STDOUT_FILENO, stopped, strlen(stopped));

@@ -3142,11 +3142,35 @@ static int cmdClose(const Client *cl, const Args *a) {
     J *tab = resolveTab(cl, target);
     if (!tab) return fail();
     if (!force && jTruthy(jGet(tab, "active"))) { setErr("Refusing to close active tab without --force"); return fail(); }
+    const char *closedId = jText(jGet(tab, "id"));
     Buf path = {0};
-    bufStr(&path, "/json/close/"); bufStr(&path, jText(jGet(tab, "id")));
+    bufStr(&path, "/json/close/"); bufStr(&path, closedId);
     if (!httpJson(cl, "GET", path.p, false)) { free(path.p); return fail(); }
     free(path.p);
-    if (gPipeMode) gLiveDirty = true;
+    // Chrome's /json/close/<id> replies "Target is closing" asynchronously before
+    // /json/list drops the target. Poll briefly so an immediate follow-up `tabs`
+    // call (or pipe command) never sees the closing zombie tab.
+    double waitCap = cl->timeout < 1.0 ? cl->timeout : 1.0;
+    double deadline = now() + waitCap;
+    while (now() < deadline) {
+        double remSec = deadline - now();
+        if (remSec <= 0) break;
+        Client pollCl = {cl->port, remSec < 0.25 ? remSec : 0.25};
+        J *rem = httpJson(&pollCl, "GET", "/json/list", true);
+        if (!rem) { free(gErr); gErr = NULL; break; }
+        bool still = false;
+        if (rem->type == J_ARR) {
+            for (J *t = rem->first; t; t = t->next) {
+                if (!strcmp(jText(jGet(t, "id")), closedId)) { still = true; break; }
+            }
+        }
+        if (!still) break;
+        nap(0.01);
+    }
+    if (gPipeMode) {
+        poolDropByWs(jText(jGet(tab, "wsUrl")));
+        gLiveDirty = true;
+    }
     J *out = jSet(jSet(jNew(J_OBJ), "ok", jBool(true)), "closed", jCopy(jGet(tab, "id")));
     return printJson(jSet(out, "url", jCopy(jGet(tab, "url"))));
 }

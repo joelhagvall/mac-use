@@ -170,7 +170,7 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertIn("INSTALL=1 ./build.sh", setup)
         self.assertIn("INSTALL=1 ./build.sh", readme)
         self.assertIn('export PATH="$HOME/.local/bin:$PATH"', readme)
-        self.assertIn("chrome-ctl open https://example.com --snapshot --compact", readme)
+        self.assertIn("chrome-ctl --port 9223 open https://example.com --wait --snapshot --interactive --compact", readme)
         self.assertNotIn("available from the first stable release", readme)
         self.assertNotIn("available from the first stable release", setup)
         self.assertIn("Settings -> Developer -> Allow JavaScript from Apple Events", setup)
@@ -322,12 +322,15 @@ class TestBuildAndSetup(unittest.TestCase):
             (1.0 - comp["tasks"]["T2_snap_react"]["chrome_ctl_pipe"]["tokens_est"]
              / comp["tasks"]["T2_snap_react"]["chrome_devtools_mcp"]["tokens_est"]) * 100
         ))
+        help_tok = comp["startup_and_schema"]["chrome_ctl_cli"]["help_tokens_est"]
+        mcp_schema_tok = comp["startup_and_schema"]["chrome_devtools_mcp"]["schema_tokens_est"]
         self.assertRegex(hero, rf"(?<![\d.,]){cli_ratio}x faster than Vercel's `agent-browser` CLI-to-CLI on four-tab snapshots\b")
         self.assertRegex(hero, rf"(?<![\d.,]){pipe_t6_ratio}x in persistent `pipe` mode\b")
+        self.assertRegex(hero, rf"(?<![\d.,]){help_tok:,} tokens for `chrome-ctl --help` \(vs {mcp_schema_tok:,} tokens for Chrome DevTools MCP's tool list\)")
         self.assertRegex(hero, rf"(?<![\d.,]){tok_pct}% fewer output tokens than Chrome DevTools MCP on click-and-diff\b")
         self.assertRegex(
             hero,
-            rf"(?<![\d.,]){snap_tok_pct}% fewer on a single React snapshot\*\* \(`--interactive` compact snapshot vs full accessibility tree\)",
+            rf"(?<![\d.,]){snap_tok_pct}% fewer on a single React snapshot \(`--interactive` compact snapshot vs full accessibility tree\)",
         )
 
         def fmt_ms(v: float) -> str:
@@ -399,6 +402,11 @@ class TestBuildAndSetup(unittest.TestCase):
 
         hold_sec = readme.split("## Additional 3-site holdout", 1)[1].split("## Where competitors win", 1)[0]
         hold_hkeys = ["H1_shadow_spa", "H2_hn_live", "H3_pydocs_live"]
+        hold_intro = hold_sec.split("<details>", 1)[0]
+        want_hold_seq = ", ".join(
+            f"`{fmt_ms(hold['tasks'][hk]['chrome_ctl_pipe']['p50_ms'])} ms`" for hk in hold_hkeys
+        )
+        self.assertIn(want_hold_seq, hold_intro)
         for rkey, label in (
             ("chrome_ctl_pipe", "chrome-ctl pipe"), ("chrome_ctl_cli", "chrome-ctl` CLI"),
             ("raw_cdp_same_js", "Raw CDP (`same JS`)"), ("kitsuvo", "Kitsuvo"),

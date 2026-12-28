@@ -2,13 +2,38 @@
 
 Fast native browser and desktop automation for AI agents on macOS.
 
-Written in C, Objective-C, and Swift. Automate your logged-in Safari tabs in the background without stealing focus, drive Chrome directly over Chrome DevTools Protocol (CDP), and control native macOS apps through Accessibility.
+Automate your logged-in Safari tabs in the background without stealing focus, drive Chrome directly over Chrome DevTools Protocol (CDP), and control native macOS apps through Accessibility. Written in C, Objective-C, and Swift with no Node or Python runtime required.
 
-- **460 µs React snapshots**, **680 µs synchronous click-and-diff**, and **four parallel tab snapshots in 890 µs** (Apple M4 Pro, persistent `pipe` mode).
-- **18x faster than Vercel's `agent-browser` CLI-to-CLI on four-tab snapshots** (parallel vs sequential batch), and **87x in persistent `pipe` mode**.
-- **96% fewer output tokens than Chrome DevTools MCP on click-and-diff** (delta vs full snapshot), and **56% fewer on a single React snapshot** (`--interactive` compact snapshot vs full accessibility tree).
+- **Background Safari + built-in safety:** inspect, fill, and click your already logged-in tabs without raising the window or moving the cursor, with built-in guards that block matched form submits, payments, and deletes without `--allow-submit`.
+- **Sub-millisecond Chrome CDP:** 460 µs React snapshots, 680 µs synchronous click-and-diff, and four parallel tab snapshots in 890 µs (Apple M4 Pro, persistent `pipe` mode); 18x faster than Vercel's `agent-browser` CLI-to-CLI on four-tab snapshots (parallel vs sequential batch) and 87x in persistent `pipe` mode.
+- **Built for agent context budgets:** 152 tokens for `chrome-ctl --help` (vs 9,998 tokens for Chrome DevTools MCP's tool list), 96% fewer output tokens than Chrome DevTools MCP on click-and-diff (delta vs full snapshot), and 56% fewer on a single React snapshot (`--interactive` compact snapshot vs full accessibility tree).
 
-Benchmarked against 8 competing tools and 2 raw CDP baselines on the same Mac. Raw results and every case where another tool wins are included below.
+Example session on a sample billing page (after `chrome-ctl launch`):
+
+```console
+$ chrome-ctl open https://app.example.com/billing --wait --snapshot --interactive --compact
+# Billing | https://app.example.com/billing [gen=1 refs=3]
+@e1 search#q "Search invoices"
+@e2 button#filter "Filter"
+@e3 button#pay "Pay $49"
+
+$ chrome-ctl click Billing @e2 --snapshot --interactive --compact --diff
+clicked:Filter
+# DIFF Billing | https://app.example.com/billing [gen=2 +0 ~1 -0]
+~ @e2 button#filter "Filtered (3)"
+
+$ chrome-ctl click Billing @e3
+{
+  "ok": false,
+  "blocked": true,
+  "reason": "SUBMIT_GUARD",
+  "label": "Pay $49"
+}
+$ echo $?
+3
+```
+
+Benchmarked against 8 competing tools and 2 raw CDP baselines on the same Mac. Raw JSON results and every case where another tool wins are included below.
 
 ## What's included
 
@@ -29,15 +54,14 @@ export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ```bash
-# Launch headless Chrome and snapshot a page in one command (no macOS permissions needed):
-chrome-ctl launch --headless
-chrome-ctl open https://example.com --snapshot --compact
-# Stop only if launch returned "alreadyRunning": false (pass --port 9223 to all three commands to isolate from an existing debug browser):
-chrome-ctl stop
+# Headless Chrome on an unused port (no macOS permissions needed):
+chrome-ctl --port 9223 launch --headless
+chrome-ctl --port 9223 open https://example.com --wait --snapshot --interactive --compact
+chrome-ctl --port 9223 stop  # closes the browser listening on port 9223
 
-# Or inspect your logged-in Safari tabs (requires one-time Safari permissions in SETUP.md):
-safari-ctl tabs --tsv
-safari-ctl snapshot active --interactive-only --compact
+# Or inspect your logged-in Safari tabs (one-time permissions in SETUP.md):
+safari-ctl tabs --compact
+safari-ctl snapshot active --interactive --compact
 ```
 
 Or install from source with Homebrew (compiles locally, no Gatekeeper prompts):
@@ -108,7 +132,12 @@ Numbers in parentheses are tool calls per workflow.
 
 ## 1,000-repetition tail-latency stability (`p50` / `p95` / `p99` / `p99.9`)
 
-Run via `tests/bench_tail_1000.py --runs 1000` (1 warmup + 1,000 measured warm runs per cell, **1,000/1,000 OK** across all 27 cells, AC power) so `p95`, `p99`, `p99.9`, and `max` are distinct percentiles. Format: `p50 / p95 / p99 / p99.9 ms`.
+Across 1,000 warm runs per cell (**1,000/1,000 OK** across all 27 cells, AC power), `chrome-ctl pipe` stays sub-millisecond through `p99` on React snapshots (`0.87 ms`) and beats Kitsuvo on sync click-and-diff (`T5b`) by 4.1x at `p50` (`0.68` vs `2.77 ms`), 3.9x at `p99` (`1.32` vs `5.18 ms`), and 21.8x fewer tokens (`40` vs `870`).
+
+<details>
+<summary>Show full 1,000-run table (27 cells, <code>python3 tests/bench_tail_1000.py --runs 1000</code>)</summary>
+
+Format: `p50 / p95 / p99 / p99.9 ms`.
 
 | Task | `chrome-ctl pipe` (C) | Raw CDP (`same JS` / `AX`) | `browser-ai` (Go) | Kitsuvo (`0.2.40`) | Playwright (`1.66.1`) | Puppeteer (`26.3.0`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -119,11 +148,14 @@ Run via `tests/bench_tail_1000.py --runs 1000` (1 warmup + 1,000 measured warm r
 | `T5b` Sync click+diff | **0.68** / **1.03** / **1.32** / **1.78** | 0.95 / 1.48 / 2.55 / 4.60 | - | 2.77 / 3.87 / 5.18 / 7.02 | - | - |
 | `T6` 4 tabs parallel | 0.89 / **1.23** / **1.57** / 3.05 | **0.72** / 1.26 / 2.26 / 3.83 | 2.18 / 2.37 / 2.50 / **2.74** | 10.87 / 15.04 / 16.84 / 19.56 | 4.03 / 5.14 / 6.29 / 12.53 | 8.48 / 9.97 / 11.98 / 15.22 |
 
-Across 1,000 runs, `chrome-ctl pipe` stays sub-millisecond through `p99` on React snapshots (`0.87 ms`). On sync click-and-diff (`T5b`), it beats Kitsuvo by 4.1x at `p50` (`0.68` vs `2.77 ms`), 3.9x at `p99` (`1.32` vs `5.18 ms`), and 21.8x fewer tokens (`40` vs `870`).
+</details>
 
 ## Additional 3-site holdout (50 runs, 10 runners)
 
-Run via `tests/bench_holdout.py --runs 50` (**50/50 OK** across all 10 runners, AC power) on three sites outside the main benchmark: a nested open Shadow DOM + `<dialog>` SaaS app (`H1_shadow_spa`), live Hacker News (`H2_hn_live`), and live Python 3 `json` docs (`H3_pydocs_live`).
+Across three sites outside the main benchmark (nested open Shadow DOM + `<dialog>` SaaS app, live Hacker News, and live Python 3 `json` docs; **50/50 OK** across all 10 runners, AC power), `chrome-ctl pipe` leads on `p50` latency and output tokens on all three (`1.05 ms`, `1.72 ms`, `1.98 ms`; `H3` 95% CIs overlap with Raw CDP `same JS`).
+
+<details>
+<summary>Show 3-site holdout table (10 runners, 95% CI, <code>python3 tests/bench_holdout.py --runs 50</code>)</summary>
 
 | Tool | `H1` Shadow DOM SPA (p50 [95% CI], p99) | `H2` Live Hacker News (p50 [95% CI], p99) | `H3` Live Python docs (p50 [95% CI], p99) |
 | --- | ---: | ---: | ---: |
@@ -140,6 +172,8 @@ Run via `tests/bench_holdout.py --runs 50` (**50/50 OK** across all 10 runners, 
 
 \*`browser-ai` reads only the visible light DOM, skipping nested Shadow DOM in `H1` and below-the-fold footers in `H2`/`H3`. Every other runner checks full-page and Shadow DOM markers.
 
+</details>
+
 ## Where competitors win (individual losses)
 
 Raw JSON for the three tables above lives in [`competitors_100_ac.json`](benchmarks/results/competitors_100_ac.json), [`tail_1000_ac.json`](benchmarks/results/tail_1000_ac.json), and [`holdout_50_ac.json`](benchmarks/results/holdout_50_ac.json). Every warm latency (`p50`/`p95`/`p99`, plus `p99.9` at 1,000 runs) and output-token metric where another runner beats `chrome-ctl pipe`:
@@ -151,7 +185,12 @@ Raw JSON for the three tables above lives in [`competitors_100_ac.json`](benchma
 
 ## 10,000-workflow reliability
 
-Earlier Apple M4 Pro baseline (not re-run in the AC sweep) via `tests/bench_10k_realworld.py --workflows 10000 --workers 6` across 6 parallel headless Chrome workers: **10,000 / 10,000 = 100.00% OK** in 230.37 s (43.4 workflows/s, `chrome-ctl pipe` RSS 3.50-3.62 MB per worker after 1,630-1,836 workflows). Each worker loads the four live public sites once into warm tabs and runs repeated snapshot/read/interaction cycles.
+Earlier Apple M4 Pro baseline (not re-run in the AC sweep) across 6 parallel headless Chrome workers: **10,000 / 10,000 = 100.00% OK** in 230.37 s (43.4 workflows/s, `chrome-ctl pipe` RSS 3.50-3.62 MB per worker after 1,630-1,836 workflows).
+
+<details>
+<summary>Show 10,000-workflow breakdown (8 categories, <code>python3 tests/bench_10k_realworld.py --workflows 10000 --workers 6</code>)</summary>
+
+Each worker loads the four live public sites once into warm tabs and runs repeated snapshot/read/interaction cycles.
 
 | Category | Workflows | OK% | p50 | p95 | p99 | max | p50 tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -164,6 +203,8 @@ Earlier Apple M4 Pro baseline (not re-run in the AC sweep) via `tests/bench_10k_
 | React 19 active 45 ms background polling loop | 1,000 | 100.00% | 29.72 ms | 402.83 ms | 407.89 ms | 416.72 ms | 40 |
 | React 19 4-tab `parallel` form + submit + diff | 1,000 | 100.00% | 73.21 ms | 79.79 ms | 83.09 ms | 94.97 ms | 2,163 |
 | **Overall** | **10,000** | **100.00%** | **111.30 ms** | **185.95 ms** | **399.84 ms** | **416.72 ms** | **196** |
+
+</details>
 
 ## Safari and native macOS speeds
 

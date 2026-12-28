@@ -27,3 +27,4 @@ For `src/chrome-ctl.c` changes, also run the ASan/UBSan command in `.github/work
 - Do not add a Safari extension for speed (per-site permission prompts block page scripts across tabs); pipeline AppleEvents through `aePipeline` instead.
 - Keep `SUBMIT_GUARD_RE` enforced across click/press/batch paths without `--allow-submit`, and `close active` blocked without `--force`.
 - Work on `main`; plain commit messages only (no trailers).
+- Standing delivery: once all applicable verification gates pass (including ASan/UBSan for `src/chrome-ctl.c`), run `INSTALL=1 ./build.sh`, commit current-session changes, and push to `main` without asking; for user-facing fixes or features, also bump patch `VERSION` and push the `vX.Y.Z` tag (ask only for minor/major bumps).

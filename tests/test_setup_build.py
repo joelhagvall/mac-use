@@ -713,7 +713,7 @@ class TestBuildAndSetup(unittest.TestCase):
         )
 
 
-AGENTS_MD_BUDGET_BYTES = 1453
+AGENTS_MD_BUDGET_BYTES = 1781
 
 
 def _strip_c_comments_and_strings(text: str) -> str:

@@ -369,43 +369,39 @@
     // Catch controls clipped completely invisible by collapsed overflow:hidden/clip ancestors across Shadow DOM.
     // Memoize per-ancestor clip status in clipMemo (0 = clean chain to BODY, 1 = some ancestor clips) so large pages
     // check each unique ancestor once instead of O(elements * depth).
-    let anc = flatParentSameDoc(el);
-    const chain = clipMemo ? [] : null;
-    let foundClip = false;
-    let complete = false;
-    for (let d = 0; anc && d < 64; d++, anc = flatParentSameDoc(anc)) {
-      if (clipMemo) {
+    if (clipMemo) {
+      let anc = flatParentSameDoc(el);
+      const chain = [];
+      let foundClip = false;
+      let complete = false;
+      for (let d = 0; anc && d < 64; d++, anc = flatParentSameDoc(anc)) {
         const cached = clipMemo.get(anc);
         if (cached === 0) { complete = true; break; }
         if (cached === 1) { foundClip = true; complete = true; break; }
-      }
-      const atag = (anc.tagName || '').toUpperCase();
-      if (atag === 'BODY' || atag === 'HTML') { complete = true; break; }
-      if (chain) chain.push(anc);
-      if (anc.namespaceURI === 'http://www.w3.org/2000/svg') continue;
-      if ((anc.clientHeight === 0 && anc.scrollHeight > 0) || (anc.clientWidth === 0 && anc.scrollWidth > 0)) {
-        const ast = win.getComputedStyle(anc);
-        if (!ast || ast.display === 'inline' || ast.display === 'contents') continue;
-        const clipY = anc.clientHeight === 0 && anc.scrollHeight > 0 && (ast.overflowY === 'hidden' || ast.overflowY === 'clip');
-        const clipX = anc.clientWidth === 0 && anc.scrollWidth > 0 && (ast.overflowX === 'hidden' || ast.overflowX === 'clip');
-        if (clipY || clipX) {
-          if (!clipMemo) {
-            if (isClippedByAncestor(el, anc, ast, win)) return true;
-          } else {
+        const atag = (anc.tagName || '').toUpperCase();
+        if (atag === 'BODY' || atag === 'HTML') { complete = true; break; }
+        chain.push(anc);
+        if (anc.namespaceURI === 'http://www.w3.org/2000/svg') continue;
+        if ((anc.clientHeight === 0 && anc.scrollHeight > 0) || (anc.clientWidth === 0 && anc.scrollWidth > 0)) {
+          const ast = win.getComputedStyle(anc);
+          if (!ast || ast.display === 'inline' || ast.display === 'contents') continue;
+          const clipY = anc.clientHeight === 0 && anc.scrollHeight > 0 && (ast.overflowY === 'hidden' || ast.overflowY === 'clip');
+          const clipX = anc.clientWidth === 0 && anc.scrollWidth > 0 && (ast.overflowX === 'hidden' || ast.overflowX === 'clip');
+          if (clipY || clipX) {
             foundClip = true;
             complete = true;
             break;
           }
         }
       }
+      if (!anc) complete = true;
+      if (complete) {
+        const val = foundClip ? 1 : 0;
+        for (let i = 0; i < chain.length; i++) clipMemo.set(chain[i], val);
+      }
+      if (!foundClip) return false;
     }
-    if (!anc) complete = true;
-    if (clipMemo && chain && complete) {
-      const val = foundClip ? 1 : 0;
-      for (let i = 0; i < chain.length; i++) clipMemo.set(chain[i], val);
-    }
-    if (!foundClip) return false;
-    // Rare path when a collapsed overflow:hidden|clip ancestor exists: run exact per-element containing-block escape check.
+    // Exact per-element check handling position:fixed/absolute containing-block escapes accurately.
     let cur = flatParentSameDoc(el);
     for (let d = 0; cur && d < 64; d++, cur = flatParentSameDoc(cur)) {
       const ctag = (cur.tagName || '').toUpperCase();
@@ -1517,25 +1513,43 @@
 
   const compactQuote = (s) => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\s+/g, ' ').trim() + '"';
 
-  const compactHref = (href, pageOrigin, pageBase) => {
+  const getAnchorHref = (el) => {
+    if (!el) return '';
+    const href = el.href;
     if (!href) return '';
-    if (typeof href !== 'string') href = typeof href.baseVal === 'string' ? href.baseVal : String(href);
+    if (typeof href === 'string') return href.replace(/[\r\n]+/g, '');
+    if (typeof href.baseVal === 'string') {
+      const raw = href.baseVal.trim();
+      if (!raw) return '';
+      try { return new URL(raw, el.baseURI || location.href).href; } catch (e) { return raw.replace(/[\r\n]+/g, ''); }
+    }
+    return '';
+  };
+
+  const compactHref = (href, pageOrigin, pageBase) => {
     if (!href) return '';
     const c0 = href.charCodeAt(0);
     if ((c0 === 106 || c0 === 74 || c0 <= 32) && /^\s*javascript:/i.test(href)) return '';
-    if (pageOrigin === undefined) {
-      const proto = location.protocol;
-      const orig = location.origin;
-      pageOrigin = ((proto === 'http:' || proto === 'https:') && orig && orig !== 'null') ? orig : '';
-      pageBase = pageOrigin ? (pageOrigin + location.pathname + location.search) : '';
-    }
-    if (pageOrigin && href.startsWith(pageOrigin)) {
-      const next = href.charCodeAt(pageOrigin.length);
-      if (next === 47 || next === 63 || next === 35 || next !== next) {
+    if (pageOrigin) {
+      if (href.startsWith(pageOrigin) && href.charCodeAt(pageOrigin.length) === 47) {
         if (pageBase && href.startsWith(pageBase) && href.charCodeAt(pageBase.length) === 35) {
           return href.slice(pageBase.length);
         }
-        return href.slice(pageOrigin.length) || '/';
+        return href.slice(pageOrigin.length);
+      }
+      const schemeEnd = href.indexOf('://');
+      if (schemeEnd > 0) {
+        const authEnd = href.indexOf('/', schemeEnd + 3);
+        const atIdx = href.indexOf('@', schemeEnd + 3);
+        if (atIdx > 0 && (authEnd < 0 || atIdx < authEnd)) {
+          try {
+            const u = new URL(href);
+            if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin === pageOrigin) {
+              if (u.pathname === location.pathname && u.search === location.search && u.hash) return u.hash;
+              return u.pathname + u.search + u.hash;
+            }
+          } catch (e) {}
+        }
       }
     }
     return href;
@@ -1686,8 +1700,8 @@
         if (!label && isLabelableTag(tagUpper)) deferredLabelRefs.push({ entry, el, root, text });
       }
       if (el.name) entry.name = el.name;
-      if (tag === 'a' && el.href) {
-        const h = typeof el.href === 'string' ? el.href : (typeof el.href.baseVal === 'string' ? el.href.baseVal : '');
+      if (tag === 'a') {
+        const h = getAnchorHref(el);
         if (h) entry.href = h;
       }
       if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
@@ -2040,7 +2054,8 @@
         }
         if (links && links.length < 120 && tag === 'A' && el.hasAttribute('href')) {
           const t = safeSlice(getElText(el), 80);
-          if (t || el.href) links.push({ text: t, href: el.href });
+          const h = getAnchorHref(el);
+          if (t || h) links.push({ text: t, href: h });
         }
         if (buttons && buttons.length < 100) {
           const role = el.getAttribute && el.getAttribute('role');

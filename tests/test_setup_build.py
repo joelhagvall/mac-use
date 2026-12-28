@@ -174,8 +174,17 @@ class TestBuildAndSetup(unittest.TestCase):
         tests_dir = str(REPO / "tests")
         if tests_dir not in sys.path:
             sys.path.insert(0, tests_dir)
-        from _bench_common import pct
+        from _bench_common import pct, portable_bench_path
         from bench_competitors import summarize
+
+        self.assertEqual(portable_bench_path(REPO / "build" / "chrome-ctl"), "build/chrome-ctl")
+        fake_env = Path("/tmp/bench-env-test")
+        self.assertEqual(portable_bench_path(fake_env / "bin" / "tool", fake_env), "$BENCH_ENV_DIR/bin/tool")
+        self.assertEqual(portable_bench_path("/Users/you/custom/Google Chrome", fake_env), "Google Chrome")
+        self.assertEqual(
+            portable_bench_path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", fake_env),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        )
 
         vals = [float(i) for i in range(1, 1001)]
         self.assertEqual(pct(vals, 50), 500.0)

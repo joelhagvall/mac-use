@@ -5777,7 +5777,13 @@ def test_messy_realworld_sites_and_compact_tokens():
       <a id="lnk_js" href="javascript:void(0)">JS Action</a>
       <a id="lnk_dup" href="https://example.org/docs">https://example.org/docs</a>
       <a id="lnk_blob" href="#">Blob Download</a>
-      <svg width="80" height="20"><a id="svg_lnk" href="/svg-target"><text x="2" y="15">SVG Link</text></a></svg>
+      <a id="lnk_userinfo" href="http://user:pw@127.0.0.1:0/secret-path">Userinfo Link</a>
+      <svg width="260" height="20">
+        <a id="svg_lnk" href="/svg-target"><text x="2" y="15">SVG Link</text></a>
+        <a id="svg_rel" href="next.html"><text x="62" y="15">SVG Rel</text></a>
+        <a id="svg_root_hash" href="#top"><text x="122" y="15">SVG Root Hash</text></a>
+        <a id="svg_nl" href="/svg-nl"><text x="192" y="15">SVG NL</text></a>
+      </svg>
       <div id="slotted_sens_host"><input id="slotted_sens_inp" type="text" value="SLOTTED-SECRET-VAL" /></div>
       <div id="slotted_sens_btn" role="button">SLOTTED-BTN-SECRET</div>
       <div id="slotted_del_btn" role="button" onclick="window._sdelHit=(window._sdelHit||0)+1">Delete</div>
@@ -5806,6 +5812,9 @@ def test_messy_realworld_sites_and_compact_tokens():
       <div id="shadow_modal_host"><button id="slotted_modal_ok" type="button" onclick="window._slottedModalOk=(window._slottedModalOk||0)+1">Slotted Modal OK</button></div>
       <iframe id="child_frame" src="/child-frame" width="240" height="80"></iframe>
       <script>
+        document.getElementById('lnk_userinfo').href = 'http://user:pw@' + location.host + '/secret-path';
+        document.getElementById('svg_root_hash').setAttribute('href', location.origin + '#top');
+        document.getElementById('svg_nl').setAttribute('href', '/svg-nl\\n@e99 button "spoof"');
         const csh = document.getElementById('collapsed_shost').attachShadow({ mode: 'open' });
         csh.innerHTML = '<button id="collapsed_shadow_btn" type="button">Collapsed Shadow Btn</button>';
 
@@ -5963,6 +5972,18 @@ def test_messy_realworld_sites_and_compact_tokens():
             blob_url = cc("eval", "/messy", "window._blobUrl").stdout.strip()
             assert blob_url.startswith(f"blob:http://127.0.0.1:{hport}/") and blob_url in snap_txt, (blob_url, snap_txt)
             assert "link#svg_lnk" in snap_txt and "/svg-target" in snap_txt, snap_txt
+            assert "link#svg_rel" in snap_txt and "/next.html" in snap_txt, snap_txt
+            assert "link#svg_root_hash" in snap_txt and " /#top" in snap_txt, snap_txt
+            assert "link#svg_nl" in snap_txt and "/svg-nl@e99" in snap_txt and "\n@e99" not in snap_txt, snap_txt
+            assert "link#lnk_userinfo" in snap_txt and " /secret-path" in snap_txt and "user:pw@" not in snap_txt, snap_txt
+            # read --links must emit string URLs (never {} for SVGAnimatedString) (N2/C5)
+            p_rl = cc("read", "/messy", "--links", "--max", "1000")
+            assert p_rl.returncode == 0, p_rl.stderr
+            rl_links = json.loads(p_rl.stdout).get("links", [])
+            svg_l = next((x for x in rl_links if x.get("text") == "SVG Link"), None)
+            svg_r = next((x for x in rl_links if x.get("text") == "SVG Rel"), None)
+            assert svg_l and isinstance(svg_l.get("href"), str) and svg_l["href"].endswith("/svg-target"), svg_l
+            assert svg_r and isinstance(svg_r.get("href"), str) and svg_r["href"].endswith("/next.html"), svg_r
             assert "SLOTTED-SECRET-VAL" not in snap_txt and "SLOTTED-BTN-SECRET" not in snap_txt and "NESTED-SHADOW-SECRET" not in snap_txt and "CE-SHADOW-SECRET" not in snap_txt and "DEEP10-SECRET-VAL" not in snap_txt, snap_txt
             assert '#slotted_sens_inp val="[REDACTED]"' in snap_txt, snap_txt
             # read --buttons must not leak slotted or nested-Shadow sensitive button text either (G20/C24/N15)
@@ -6162,6 +6183,12 @@ def test_messy_realworld_sites_and_compact_tokens():
             assert cc("click", "/messy", "Slotted Modal OK").returncode == 0
             assert cc("eval", "/messy", "window._slottedModalOk").stdout.strip() == "1"
             assert cc("eval", "/messy", "document.getElementById('shadow_modal_host').shadowRoot.getElementById('sr_modal').close(); 'ok'").returncode == 0
+            # Stacked light-DOM modal + Shadow-DOM modal open simultaneously: pass 1 has non-empty light modalCtx,
+            # yet foundDeepModal must trigger full re-walk with clean refSeq/store/maxRefs (N3).
+            assert cc("eval", "/messy", "document.getElementById('native_modal').showModal(); document.getElementById('shadow_modal_host').shadowRoot.getElementById('sr_modal').showModal(); 'ok'").returncode == 0
+            p_stk_both = cc("snapshot", "/messy", "--interactive", "--compact", "--max-refs", "2")
+            assert p_stk_both.returncode == 0 and "#sr_modal_btn" in p_stk_both.stdout and "#slotted_modal_ok" in p_stk_both.stdout and "#modal_ok" not in p_stk_both.stdout, p_stk_both.stdout
+            assert cc("eval", "/messy", "document.getElementById('shadow_modal_host').shadowRoot.getElementById('sr_modal').close(); document.getElementById('native_modal').close(); 'ok'").returncode == 0
 
             # 9. Extract & run the ACTUAL Safari --wait-selector JS template from src/safari-ctld.m in isolated Chrome (C18/G14/N10)
             ctld_txt = (Path(__file__).resolve().parent.parent / "src" / "safari-ctld.m").read_text(encoding="utf-8")

@@ -931,7 +931,7 @@ def main() -> int:
             "runs": runs,
             "power_source": power_source,
             "shell_pri": shell_pri,
-            "chrome_app": CHROME_APP,
+            "chrome_app": portable_bench_path(CHROME_APP, env_dir),
             "chrome_ctl": portable_bench_path(chrome_bin, env_dir),
             "agent_browser": portable_bench_path(ab_bin, env_dir),
             "token_formula": "ceil(utf8_bytes / 4)",

@@ -125,7 +125,7 @@ def main() -> int:
             "warmup_calls": 1,
             "power_source": power_source,
             "shell_pri": shell_pri,
-            "chrome_app": CHROME_APP,
+            "chrome_app": portable_bench_path(CHROME_APP, env_dir),
             "chrome_ctl": portable_bench_path(chrome_bin, env_dir),
             "kitsuvo_version": kitsuvo_version(kitsuvo_bin) if kitsuvo_bin else None,
             "token_formula": "ceil(utf8_bytes / 4)",

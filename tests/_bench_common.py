@@ -89,7 +89,10 @@ def portable_bench_path(path: str | Path, env_dir: Path | None = None) -> str:
             return "$BENCH_ENV_DIR/" + str(p.relative_to(env_dir.resolve()))
         except ValueError:
             pass
-    return p.name
+    s = str(p)
+    if "/Users/" in s:
+        return p.name
+    return s
 
 
 def bundle_react_app(env_dir: Path, out_path: Path) -> bytes:

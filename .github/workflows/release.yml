@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-formula
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Verify release commit
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Publish GitHub Release and verify Homebrew formula
+    needs: check
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Build deterministic source tarball and compute SHA-256
+        id: archive
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          IS_PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          TARBALL="mac-use-${TAG}.tar.gz"
+          git archive --format=tar.gz --prefix="mac-use-${VERSION}/" "$GITHUB_SHA" -o "$TARBALL"
+          SHA256="$(shasum -a 256 "$TARBALL" | awk '{print $1}')"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Test source-built Homebrew formula against release tarball
+        env:
+          TARBALL: ${{ steps.archive.outputs.tarball }}
+          SHA256: ${{ steps.archive.outputs.sha256 }}
+        run: |
+          TAP_DIR="$(brew --repository)/Library/Taps/local/homebrew-mac-use"
+          mkdir -p "$TAP_DIR/Formula"
+          TAP_FORMULA="$TAP_DIR/Formula/mac-use.rb"
+          python3 - "$PWD/$TARBALL" "$SHA256" "$TAP_FORMULA" <<'PY'
+          import re, sys
+          from pathlib import Path
+          tarball_path, sha, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          p = Path("Formula/mac-use.rb")
+          txt = p.read_text(encoding="utf-8")
+          txt, n1 = re.subn(r'^(\s*url\s+)"[^"]+"', rf'\1"file://{tarball_path}"', txt, count=1, flags=re.M)
+          txt, n2 = re.subn(r'^(\s*sha256\s+)"[^"]+"', rf'\1"{sha}"', txt, count=1, flags=re.M)
+          assert n1 == 1 and n2 == 1, (n1, n2)
+          Path(out_path).write_text(txt, encoding="utf-8")
+          PY
+          ruby -c "$TAP_FORMULA"
+          if brew commands --quiet 2>/dev/null | grep -qx trust; then
+            NONINTERACTIVE=1 brew trust --tap local/mac-use
+          fi
+          NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --build-from-source local/mac-use/mac-use
+          NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 brew test local/mac-use/mac-use
+          NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 brew uninstall mac-use
+          if brew commands --quiet 2>/dev/null | grep -qx untrust; then
+            NONINTERACTIVE=1 brew untrust --tap local/mac-use
+          fi
+          rm -rf "$TAP_DIR"
+
+      - name: Publish GitHub Release with source tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.archive.outputs.tag }}
+          TARBALL: ${{ steps.archive.outputs.tarball }}
+          IS_PRERELEASE: ${{ steps.archive.outputs.is_prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" --clobber
+          elif [[ "$IS_PRERELEASE" == "true" ]]; then
+            gh release create "$TAG" "$TARBALL" --title "$TAG" --prerelease --generate-notes
+          else
+            gh release create "$TAG" "$TARBALL" --title "$TAG" --generate-notes
+          fi
+
+      - name: Update Formula/mac-use.rb on main for latest stable release
+        if: steps.archive.outputs.is_prerelease == 'false'
+        env:
+          TAG: ${{ steps.archive.outputs.tag }}
+          TARBALL: ${{ steps.archive.outputs.tarball }}
+          SHA256: ${{ steps.archive.outputs.sha256 }}
+          REPO: ${{ github.repository }}
+        run: |
+          git fetch origin --tags
+          LATEST_STABLE="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | python3 -c 'import re, sys; tags=[t.strip() for t in sys.stdin if re.fullmatch(r"v\d+\.\d+\.\d+", t.strip())]; print(max(tags, key=lambda t: tuple(int(x) for x in t[1:].split("."))) if tags else "")')"
+          if [[ -n "$LATEST_STABLE" && "$LATEST_STABLE" != "$TAG" ]]; then
+            echo "Skipping Formula update: $TAG is older than latest stable tag $LATEST_STABLE"
+            exit 0
+          fi
+          git checkout main
+          git pull --ff-only origin main
+          python3 - "https://github.com/${REPO}/releases/download/${TAG}/${TARBALL}" "$SHA256" <<'PY'
+          import re, sys
+          from pathlib import Path
+          url, sha = sys.argv[1], sys.argv[2]
+          p = Path("Formula/mac-use.rb")
+          txt = p.read_text(encoding="utf-8")
+          txt, n1 = re.subn(r'^(\s*url\s+)"[^"]+"', rf'\1"{url}"', txt, count=1, flags=re.M)
+          txt, n2 = re.subn(r'^(\s*sha256\s+)"[^"]+"', rf'\1"{sha}"', txt, count=1, flags=re.M)
+          assert n1 == 1 and n2 == 1, (n1, n2)
+          p.write_text(txt, encoding="utf-8")
+          PY
+          ruby -c Formula/mac-use.rb
+          if ! git diff --quiet Formula/mac-use.rb; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Formula/mac-use.rb
+            git commit -m "Update Formula/mac-use.rb for ${TAG}"
+            git push origin main
+          fi

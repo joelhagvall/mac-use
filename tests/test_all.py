@@ -1,0 +1,5231 @@
+#!/usr/bin/env python3
+"""Self-contained E2E, raw-CDP DOM, live AppKit AX, socket protocol, stitcher, and fuzz test suite for mac-use.
+
+Strictly read-only against live Safari tabs (all daemon lifecycle/SIGKILL tests run in isolated
+temp SAFARI_CTL_SOCK_DIR / MAC_AX_CTL_SOCK_DIR directories; all DOM mutations run in headless Chrome CDP).
+"""
+
+from __future__ import annotations
+
+import atexit
+import concurrent.futures
+import json
+import os
+import shutil
+import signal
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BUILD_DIR = REPO_ROOT / "build"
+AX_BIN = os.environ.get("AX_BIN", str(BUILD_DIR / "mac-ax-ctl"))
+SAFARI_BIN = os.environ.get("SAFARI_BIN", str(BUILD_DIR / "safari-ctl"))
+RUNTIME_JS = os.environ.get("SAFARI_CTL_RUNTIME", str(REPO_ROOT / "src" / "safari-runtime.js"))
+CLIP_BIN = os.environ.get("CLIP_BIN", str(BUILD_DIR / "clip-ctl"))
+FILES_BIN = os.environ.get("FILES_BIN", str(BUILD_DIR / "mac-files-ctl"))
+NOTIFY_BIN = os.environ.get("NOTIFY_BIN", str(BUILD_DIR / "mac-notify"))
+CHROME_CTL_BIN = os.environ.get("CHROME_CTL_BIN", str(BUILD_DIR / "chrome-ctl"))
+AX_FIXTURE_SRC = REPO_ROOT / "tests" / "ax-fixture.swift"
+AX_FIXTURE_BIN = BUILD_DIR / "ax-fixture"
+RUN_FOCUS_TESTS = os.environ.get("RUN_FOCUS_TESTS", "") == "1"
+
+# H12: Isolate test daemons in private temp socket directories so live user daemons are never disrupted.
+TEST_SAFARI_SOCK_DIR = tempfile.mkdtemp(prefix="sctl-tsock-")
+TEST_AX_SOCK_DIR = tempfile.mkdtemp(prefix="axctl-tsock-")
+os.chmod(TEST_SAFARI_SOCK_DIR, 0o700)
+os.chmod(TEST_AX_SOCK_DIR, 0o700)
+
+
+def _cleanup_test_daemons():
+    for bin_path, env_key, sock_dir in [
+        (SAFARI_BIN, "SAFARI_CTL_SOCK_DIR", TEST_SAFARI_SOCK_DIR),
+        (AX_BIN, "MAC_AX_CTL_SOCK_DIR", TEST_AX_SOCK_DIR),
+    ]:
+        try:
+            env = dict(os.environ)
+            env[env_key] = sock_dir
+            subprocess.run([bin_path, "daemon", "stop"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            pass
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+atexit.register(_cleanup_test_daemons)
+
+passed = 0
+failed = 0
+known = set()
+
+
+def run(cmd, input_text=None, cwd=None, env=None, timeout=25):
+    full_env = dict(os.environ)
+    full_env["SAFARI_CTL_RUNTIME"] = RUNTIME_JS
+    full_env["SAFARI_CTL_SOCK_DIR"] = TEST_SAFARI_SOCK_DIR
+    full_env["MAC_AX_CTL_SOCK_DIR"] = TEST_AX_SOCK_DIR
+    if env:
+        full_env.update(env)
+    t0 = time.perf_counter()
+    p = subprocess.run(cmd, input=input_text, capture_output=True, text=True, cwd=cwd, env=full_env, timeout=timeout)
+    ms = (time.perf_counter() - t0) * 1000
+    return p, ms
+
+
+CI_ONLY = "--ci" in sys.argv[1:]
+SELECTED_TESTS = [a for a in sys.argv[1:] if a != "--ci"]
+
+
+def _resolve_chrome_bin() -> str | None:
+    """Resolve Google Chrome binary; fail hard when CI=1 so headless CDP tests never silently skip."""
+    p = os.environ.get("CHROME_BIN") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if os.path.exists(p):
+        return p
+    if os.environ.get("CI"):
+        raise RuntimeError(f"Google Chrome not found at {p} (required when CI=1)")
+    return None
+
+
+def test(name, fn, *, ci: bool = False):
+    """Runs fn; --ci selects headless-safe tests, and test names on the command line filter further."""
+    global passed, failed
+    if CI_ONLY and not ci:
+        return
+    known.add(fn.__name__)
+    if SELECTED_TESTS and fn.__name__ not in SELECTED_TESTS:
+        return
+    try:
+        detail = fn()
+        passed += 1
+        suffix = f" ({detail})" if detail else ""
+        print(f"PASS  {name}{suffix}")
+    except Exception as e:
+        failed += 1
+        print(f"FAIL  {name}: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python minimal PNG encoder/decoder (for deterministic stitcher tests)
+# ---------------------------------------------------------------------------
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+
+
+def write_band_png(path: str, width: int, rows_rgb: list[tuple[int, int, int]]) -> None:
+    height = len(rows_rgb)
+    raw = bytearray()
+    for r, g, b in rows_rgb:
+        raw.append(0)  # filter type None
+        raw.extend(bytes([r, g, b, 255]) * width)
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(bytes(raw))) + _png_chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def read_png_rgba_rows(path: str) -> tuple[int, int, list[bytes]]:
+    data = open(path, "rb").read()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    off = 8
+    w = h = 0
+    idat = bytearray()
+    while off < len(data):
+        length = struct.unpack("!I", data[off:off + 4])[0]
+        tag = data[off + 4:off + 8]
+        chunk = data[off + 8:off + 8 + length]
+        off += 12 + length
+        if tag == b"IHDR":
+            w, h, bit_depth, color_type = struct.unpack("!IIBB", chunk[:10])
+            assert bit_depth == 8 and color_type == 6, (bit_depth, color_type)
+        elif tag == b"IDAT":
+            idat.extend(chunk)
+        elif tag == b"IEND":
+            break
+    raw = zlib.decompress(bytes(idat))
+    stride = w * 4
+    rows = []
+    pos = 0
+    prev = bytearray(stride)
+    for _ in range(h):
+        ftype = raw[pos]
+        pos += 1
+        row = bytearray(raw[pos:pos + stride])
+        pos += stride
+        if ftype == 1:
+            for i in range(4, stride):
+                row[i] = (row[i] + row[i - 4]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = row[i - 4] if i >= 4 else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - 4] if i >= 4 else 0
+                b = prev[i]
+                c = prev[i - 4] if i >= 4 else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        rows.append(bytes(row))
+        prev = row
+    return w, h, rows
+
+
+# ---------------------------------------------------------------------------
+# Part 1: mac-ax-ctl (pure-C client + warm Swift AX daemon in isolated socket)
+# ---------------------------------------------------------------------------
+
+def test_ax_daemon_and_doctor():
+    p_stop, _ = run([AX_BIN, "daemon", "stop"])
+    assert p_stop.returncode == 0, p_stop.stderr
+    p1, cold_ms = run([AX_BIN, "doctor"])
+    assert p1.returncode == 0, p1.stderr
+    d = json.loads(p1.stdout)
+    assert d["ok"] is True and d["trusted"] is True and d["backend"] == "swift-ax", d
+
+    p2, warm_ms = run([AX_BIN, "doctor"])
+    assert p2.returncode == 0
+    st = json.loads(run([AX_BIN, "daemon", "status"])[0].stdout)
+    assert st["running"] is True and st["pid"] > 0 and st["backend"] == "swift-ax-daemon", st
+    assert st["socket"].startswith(TEST_AX_SOCK_DIR), st
+    return f"cold {cold_ms:.1f}ms, warm {warm_ms:.1f}ms, pid={st['pid']}"
+
+
+def test_ax_apps():
+    p, ms = run([AX_BIN, "apps"])
+    assert p.returncode == 0, p.stderr
+    apps = json.loads(p.stdout)
+    assert isinstance(apps, list) and len(apps) > 0, apps
+    for a in apps:
+        assert "name" in a and "frontmost" in a and "windows" in a and "pid" in a
+    return f"{len(apps)} apps, {ms:.1f} ms"
+
+
+def test_ax_inspect_safari():
+    p, ms = run([AX_BIN, "inspect", "Safari", "--limit", "25"])
+    assert p.returncode == 0, p.stderr
+    d = json.loads(p.stdout)
+    assert d["ok"] is True and d["app"] == "Safari" and isinstance(d["controls"], list), d
+    assert len(d["controls"]) > 0
+    return f"{len(d['controls'])} controls, {d['scannedNodes']} nodes, {ms:.1f} ms"
+
+
+def test_ax_errors():
+    p1, _ = run([AX_BIN, "inspect", "NoSuchAppEver99999"])
+    assert p1.returncode == 2, (p1.returncode, p1.stderr)
+    e1 = json.loads(p1.stderr)
+    assert e1["ok"] is False
+    p2, _ = run([AX_BIN, "unknown-cmd"])
+    assert p2.returncode == 1
+    p3, _ = run([AX_BIN, "click-xy", "not-a-num", "10"])
+    assert p3.returncode == 1
+    p4, _ = run([AX_BIN, "drag-xy", "1", "2", "3"])
+    assert p4.returncode == 1
+    p5, _ = run([AX_BIN, "type"])
+    assert p5.returncode == 1
+    p6, _ = run([AX_BIN, "--help"])
+    assert p6.returncode == 0 and "click-xy" in p6.stdout and "drag-xy" in p6.stdout and "move-xy" in p6.stdout
+    return "rc=2 missing app, rc=1 bad cmd + CGEvent arg validation + help"
+
+
+def ensure_ax_fixture():
+    if not AX_FIXTURE_BIN.exists() or AX_FIXTURE_BIN.stat().st_mtime < AX_FIXTURE_SRC.stat().st_mtime:
+        BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["swiftc", "-O", "-framework", "AppKit", str(AX_FIXTURE_SRC), "-o", str(AX_FIXTURE_BIN)],
+            check=True,
+        )
+
+
+def test_ax_live_fixture():
+    ensure_ax_fixture()
+    with tempfile.TemporaryDirectory(prefix="ax-test-") as td:
+        journal = os.path.join(td, "journal.json")
+        pid_file = journal + ".pid"
+        proc = subprocess.Popen([str(AX_FIXTURE_BIN), journal], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.time() + 5.0
+            while not os.path.exists(pid_file) and time.time() < deadline:
+                time.sleep(0.05)
+            assert os.path.exists(pid_file), "AX fixture did not start"
+            pid = open(pid_file).read().strip()
+            time.sleep(0.2)
+
+            p, ms_insp = run([AX_BIN, "inspect", f"pid:{pid}", "--all-panes"])
+            assert p.returncode == 0, p.stderr
+            insp = json.loads(p.stdout)
+            assert insp["window"] == "AX Test Fixture", insp
+            assert len(insp["controls"]) >= 6, insp
+
+            for field_id, val in [("subject", "Nordic åäö"), ("amount", "25"), ("extra", "12")]:
+                p, _ = run([AX_BIN, "set", f"pid:{pid}", "--id", field_id, val, "--all-panes"])
+                assert p.returncode == 0, p.stderr
+                r = json.loads(p.stdout)
+                assert r["ok"] is True and r["verified"] is True and r["value"] == val, r
+
+            # M15: --no-verify must report verified=False (never True)
+            p_nv, _ = run([AX_BIN, "set", f"pid:{pid}", "--id", "extra", "12", "--no-verify", "--all-panes"])
+            assert p_nv.returncode == 0, p_nv.stderr
+            assert json.loads(p_nv.stdout)["verified"] is False
+
+            p_amb, _ = run([AX_BIN, "click", f"pid:{pid}", "^Ta", "--strict", "--no-activate", "--all-panes"])
+            assert p_amb.returncode == 4, (p_amb.returncode, p_amb.stdout, p_amb.stderr)
+
+            p_clk, ms_clk = run([AX_BIN, "click", f"pid:{pid}", "^Quote$", "--strict", "--no-activate", "--all-panes"])
+            assert p_clk.returncode == 0, p_clk.stderr
+            clk = json.loads(p_clk.stdout)
+            assert clk["ok"] is True and "Quote" in clk["matched"], clk
+
+            p_get, ms_get = run([AX_BIN, "get", f"pid:{pid}", "--id", "output", "--field", "AXValue", "--all-panes"])
+            assert p_get.returncode == 0, p_get.stderr
+            got = json.loads(p_get.stdout)
+            assert got["value"] == "Nordic åäö quote 300", got
+
+            j = json.loads(open(journal).read())
+            assert j["result"] == "Nordic åäö quote 300" and j["events"] == "1", j
+
+            p_miss, _ = run([AX_BIN, "click", f"pid:{pid}", "NonExistentBtn999", "--no-activate", "--all-panes"])
+            assert p_miss.returncode == 3
+
+            return f"inspect {ms_insp:.0f}ms, click {ms_clk:.0f}ms, get {ms_get:.0f}ms, --no-verify=false, events=1"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def test_ax_onscreen_rows_and_click_inspect():
+    """inspect skips off-screen table rows and never walks a node twice."""
+    ensure_ax_fixture()
+    with tempfile.TemporaryDirectory(prefix="ax-table-") as td:
+        journal = os.path.join(td, "j.json")
+        proc = subprocess.Popen([str(AX_FIXTURE_BIN), journal], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            def wait_for(path):
+                dl = time.time() + 5.0
+                while not os.path.exists(path) and time.time() < dl:
+                    time.sleep(0.03)
+                assert os.path.exists(path), path
+            wait_for(journal + ".pid")
+            app = "pid:" + Path(journal + ".pid").read_text().strip()
+            Path(journal + ".cmd").write_text("open-table")
+            wait_for(journal + ".ack")
+            time.sleep(0.2)
+            win = ["--window", "AX Table"]
+
+            def inspect(*flags):
+                p, ms = run([AX_BIN, "inspect", app, *win, *flags])
+                assert p.returncode == 0, p.stderr
+                return json.loads(p.stdout), ms
+
+            fast, fast_ms = inspect()
+            assert any(c["id"] == "sidebar-btn" for c in fast["controls"]), fast
+            assert fast["offscreenRows"] > 400 and fast["truncated"] is True, fast
+            assert fast["scannedNodes"] < 200, fast["scannedNodes"]
+
+            full, full_ms = inspect("--all-rows")
+            assert full["offscreenRows"] == 0 and full["scannedNodes"] > 600, full["scannedNodes"]
+            single, _ = inspect("--all-rows", "--all-panes")
+            assert full["scannedNodes"] == single["scannedNodes"], (
+                f"nodes walked twice: {full['scannedNodes']} vs {single['scannedNodes']}")
+
+            # Completeness: --all-rows still reaches every row
+            all_roles, _ = inspect("--all-rows", "--all-roles", "--limit", "4000")
+            assert sum(c["role"] == "AXRow" for c in all_roles["controls"]) == 600
+
+            # click --inspect returns the fresh window state with a usable stateId
+            p_clk, clk_ms = run([AX_BIN, "click", app, "--id", "quote", "--window", "AX Test Fixture", "--no-activate", "--inspect"])
+            assert p_clk.returncode == 0, p_clk.stderr
+            obs = json.loads(p_clk.stdout)["observation"]
+            assert obs["settled"] is True and obs["stateId"], obs
+            assert {"quote", "subject"} <= {c["id"] for c in obs["controls"]}, obs
+            # The observation postdates the click: its stateId is accepted, a pre-click one would be stale (rc=5)
+            p_set, _ = run([AX_BIN, "set", app, "--id", "subject", "chained", "--state-id", obs["stateId"]])
+            assert p_set.returncode == 0, p_set.stderr
+
+            # A click in a background window is observed there, not in the front window (the table)
+            front, _ = run([AX_BIN, "inspect", app])
+            assert json.loads(front.stdout)["window"] == "AX Table Window", front.stdout
+            state = json.loads(run([AX_BIN, "inspect", app, "--window", "AX Test Fixture"])[0].stdout)["stateId"]
+            for target in (["--state-id", state], ["--window", "AX Test Fixture"]):
+                p_bg, _ = run([AX_BIN, "click", app, "--id", "quote", *target, "--no-activate", "--inspect"])
+                assert p_bg.returncode == 0, p_bg.stderr
+                bg = json.loads(p_bg.stdout)
+                assert bg["observation"]["window"] == "AX Test Fixture", bg
+                assert bg["totalMs"] >= bg["clickMs"] + bg["observation"]["ms"], bg
+
+            # By default lookups keep document order and prove uniqueness over every row, also those out of view
+            def get(*flags):
+                p, ms = run([AX_BIN, "get", app, *flags, "--field", "AXIdentifier", *win])
+                return p.returncode, json.loads(p.stdout or p.stderr).get("value"), ms
+            assert get("^(row-590|Sidebar)$")[:2] == (0, "row-590")
+            assert get("row-59", "--strict")[0] == 4
+            # --visible searches only what is on screen, also for the uniqueness check of --id
+            rc, val, vis_ms = get("--id", "sidebar-btn", "--visible")
+            assert (rc, val) == (0, "sidebar-btn") and vis_ms < full_ms / 2, (rc, val, vis_ms, full_ms)
+            assert get("^(row-590|Sidebar)$", "--visible")[:2] == (0, "sidebar-btn")
+            assert get("--id", "row-590", "--visible")[0] == 3
+            p_dup, _ = run([AX_BIN, "click", app, "row-", "--role", "AXStaticText", "--strict", "--visible", "--no-activate", *win])
+            assert p_dup.returncode == 4 and "Ambiguous" in p_dup.stderr, p_dup
+            # Short lists too, which inspect walks whole
+            def command(name):
+                os.remove(journal + ".ack")
+                Path(journal + ".cmd").write_text(name)
+                wait_for(journal + ".ack")
+                time.sleep(0.2)
+            command("shrink-table")
+            assert get("--id", "row-29")[:2] == (0, "row-29")
+            assert get("--id", "row-29", "--visible")[0] == 3
+            assert get("--id", "row-1", "--visible")[:2] == (0, "row-1")
+            # An app that says no row is visible is believed
+            command("hide-rows")
+            assert get("--id", "row-1")[:2] == (0, "row-1")
+            assert get("--id", "row-1", "--visible")[0] == 3
+            return f"{fast['scannedNodes']} vs {full['scannedNodes']} nodes, {fast_ms:.0f} vs {full_ms:.0f} ms, click+inspect {clk_ms:.0f} ms"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def _get_cursor_pos():
+    import ctypes
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    class CGPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+    cg.CGEventCreate.argtypes = [ctypes.c_void_p]
+    cg.CGEventCreate.restype = ctypes.c_void_p
+    cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+    cg.CGEventGetLocation.restype = CGPoint
+    cg.CFRelease.argtypes = [ctypes.c_void_p]
+    ev = cg.CGEventCreate(None)
+    if not ev:
+        return None
+    try:
+        pt = cg.CGEventGetLocation(ev)
+        return (pt.x, pt.y)
+    finally:
+        cg.CFRelease(ev)
+
+
+def test_ax_state_bound_mutations():
+    ensure_ax_fixture()
+    # Save current frontmost app PID and cursor position so brief focus/move subtests restore cleanly.
+    prev_apps = json.loads(run([AX_BIN, "apps"])[0].stdout)
+    prev_front_pid = next((a["pid"] for a in prev_apps if a.get("frontmost")), None)
+    prev_cursor = _get_cursor_pos()
+
+    with tempfile.TemporaryDirectory(prefix="ax-state-") as td:
+        def start_fixture(tag):
+            j = os.path.join(td, f"{tag}.json")
+            pf = j + ".pid"
+            cf = j + ".cmd"
+            af = j + ".ack"
+            p = subprocess.Popen([str(AX_FIXTURE_BIN), j], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            dl = time.time() + 5.0
+            while not os.path.exists(pf) and time.time() < dl:
+                time.sleep(0.03)
+            assert os.path.exists(pf), f"AX fixture {tag} did not start"
+            pid_s = open(pf).read().strip()
+            time.sleep(0.12)
+            return p, pid_s, j, cf, af
+
+        def send_cmd(cf, af, cmd_name):
+            if os.path.exists(af):
+                os.remove(af)
+            with open(cf, "w", encoding="utf-8") as f:
+                f.write(cmd_name)
+            dl = time.time() + 3.0
+            while not os.path.exists(af) and time.time() < dl:
+                time.sleep(0.015)
+            assert os.path.exists(af), f"Fixture did not ack '{cmd_name}'"
+            time.sleep(0.04)
+
+        proc1, pid1, journal1, cmd1, ack1 = start_fixture("fix1")
+        proc2 = None
+        try:
+            # 1. Inspect mints stateId, frontmostPid, windowBounds; chained state-bound set -> set -> click succeeds
+            p_i, _ = run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes"])
+            assert p_i.returncode == 0, p_i.stderr
+            insp = json.loads(p_i.stdout)
+            s1 = insp.get("stateId", "")
+            assert s1.startswith("st_"), insp
+            assert isinstance(insp.get("frontmostPid"), int) and insp["frontmostPid"] > 0, insp
+            wb = insp.get("windowBounds")
+            assert isinstance(wb, list) and len(wb) == 4 and wb[2] > 0 and wb[3] > 0, insp
+
+            p_s1, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "Bound", "--all-panes", "--state-id", s1])
+            assert p_s1.returncode == 0, p_s1.stderr
+            r_s1 = json.loads(p_s1.stdout)
+            s2 = r_s1.get("stateId", "")
+            assert s2.startswith("st_") and s2 != s1, r_s1
+
+            # Reusing s1 after mutation MUST fail with state_stale_epoch (rc=5)
+            p_stale, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "amount", "9", "--all-panes", "--state-id", s1])
+            assert p_stale.returncode == 5, (p_stale.returncode, p_stale.stderr)
+            assert json.loads(p_stale.stderr).get("errorCode") == "state_stale_epoch", p_stale.stderr
+
+            # Chain with s2 -> s3 -> click Quote with s4
+            p_s2, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "amount", "7", "--all-panes", "--state-id", s2])
+            assert p_s2.returncode == 0, p_s2.stderr
+            s3 = json.loads(p_s2.stdout)["stateId"]
+            p_s3, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "extra", "6", "--all-panes", "--state-id", s3])
+            assert p_s3.returncode == 0, p_s3.stderr
+            s4 = json.loads(p_s3.stdout)["stateId"]
+            p_clk, _ = run([AX_BIN, "click", f"pid:{pid1}", "^Quote$", "--strict", "--no-activate", "--all-panes", "--state-id", s4])
+            assert p_clk.returncode == 0, p_clk.stderr
+            clk_r = json.loads(p_clk.stdout)
+            assert clk_r["stateId"].startswith("st_") and clk_r["stateId"] != s4, clk_r
+            assert json.loads(open(journal1).read())["result"] == "Bound quote 42"
+
+            # 1b. Failed/partial AXSet (verification mismatch or AXError on read-only output) STILL invalidates stateId!
+            s_part = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes"])[0].stdout)["stateId"]
+            p_ro, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "output", "ShouldFail", "--all-panes", "--state-id", s_part])
+            assert p_ro.returncode == 3, (p_ro.returncode, p_ro.stdout, p_ro.stderr)
+            p_ro_reuse, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "AfterFail", "--all-panes", "--state-id", s_part])
+            assert p_ro_reuse.returncode == 5 and json.loads(p_ro_reuse.stderr)["errorCode"] == "state_stale_epoch", p_ro_reuse.stderr
+
+            # 2. Concurrent race: 4 parallel mutations sharing one fresh stateId -> EXACTLY 1 succeeds, 3 fail state_stale_epoch
+            s_race = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes"])[0].stdout)["stateId"]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [
+                    ex.submit(run, [AX_BIN, "set", f"pid:{pid1}", "--id", "subject", f"Race{k}", "--all-panes", "--state-id", s_race])
+                    for k in range(4)
+                ]
+                race_res = [f.result()[0] for f in futs]
+            oks = [r for r in race_res if r.returncode == 0]
+            stales = [r for r in race_res if r.returncode == 5 and json.loads(r.stderr).get("errorCode") == "state_stale_epoch"]
+            assert len(oks) == 1 and len(stales) == 3, [(r.returncode, r.stderr) for r in race_res]
+
+            # 3. Unknown stateId, --no-daemon, target PID mismatch (using 2nd fixture, zero Safari touches!), window filter mismatch
+            p_unk, _ = run([AX_BIN, "click-xy", "10", "10", "--dry-run", "--state-id", "st_0000000000000000_999"])
+            assert p_unk.returncode == 5 and json.loads(p_unk.stderr)["errorCode"] == "state_not_found", p_unk.stderr
+
+            p_nd, _ = run([AX_BIN, "--no-daemon", "click-xy", "10", "10", "--dry-run", "--state-id", s4])
+            assert p_nd.returncode == 5 and json.loads(p_nd.stderr)["errorCode"] == "state_unavailable", p_nd.stderr
+
+            proc2, pid2, _, cmd2, ack2 = start_fixture("fix2")
+            s_mm = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes"])[0].stdout)["stateId"]
+            p_wrong_app, _ = run([AX_BIN, "click", f"pid:{pid2}", "^Quote$", "--no-activate", "--all-panes", "--state-id", s_mm])
+            assert p_wrong_app.returncode == 5 and json.loads(p_wrong_app.stderr)["errorCode"] == "state_target_mismatch", p_wrong_app.stderr
+            p_wrong_win, _ = run([AX_BIN, "click", f"pid:{pid1}", "^Quote$", "--no-activate", "--window", "NoSuchWindow", "--state-id", s_mm])
+            assert p_wrong_win.returncode == 5 and json.loads(p_wrong_win.stderr)["errorCode"] == "state_target_mismatch", p_wrong_win.stderr
+
+            # 4. C1/G1 physical target guards:
+            # 4a. Background fixture rejected for type & hotkey (does not hold keyboard focus!)
+            p_bg_ty, _ = run([AX_BIN, "type", "hello", "--dry-run", "--state-id", s_mm])
+            assert p_bg_ty.returncode == 5 and json.loads(p_bg_ty.stderr)["errorCode"] == "state_target_mismatch", p_bg_ty.stderr
+            p_bg_hk, _ = run([AX_BIN, "hotkey", "cmd+a", "--dry-run", "--state-id", s_mm])
+            assert p_bg_hk.returncode == 5 and json.loads(p_bg_hk.stderr)["errorCode"] == "state_target_mismatch", p_bg_hk.stderr
+
+            # 4b. Pointer outside observed window bounds rejected (state_target_mismatch)
+            p_oob, _ = run([AX_BIN, "click-xy", "5", "5", "--dry-run", "--state-id", s_mm])
+            assert p_oob.returncode == 5 and json.loads(p_oob.stderr)["errorCode"] == "state_target_mismatch", p_oob.stderr
+            p_oob_drag, _ = run([AX_BIN, "drag-xy", "5", "5", "50", "50", "--dry-run", "--state-id", s_mm])
+            assert p_oob_drag.returncode == 5 and json.loads(p_oob_drag.stderr)["errorCode"] == "state_target_mismatch", p_oob_drag.stderr
+
+            # 4c. Float fix1 above other windows -> in-bounds unoccluded pointer passes (incl. drag p1->p2);
+            #     G14: in-bounds p1 + out-of-bounds p2 fails; C1/G1: same-PID overlapping window AND cross-PID window both fail!
+            send_cmd(cmd1, ack1, "float")
+            insp_fl = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--window", "AX Test Fixture", "--all-panes"])[0].stdout)
+            s_fl = insp_fl["stateId"]
+            bx, by, bw, bh = insp_fl["windowBounds"]
+            cx, cy = str(bx + bw // 2), str(by + bh // 2)
+            p_hit_ok, _ = run([AX_BIN, "click-xy", cx, cy, "--dry-run", "--state-id", s_fl])
+            assert p_hit_ok.returncode == 0, p_hit_ok.stderr
+            p_mv_ok, _ = run([AX_BIN, "move-xy", cx, cy, "--dry-run", "--state-id", s_fl])
+            assert p_mv_ok.returncode == 0, p_mv_ok.stderr
+            p_dr_ok, _ = run([AX_BIN, "drag-xy", cx, cy, str(bx + bw // 2 + 10), str(by + bh // 2 + 10), "--steps", "2", "--dry-run", "--state-id", s_fl])
+            assert p_dr_ok.returncode == 0, p_dr_ok.stderr
+
+            # G14: Valid start point p1 inside window, invalid destination p2 outside window -> state_target_mismatch
+            p_dr_bad_p2, _ = run([AX_BIN, "drag-xy", cx, cy, "5", "5", "--steps", "2", "--dry-run", "--state-id", s_fl])
+            assert p_dr_bad_p2.returncode == 5 and json.loads(p_dr_bad_p2.stderr)["errorCode"] == "state_target_mismatch", p_dr_bad_p2.stderr
+
+            # C1/G1: Overlapping window in the SAME process (same PID, different AXWindow!) -> state_target_mismatch
+            send_cmd(cmd1, ack1, "open-overlay")
+            p_same_pid_occl, _ = run([AX_BIN, "click-xy", cx, cy, "--dry-run", "--state-id", s_fl])
+            assert p_same_pid_occl.returncode == 5 and json.loads(p_same_pid_occl.stderr)["errorCode"] == "state_target_mismatch", p_same_pid_occl.stderr
+            send_cmd(cmd1, ack1, "close-overlay")
+
+            # Cross-PID occlusion (fix2 floating on top of fix1) -> state_target_mismatch
+            send_cmd(cmd2, ack2, "float")
+            p_occl, _ = run([AX_BIN, "click-xy", cx, cy, "--dry-run", "--state-id", s_fl])
+            assert p_occl.returncode == 5 and json.loads(p_occl.stderr)["errorCode"] == "state_target_mismatch", p_occl.stderr
+
+            # C14/G5 live check: unbound live move-xy over overlapping fix2+fix1 bumps BOTH epochs (no overlay masking)
+            if RUN_FOCUS_TESTS:
+                s_fix2_fl = json.loads(run([AX_BIN, "inspect", f"pid:{pid2}", "--all-panes"])[0].stdout)["stateId"]
+                p_live_mv, _ = run([AX_BIN, "move-xy", cx, cy])
+                assert p_live_mv.returncode == 0, p_live_mv.stderr
+                p_f1_stale, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "Stale", "--all-panes", "--state-id", s_fl])
+                assert p_f1_stale.returncode == 5 and json.loads(p_f1_stale.stderr)["errorCode"] == "state_stale_epoch", p_f1_stale.stderr
+                p_f2_stale, _ = run([AX_BIN, "set", f"pid:{pid2}", "--id", "subject", "Stale", "--all-panes", "--state-id", s_fix2_fl])
+                assert p_f2_stale.returncode == 5 and json.loads(p_f2_stale.stderr)["errorCode"] == "state_stale_epoch", p_f2_stale.stderr
+
+            send_cmd(cmd2, ack2, "unfloat")
+            send_cmd(cmd1, ack1, "unfloat")
+
+            # Refresh s_fl after unfloat / live move-xy
+            s_fl = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--window", "AX Test Fixture", "--all-panes"])[0].stdout)["stateId"]
+
+            # G8 + G3: While a slow AXSet holds ONLY pidLock (~370ms, NOT osInputLock):
+            #   - inspect overlapping the active mutation omits stateId (G3)
+            #   - queued physical command with --timeout 0.05 times out on pidLock before deadline (G8)
+            full_env = dict(os.environ, MAC_AX_CTL_SOCK_DIR=TEST_AX_SOCK_DIR)
+            proc_pidlock = subprocess.Popen(
+                [AX_BIN, "set", f"pid:{pid1}", "--id", "output", "HoldPidLock", "--all-panes"],
+                env=full_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            time.sleep(0.05)
+            p_ov_insp, _ = run([AX_BIN, "inspect", f"pid:{pid1}", "--limit", "1", "--all-panes"])
+            assert p_ov_insp.returncode == 0 and "stateId" not in json.loads(p_ov_insp.stdout), p_ov_insp.stdout
+            p_pid_to, pid_to_ms = run([AX_BIN, "click-xy", cx, cy, "--timeout", "0.05", "--dry-run", "--state-id", s_fl])
+            proc_pidlock.communicate(timeout=5)
+            assert p_pid_to.returncode == 2 and json.loads(p_pid_to.stderr)["errorCode"] == "input_timeout" and pid_to_ms < 250.0, (p_pid_to.stderr, pid_to_ms)
+
+            # 4d. Real focus tests (G11 + C1 + C4 + G15): opt-in via RUN_FOCUS_TESTS=1 to avoid stealing focus during interactive work
+            if RUN_FOCUS_TESTS:
+                # Activate fix2 FIRST so fix1 is unfocused; inspect fix1 -> default click (WITHOUT --no-activate) activates fix1 & chains cleanly!
+                send_cmd(cmd1, ack1, "activate")
+                time.sleep(0.08)
+                send_cmd(cmd2, ack2, "activate")
+                time.sleep(0.1)
+                insp_unfoc = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes"])[0].stdout)
+                assert insp_unfoc["frontmostPid"] == int(pid2), insp_unfoc
+                s_unfoc = insp_unfoc["stateId"]
+                p_def_clk, _ = run([AX_BIN, "click", f"pid:{pid1}", "^Quote$", "--strict", "--all-panes", "--state-id", s_unfoc])
+                assert p_def_clk.returncode == 0, p_def_clk.stderr
+                s_after_def = json.loads(p_def_clk.stdout)["stateId"]
+                assert isinstance(s_after_def, str) and s_after_def.startswith("st_"), p_def_clk.stdout
+                p_chain_set, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "Chained", "--all-panes", "--state-id", s_after_def])
+                assert p_chain_set.returncode == 0, p_chain_set.stderr
+                s_foc = json.loads(p_chain_set.stdout)["stateId"]
+
+                # Focused fix1 passes type & hotkey dry-run, AND live daemon discovers newly-regular fix1 in `apps` & by name!
+                live_apps = json.loads(run([AX_BIN, "apps"])[0].stdout)
+                assert any(a["pid"] == int(pid1) and a["frontmost"] is True for a in live_apps), live_apps
+                p_by_name, _ = run([AX_BIN, "inspect", "ax-fixture", "--limit", "5", "--all-panes"])
+                assert p_by_name.returncode == 0 and json.loads(p_by_name.stdout)["ok"] is True, p_by_name.stderr
+
+                p_foc_ty, _ = run([AX_BIN, "type", "ok", "--dry-run", "--state-id", s_foc])
+                assert p_foc_ty.returncode == 0, p_foc_ty.stderr
+                p_foc_hk, _ = run([AX_BIN, "hotkey", "cmd+a", "--dry-run", "--state-id", s_foc])
+                assert p_foc_hk.returncode == 0, p_foc_hk.stderr
+
+                # Switch focus to fix2 -> old s_foc MUST fail with state_focus_changed!
+                send_cmd(cmd2, ack2, "activate")
+                time.sleep(0.1)
+                p_foc_chg, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "Wrong", "--all-panes", "--state-id", s_foc])
+                assert p_foc_chg.returncode == 5 and json.loads(p_foc_chg.stderr)["errorCode"] == "state_focus_changed", p_foc_chg.stderr
+
+            # Terminate fix2 now that multi-fixture focus/occlusion checks are done
+            proc2.terminate()
+            proc2.wait(timeout=3)
+            proc2 = None
+
+            # 5. TTL expiration -> state_expired
+            p_ttl, _ = run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes", "--state-ttl", "0.12"])
+            assert p_ttl.returncode == 0, p_ttl.stderr
+            s_ttl = json.loads(p_ttl.stdout)["stateId"]
+            time.sleep(0.18)
+            p_exp, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "Late", "--all-panes", "--state-id", s_ttl])
+            assert p_exp.returncode == 5 and json.loads(p_exp.stderr)["errorCode"] == "state_expired", p_exp.stderr
+
+            # 6. External window mutations (zero epoch bump!) caught by live native preflight:
+            # 6a. Window title changed -> state_window_changed
+            s_ren = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes"])[0].stdout)["stateId"]
+            send_cmd(cmd1, ack1, "rename")
+            p_ren, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "X", "--all-panes", "--state-id", s_ren])
+            assert p_ren.returncode == 5 and json.loads(p_ren.stderr)["errorCode"] == "state_window_changed", p_ren.stderr
+            send_cmd(cmd1, ack1, "restore-title")
+
+            # 6b. Window moved -> state_window_moved
+            s_mov = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes"])[0].stdout)["stateId"]
+            send_cmd(cmd1, ack1, "move")
+            p_mov, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "X", "--all-panes", "--state-id", s_mov])
+            assert p_mov.returncode == 5 and json.loads(p_mov.stderr)["errorCode"] == "state_window_moved", p_mov.stderr
+
+            # 6c. Window minimized -> state_window_changed (G11)
+            s_min = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes"])[0].stdout)["stateId"]
+            send_cmd(cmd1, ack1, "minimize")
+            time.sleep(0.15)
+            p_min, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "X", "--all-panes", "--state-id", s_min])
+            assert p_min.returncode == 5 and json.loads(p_min.stderr)["errorCode"] == "state_window_changed", p_min.stderr
+            send_cmd(cmd1, ack1, "deminiaturize")
+            time.sleep(0.15)
+
+            # 7. Bounded store eviction (>128 states evicts oldest while keeping newest valid)
+            first_evict_id = None
+            last_evict_id = None
+            for _ in range(132):
+                r_ev = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--limit", "1", "--all-panes"])[0].stdout)
+                if first_evict_id is None:
+                    first_evict_id = r_ev["stateId"]
+                last_evict_id = r_ev["stateId"]
+            st_ev = json.loads(run([AX_BIN, "daemon", "status"])[0].stdout)
+            assert st_ev["states"] <= 128, st_ev
+            p_ev_old, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "Old", "--all-panes", "--state-id", first_evict_id])
+            assert p_ev_old.returncode == 5 and json.loads(p_ev_old.stderr)["errorCode"] == "state_not_found", p_ev_old.stderr
+            p_ev_new, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "New", "--all-panes", "--state-id", last_evict_id])
+            assert p_ev_new.returncode == 0, p_ev_new.stderr
+            s_after_ev = json.loads(p_ev_new.stdout)["stateId"]
+
+            # 6d. Window closed -> state_window_gone
+            send_cmd(cmd1, ack1, "close")
+            p_gone, _ = run([AX_BIN, "set", f"pid:{pid1}", "--id", "subject", "Gone", "--all-panes", "--state-id", s_after_ev])
+            assert p_gone.returncode == 5 and json.loads(p_gone.stderr)["errorCode"] == "state_window_gone", p_gone.stderr
+
+            # 6e. Process exited -> state_stale_process (via physical command that resolves target solely from stateId)
+            proc1.terminate()
+            proc1.wait(timeout=3)
+            p_dead, _ = run([AX_BIN, "click-xy", "10", "10", "--dry-run", "--state-id", s_after_ev])
+            assert p_dead.returncode == 5 and json.loads(p_dead.stderr)["errorCode"] == "state_stale_process", p_dead.stderr
+
+            # 8. Daemon restart invalidates previous stateIds (using fresh fixture, zero Safari touches!)
+            proc3, pid3, _, _, _ = start_fixture("fix3")
+            try:
+                s_pre = json.loads(run([AX_BIN, "inspect", f"pid:{pid3}", "--limit", "5", "--all-panes"])[0].stdout)["stateId"]
+                p_rst, _ = run([AX_BIN, "daemon", "restart"])
+                assert p_rst.returncode == 0, p_rst.stderr
+                p_post, _ = run([AX_BIN, "set", f"pid:{pid3}", "--id", "subject", "AfterRestart", "--all-panes", "--state-id", s_pre])
+                assert p_post.returncode == 5 and json.loads(p_post.stderr)["errorCode"] == "state_not_found", p_post.stderr
+            finally:
+                proc3.terminate()
+                proc3.wait(timeout=3)
+
+            focus_note = "focus+move" if RUN_FOCUS_TESTS else "focus/move skipped (RUN_FOCUS_TESTS=1)"
+            return f"chain+partial-bump+race(1/4)+{focus_note}+occl+oob+ttl+rename+move+minimize+close+exit+eviction+restart ok"
+        finally:
+            for p in (proc1, proc2):
+                if p is not None and p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+            if RUN_FOCUS_TESTS:
+                if prev_cursor is not None:
+                    run([AX_BIN, "move-xy", f"{prev_cursor[0]:.1f}", f"{prev_cursor[1]:.1f}"])
+                if prev_front_pid:
+                    subprocess.run(
+                        ["osascript", "-e", f'tell application "System Events" to set frontmost of first process whose unix id is {prev_front_pid} to true'],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3
+                    )
+
+
+def test_ax_input_cleanup_and_hotkeys():
+    # 1. Normal dry-run ordering: hotkey + click-xy + drag-xy + type (including `--` escape)
+    p_hk, _ = run([AX_BIN, "hotkey", "cmd+shift+k", "--dry-run"])
+    assert p_hk.returncode == 0, p_hk.stderr
+    d_hk = json.loads(p_hk.stdout)
+    assert d_hk["events"] == [
+        "modifier_down:cmd", "modifier_down:shift", "key_down:k", "key_up:k", "modifier_up:shift", "modifier_up:cmd"
+    ], d_hk
+    assert d_hk["cleanup"]["unwound"] == 0, d_hk
+
+    p_clk, _ = run([AX_BIN, "click-xy", "100", "200", "--modifiers", "alt,ctrl", "--dry-run"])
+    assert p_clk.returncode == 0, p_clk.stderr
+    d_clk = json.loads(p_clk.stdout)
+    assert d_clk["events"][:2] == ["modifier_down:alt", "modifier_down:ctrl"], d_clk
+    assert d_clk["events"][-2:] == ["modifier_up:ctrl", "modifier_up:alt"], d_clk
+    assert d_clk["cleanup"]["unwound"] == 0
+
+    p_dash, _ = run([AX_BIN, "type", "--dry-run", "--", "--literal"])
+    assert p_dash.returncode == 0 and len(json.loads(p_dash.stdout)["events"]) == 9, p_dash.stderr
+
+    # 2. Timeout unwind mid-drag (within 60-step cap): mouseUp FIRST, then modifiers in reverse acquisition order (shift -> cmd)
+    p_to, _ = run([AX_BIN, "drag-xy", "10", "20", "500", "500", "--steps", "60", "--modifiers", "cmd,shift", "--timeout", "0.06", "--dry-run"])
+    assert p_to.returncode == 2, (p_to.returncode, p_to.stderr)
+    e_to = json.loads(p_to.stderr)
+    assert e_to["errorCode"] == "input_timeout", e_to
+    assert e_to["cleanup"]["unwound"] == 3, e_to
+    assert e_to["cleanup"]["order"] == ["mouse_up:left", "modifier_up:shift", "modifier_up:cmd"], e_to
+    assert e_to["events"][-2:] == ["modifier_up:shift", "modifier_up:cmd"] and e_to["events"][-3].startswith("mouse_up:left@"), e_to
+
+    # 3. Timeout unwind mid-hotkey: keyUp FIRST, then modifiers in reverse acquisition order (alt -> cmd)
+    p_hk_to, _ = run([AX_BIN, "hotkey", "cmd+alt+k", "--hold-ms", "1500", "--timeout", "0.06", "--dry-run"])
+    assert p_hk_to.returncode == 2, (p_hk_to.returncode, p_hk_to.stderr)
+    e_hk_to = json.loads(p_hk_to.stderr)
+    assert e_hk_to["errorCode"] == "input_timeout", e_hk_to
+    assert e_hk_to["cleanup"]["order"] == ["key_up:k", "modifier_up:alt", "modifier_up:cmd"], e_hk_to
+
+    # 4. Timeout mid-type stops early
+    p_ty_to, _ = run([AX_BIN, "type", "abcdefghijklmnopqrstuvwxyz0123456789", "--timeout", "0.04", "--dry-run"])
+    assert p_ty_to.returncode == 2, (p_ty_to.returncode, p_ty_to.stderr)
+    e_ty_to = json.loads(p_ty_to.stderr)
+    assert e_ty_to["errorCode"] == "input_timeout" and len(e_ty_to["events"]) < 36, e_ty_to
+
+    # 4b. G8: Queued physical input times out BEFORE acquiring OS lock (never executes late!)
+    full_env = dict(os.environ, MAC_AX_CTL_SOCK_DIR=TEST_AX_SOCK_DIR)
+    proc_holder = subprocess.Popen(
+        [AX_BIN, "hotkey", "cmd+k", "--hold-ms", "300", "--timeout", "5", "--dry-run"],
+        env=full_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    time.sleep(0.05)
+    p_queued, q_ms = run([AX_BIN, "click-xy", "10", "20", "--timeout", "0.05", "--dry-run"])
+    proc_holder.communicate(timeout=5)
+    assert p_queued.returncode == 2, (p_queued.returncode, p_queued.stderr)
+    e_q = json.loads(p_queued.stderr)
+    assert e_q["errorCode"] == "input_timeout" and e_q["cleanup"]["unwound"] == 0 and q_ms < 250.0, (e_q, q_ms)
+
+    # 5. Client SIGKILL mid-drag: daemon detects socket EOF and unwinds held mouse+modifiers
+    st_before = json.loads(run([AX_BIN, "daemon", "status"])[0].stdout)
+    before_cleanups = st_before.get("inputCleanups", 0)
+    proc_cli = subprocess.Popen(
+        [AX_BIN, "drag-xy", "10", "20", "500", "500", "--steps", "60", "--modifiers", "cmd,shift", "--timeout", "10", "--dry-run"],
+        env=full_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    time.sleep(0.08)
+    os.kill(proc_cli.pid, signal.SIGKILL)
+    proc_cli.wait(timeout=3)
+    dl = time.time() + 2.0
+    st_after = None
+    while time.time() < dl:
+        st_after = json.loads(run([AX_BIN, "daemon", "status"])[0].stdout)
+        if st_after.get("inputCleanups", 0) > before_cleanups:
+            break
+        time.sleep(0.02)
+    assert st_after and st_after.get("inputCleanups", 0) > before_cleanups, st_after
+    lc = st_after.get("lastCleanup", {})
+    assert lc.get("reason") == "client_disconnected", lc
+    assert lc.get("order") == ["mouse_up:left", "modifier_up:shift", "modifier_up:cmd"], lc
+
+    # 6. Oneshot SIGTERM mid-hotkey: catches signal, unwinds key + reverse modifiers before exiting
+    proc_one = subprocess.Popen(
+        [AX_BIN, "--no-daemon", "hotkey", "ctrl+shift+a", "--hold-ms", "2000", "--timeout", "10", "--dry-run"],
+        env=full_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    time.sleep(0.15)
+    proc_one.send_signal(signal.SIGTERM)
+    _, err_one = proc_one.communicate(timeout=3)
+    assert proc_one.returncode == 130, (proc_one.returncode, err_one)
+    e_one = json.loads(err_one)
+    assert e_one["errorCode"] == "input_signal", e_one
+    assert e_one["cleanup"]["order"] == ["key_up:a", "modifier_up:shift", "modifier_up:ctrl"], e_one
+
+    # 7. Isolated daemon SIGTERM mid-drag: aborts cleanly, unwinds held inputs, removes bridge.sock
+    with tempfile.TemporaryDirectory(prefix="ax-sigterm-") as iso_dir:
+        os.chmod(iso_dir, 0o700)
+        iso_env = dict(os.environ, MAC_AX_CTL_SOCK_DIR=iso_dir)
+        p_warm = subprocess.run([AX_BIN, "doctor"], env=iso_env, capture_output=True, text=True, timeout=10)
+        assert p_warm.returncode == 0, p_warm.stderr
+        d_pid = json.loads(subprocess.run([AX_BIN, "daemon", "status"], env=iso_env, capture_output=True, text=True, timeout=5).stdout)["pid"]
+        proc_drag = subprocess.Popen(
+            [AX_BIN, "drag-xy", "10", "20", "500", "500", "--steps", "60", "--modifiers", "cmd,shift", "--timeout", "10", "--dry-run"],
+            env=iso_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        time.sleep(0.16)
+        os.kill(d_pid, signal.SIGTERM)
+        _, err_drag = proc_drag.communicate(timeout=5)
+        assert proc_drag.returncode == 2, (proc_drag.returncode, err_drag)
+        e_drag = json.loads(err_drag)
+        assert e_drag["errorCode"] == "input_daemon_shutdown", e_drag
+        assert e_drag["cleanup"]["order"] == ["mouse_up:left", "modifier_up:shift", "modifier_up:cmd"], e_drag
+        time.sleep(0.05)
+        assert not os.path.exists(os.path.join(iso_dir, "bridge.sock")), "Daemon SIGTERM left stale bridge.sock"
+
+    # 8. Parser fuzz / validation edge cases (including G12 huge coord overflow check)
+    bad_cmds = [
+        [AX_BIN, "hotkey"],
+        [AX_BIN, "hotkey", "cmd"],
+        [AX_BIN, "hotkey", "cmd+"],
+        [AX_BIN, "hotkey", "+a"],
+        [AX_BIN, "hotkey", "cmd+boguskey"],
+        [AX_BIN, "hotkey", "bogusmod+a"],
+        [AX_BIN, "click-xy", "10", "20", "--modifiers", "bogus"],
+        [AX_BIN, "click-xy", "10", "20", "--modifiers"],
+        [AX_BIN, "click-xy", "10", "20", "--timeout", "0"],
+        [AX_BIN, "click-xy", "10", "20", "--timeout", "999"],
+        [AX_BIN, "click-xy", "10", "20", "--state-id"],
+        [AX_BIN, "move-xy", "1e30", "0", "--dry-run"],
+        [AX_BIN, "click-xy", "-1e30", "0", "--dry-run"],
+        [AX_BIN, "drag-xy", "1", "2", "1e30", "4", "--dry-run"],
+        [AX_BIN, "inspect", "pid:1", "--state-ttl", "0"],
+        [AX_BIN, "inspect", "pid:1", "--state-ttl", "999"],
+        [AX_BIN, "drag-xy", "1", "2", "3", "4", "--unknown-flag"],
+    ]
+    for bc in bad_cmds:
+        p_b, _ = run(bc)
+        assert p_b.returncode == 1, (bc, p_b.returncode, p_b.stderr)
+
+    return "hotkey+timeout(drag/hotkey/type/lock-queue)+client-SIGKILL+oneshot-SIGTERM+daemon-SIGTERM+17x-fuzz ok"
+
+
+# ---------------------------------------------------------------------------
+# Part 2: safari-ctl v3.1 strictly read-only live Safari tests (zero mutation!)
+# ---------------------------------------------------------------------------
+
+def test_safari_daemon_lifecycle_and_caches():
+    p_stop, _ = run([SAFARI_BIN, "daemon", "stop"])
+    assert p_stop.returncode == 0, p_stop.stderr
+    p_st0, _ = run([SAFARI_BIN, "daemon", "status"])
+    assert json.loads(p_st0.stdout)["running"] is False
+
+    p_tabs, cold_ms = run([SAFARI_BIN, "tabs"], cwd="/tmp")
+    assert p_tabs.returncode == 0, p_tabs.stderr
+    tabs = json.loads(p_tabs.stdout)
+    assert isinstance(tabs, list) and len(tabs) >= 1
+    assert all("title" in t and "url" in t for t in tabs)
+
+    p_tsv, _ = run([SAFARI_BIN, "tabs", "--tsv"])
+    assert p_tsv.returncode == 0, p_tsv.stderr
+    tsv_lines = [ln for ln in p_tsv.stdout.splitlines() if ln.strip()]
+    assert len(tsv_lines) == len(tabs) and len(tsv_lines[0].split("\t")) >= 4, tsv_lines[:2]
+
+    p_urls, urls_ms = run([SAFARI_BIN, "tabs", "--urls", "--tsv"])
+    assert p_urls.returncode == 0, p_urls.stderr
+    url_lines = [ln for ln in p_urls.stdout.splitlines() if ln.strip()]
+    assert len(url_lines) == len(tabs)
+
+    p_st1, _ = run([SAFARI_BIN, "daemon", "status"])
+    st1 = json.loads(p_st1.stdout)
+    assert st1["running"] is True and st1["backend"] == "native-ae" and st1["pid"] > 0, st1
+    assert st1["socket"].startswith(TEST_SAFARI_SOCK_DIR), st1
+
+    p_eval, warm_ms = run([SAFARI_BIN, "eval", "active", "document.readyState"])
+    assert p_eval.returncode == 0 and p_eval.stdout == "complete\n", (p_eval.stdout, p_eval.stderr)
+
+    # Verify speculative 1-AE tab cache: after `tabs`, gKnownTabs already hits on the VERY FIRST needle eval (0 pURL AEs!)
+    first_host = tabs[0]["url"].split("/")[2] if "://" in tabs[0]["url"] else ""
+    if first_host:
+        p_c1, _ = run([SAFARI_BIN, "eval", first_host, "document.readyState"])
+        p_c2, cache_ms = run([SAFARI_BIN, "eval", first_host, "document.readyState"])
+        assert p_c1.returncode == 0 and p_c2.returncode == 0
+        st_c = json.loads(run([SAFARI_BIN, "daemon", "status"])[0].stdout)
+        assert st_c["tabCacheHits"] >= 2 and st_c["tabCacheMisses"] == 0, st_c
+        # M7: 'use strict' must remain strict on cached eval!
+        p_strict, _ = run([SAFARI_BIN, "eval", first_host, "'use strict'; (function(){ return this === undefined; })()"])
+        assert p_strict.returncode == 0 and p_strict.stdout.strip() == "true", (p_strict.stdout, p_strict.stderr)
+    else:
+        cache_ms = warm_ms
+
+    p_rst, _ = run([SAFARI_BIN, "daemon", "restart"])
+    assert p_rst.returncode == 0, p_rst.stderr
+    st2 = json.loads(p_rst.stdout)
+    assert st2["running"] is True and st2["pid"] != st1["pid"]
+
+    # After fresh restart (cold cache, no prior `tabs`), verify miss -> hit transition AND 1-AE cold runtime boot
+    if first_host:
+        p_m1, _ = run([SAFARI_BIN, "eval", first_host, "document.readyState"])
+        p_m2, _ = run([SAFARI_BIN, "eval", first_host, "document.readyState"])
+        assert p_m1.returncode == 0 and p_m2.returncode == 0
+        st_m = json.loads(run([SAFARI_BIN, "daemon", "status"])[0].stdout)
+        assert st_m["tabCacheMisses"] >= 1 and st_m["tabCacheHits"] >= 1, st_m
+    return f"cold {cold_ms:.0f}ms, warm {warm_ms:.1f}ms, cached-tab {cache_ms:.1f}ms, tabs --urls {urls_ms:.1f}ms, knownTabs+strict-eval ok"
+
+
+def test_safari_cooperative_nonblocking():
+    def run_slow_wait():
+        return run([SAFARI_BIN, "wait", "active", "false", "--timeout", "0.6"])
+
+    def run_fast_eval(i):
+        time.sleep(0.06)
+        return run([SAFARI_BIN, "eval", "active", f"'fast-{i}'"])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        fut_slow = ex.submit(run_slow_wait)
+        futs_fast = [ex.submit(run_fast_eval, i) for i in range(4)]
+        fast_results = [f.result() for f in futs_fast]
+        slow_p, slow_ms = fut_slow.result()
+
+    assert slow_p.returncode == 2, (slow_p.returncode, slow_p.stderr)
+    fast_times = []
+    for i, (p, ms) in enumerate(fast_results):
+        assert p.returncode == 0 and p.stdout.strip() == f"fast-{i}", (p.returncode, p.stdout, p.stderr)
+        fast_times.append(ms)
+    assert max(fast_times) < 250.0, f"Fast eval blocked behind wait: {fast_times}"
+    return f"wait {slow_ms:.0f}ms, 4x fast max {max(fast_times):.1f}ms (zero 500ms AE stalls)"
+
+
+def test_safari_daemon_crash_recovery():
+    p0, _ = run([SAFARI_BIN, "tabs", "--urls"])
+    assert p0.returncode == 0
+    st0 = json.loads(run([SAFARI_BIN, "daemon", "status"])[0].stdout)
+    old_pid = st0["pid"]
+    # H8: Explicit runtime checks (never stripped by `python3 -O`) before SIGKILL!
+    if old_pid <= 0 or not st0.get("socket", "").startswith(TEST_SAFARI_SOCK_DIR):
+        raise RuntimeError(f"Refusing to SIGKILL non-isolated daemon: {st0}")
+    ps_out = subprocess.check_output(["ps", "-p", str(old_pid), "-o", "comm="], text=True).strip()
+    if not ps_out.endswith("safari-ctld"):
+        raise RuntimeError(f"Refusing to SIGKILL unexpected process {old_pid}: {ps_out}")
+
+    os.kill(old_pid, signal.SIGKILL)
+    time.sleep(0.03)
+
+    p1, ms1 = run([SAFARI_BIN, "tabs", "--urls"])
+    assert p1.returncode == 0, p1.stderr
+    st1 = json.loads(run([SAFARI_BIN, "daemon", "status"])[0].stdout)
+    assert st1["running"] is True and st1["pid"] != old_pid and st1["pid"] > 0
+
+    # M2: Verify daemon restart while an in-flight wait request is active drains cleanly and returns a new PID
+    pid_before_restart = st1["pid"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        f_wait = ex.submit(run, [SAFARI_BIN, "wait", "active", "false", "--timeout", "0.35"])
+        time.sleep(0.05)
+        f_rst = ex.submit(run, [SAFARI_BIN, "daemon", "restart"])
+        p_rst, rst_ms = f_rst.result()
+        p_wt, _ = f_wait.result()
+    assert p_rst.returncode == 0, (p_rst.returncode, p_rst.stdout, p_rst.stderr)
+    st2 = json.loads(p_rst.stdout)
+    assert st2.get("running") is True and st2["pid"] != pid_before_restart and st2["pid"] > 0, st2
+    assert p_wt.returncode == 2, (p_wt.returncode, p_wt.stderr)
+    return f"isolated {old_pid}->{pid_before_restart} crash-recovered ({ms1:.0f}ms), restart-under-load ->{st2['pid']} ({rst_ms:.0f}ms)"
+
+
+def test_client_no_replay_and_protocol_fuzz():
+    # H1 + H8: Lost reply after sending mutating request MUST NOT replay or exec_oneshot!
+    # Use a copied client + stub sibling daemon that writes a marker if oneshot is ever invoked,
+    # guaranteeing this test can NEVER touch real Safari even on a future regression.
+    with tempfile.TemporaryDirectory(prefix="sctl-mock-") as td:
+        os.chmod(td, 0o700)
+        sock_dir = os.path.join(td, "sock")
+        os.makedirs(sock_dir, mode=0o700)
+        bin_dir = os.path.join(td, "bin")
+        os.makedirs(bin_dir, mode=0o700)
+        mock_ctl = os.path.join(bin_dir, "safari-ctl")
+        stub_daemon = os.path.join(bin_dir, "safari-ctld")
+        fallback_marker = os.path.join(td, "ONESHOT_FALLBACK_CALLED")
+        shutil.copy2(SAFARI_BIN, mock_ctl)
+        with open(stub_daemon, "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/sh\ntouch '{fallback_marker}'\nexit 99\n")
+        os.chmod(stub_daemon, 0o755)
+
+        sock_path = os.path.join(sock_dir, "bridge.sock")
+        received = []
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(4)
+        srv.settimeout(3.0)
+
+        def accept_and_drop():
+            try:
+                conn, _ = srv.accept()
+                conn.settimeout(1.0)
+                try:
+                    data = conn.recv(4096)
+                    received.append(len(data))
+                except Exception:
+                    pass
+                conn.close()  # drop connection without sending reply!
+            except Exception:
+                pass
+
+        t = threading.Thread(target=accept_and_drop, daemon=True)
+        t.start()
+        p_mut, _ = run([mock_ctl, "click", "active", "Save"], env={"SAFARI_CTL_SOCK_DIR": sock_dir})
+        t.join(timeout=3.0)
+        srv.close()
+        assert not os.path.exists(fallback_marker), "H1 regression: client fell back to oneshot daemon!"
+        assert p_mut.returncode == 2, (p_mut.returncode, p_mut.stdout, p_mut.stderr)
+        err_obj = json.loads(p_mut.stderr)
+        assert err_obj["ok"] is False and "refusing to replay" in err_obj["error"].lower(), err_obj
+        assert len(received) == 1, f"Expected exactly 1 delivery, got {len(received)}"
+
+    # M2 + H4: Adversarial / malformed / invalid-UTF8 binary frames must never crash either daemon
+    for name, sock_dir, ctl, start_cmd in [
+        ("safari-ctld", TEST_SAFARI_SOCK_DIR, SAFARI_BIN, "--version"),
+        ("mac-ax-ctld", TEST_AX_SOCK_DIR, AX_BIN, "doctor"),
+    ]:
+        run([ctl, start_cmd])  # `daemon status` never starts a daemon
+        st0 = json.loads(run([ctl, "daemon", "status"])[0].stdout)
+        pid0 = st0["pid"]
+        sock_path = os.path.join(sock_dir, "bridge.sock")
+        payloads = [
+            b"",
+            b"\x00\x01",
+            struct.pack("!I", 0),
+            struct.pack("!I", 100 * 1024 * 1024),
+            struct.pack("!II", 4, 999999),
+            struct.pack("!I", 16) + struct.pack("!IIII", 0, 0, 0, 999999),
+            # Invalid UTF-8 bytes in version string (must be rejected, not coerced to "")
+            struct.pack("!I", 20) + struct.pack("!I", 4) + b"\xff\xfe\xfd\xfc" + struct.pack("!III", 0, 0, 0),
+            # Valid frame + 2 trailing garbage bytes (off != frameLen)
+            struct.pack("!I", 18) + struct.pack("!IIII", 0, 0, 0, 0) + b"XX",
+        ]
+        for pl in payloads:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(2.0)
+            s.connect(sock_path)
+            if pl:
+                s.sendall(pl)
+            try:
+                s.shutdown(socket.SHUT_WR)
+            except OSError as exc:
+                import errno as _errno
+                if exc.errno != _errno.ENOTCONN:
+                    raise
+            try:
+                s.recv(64)
+            except Exception:
+                pass
+            s.close()
+        st1 = json.loads(run([ctl, "daemon", "status"])[0].stdout)
+        assert st1["running"] is True and st1["pid"] == pid0, (name, pid0, st1)
+    return "H1 lost-reply non-replay verified (count=1, rc=2) + 8x malformed frames survived by both daemons"
+
+
+def test_safari_unicode_stdin_and_relfile():
+    expr = "'åäöÅÄÖ 🚀 café'"
+    p, ms = run([SAFARI_BIN, "eval", "active", "-"], input_text=expr)
+    assert p.returncode == 0, p.stderr
+    assert p.stdout == "åäöÅÄÖ 🚀 café\n", repr(p.stdout)
+
+    # Also verify stdin preserved in --no-daemon oneshot mode
+    p_nd, _ = run([SAFARI_BIN, "--no-daemon", "eval", "active", "-"], input_text="'oneshot-stdin-ok'")
+    assert p_nd.returncode == 0 and p_nd.stdout == "oneshot-stdin-ok\n", (p_nd.stdout, p_nd.stderr)
+
+    with tempfile.TemporaryDirectory(prefix="sctl-cwd-") as td:
+        with open(os.path.join(td, "snippet.js"), "w", encoding="utf-8") as f:
+            f.write("'rel-ok-äö'")
+        p2, ms2 = run([SAFARI_BIN, "eval", "active", "@snippet.js"], cwd=td)
+        assert p2.returncode == 0, p2.stderr
+        assert p2.stdout == "rel-ok-äö\n", repr(p2.stdout)
+    return f"stdin+unicode {ms:.1f}ms, oneshot stdin ok, @relfile {ms2:.1f}ms"
+
+
+def test_safari_snapshot_read_and_read_all():
+    # Follow-up reads after a click are pinned to a concrete tab (nothing matches, so nothing is clicked)
+    p_pin, _ = run([SAFARI_BIN, "click", "active", ":not(*)", "--css", "--snapshot"])
+    pin = json.loads(p_pin.stdout or p_pin.stderr)
+    assert p_pin.returncode == 3 and pin["error"] == "NOT_FOUND" and pin["window"] == 1 and pin["tab"] >= 1, p_pin
+
+    ps, ms_s = run([SAFARI_BIN, "snapshot", "active", "--max-text", "300", "--max-refs", "50"])
+    assert ps.returncode == 0, ps.stderr
+    snap = json.loads(ps.stdout)
+    for k in ("ok", "url", "title", "readyState", "snapshotGen", "refCount", "refs", "window", "tab", "text"):
+        assert k in snap, f"snapshot missing {k}"
+    assert snap["ok"] is True and isinstance(snap["refs"], list)
+
+    p, ms = run([SAFARI_BIN, "read", "active", "--max", "300", "--links", "--buttons", "--forms"])
+    assert p.returncode == 0, p.stderr
+    d = json.loads(p.stdout)
+    for k in ("ok", "url", "title", "readyState", "textLength", "text", "truncated", "window", "tab", "links", "buttons", "forms"):
+        assert k in d, f"missing {k}"
+    assert d["ok"] is True
+
+    p2, ms2 = run([SAFARI_BIN, "read-all", "--max", "120"])
+    assert p2.returncode == 0, p2.stderr
+    d2 = json.loads(p2.stdout)
+    assert d2["ok"] is True and d2["count"] >= 1 and isinstance(d2["tabs"], list)
+    return f"snapshot({snap['refCount']} refs) {ms_s:.1f}ms, read {ms:.1f}ms, read-all({d2['count']} tabs) {ms2:.1f}ms"
+
+
+def test_safari_readonly_batch_guards_and_validation():
+    p_ok, ms_ok = run([SAFARI_BIN, "wait", "active", "document.readyState === 'complete'", "--timeout", "2"])
+    assert p_ok.returncode == 0, p_ok.stderr
+    r = json.loads(p_ok.stdout)
+    assert r["ok"] is True and r["polls"] == 1
+
+    p_to, _ = run([SAFARI_BIN, "wait", "active", "false", "--timeout", "0.2"])
+    assert p_to.returncode == 2, (p_to.returncode, p_to.stderr)
+    err = json.loads(p_to.stderr)
+    assert err["ok"] is False and err["timeout"] is True
+
+    # Mixed read-only batch (eval + wait + snapshot + read — zero scroll or mutation!)
+    steps_mixed = json.dumps([
+        {"op": "eval", "js": "1 + 41"},
+        {"op": "wait", "expr": "document.readyState === 'complete'", "timeout": 2},
+        {"op": "snapshot", "interactiveOnly": True, "maxRefs": 20},
+        {"op": "read", "max": 80},
+    ])
+    p_bm, ms_bm = run([SAFARI_BIN, "batch", "active", "-"], input_text=steps_mixed)
+    assert p_bm.returncode == 0, p_bm.stderr
+    brm = json.loads(p_bm.stdout)
+    assert brm["ok"] is True and len(brm["steps"]) == 4 and brm["steps"][0]["value"] == "42"
+
+    # Pure read-only 6-step coalesced batch (1 AE, zero scroll/DOM mutation!)
+    steps_coal = json.dumps([
+        {"op": "read", "max": 60},
+        {"op": "snapshot", "interactiveOnly": True, "maxRefs": 15},
+        {"op": "read", "max": 60},
+        {"op": "snapshot", "interactiveOnly": True, "maxRefs": 15},
+        {"op": "read", "max": 60},
+        {"op": "snapshot", "interactiveOnly": True, "maxRefs": 15},
+    ])
+    p_bc, ms_bc = run([SAFARI_BIN, "batch", "active", "-"], input_text=steps_coal)
+    assert p_bc.returncode == 0, p_bc.stderr
+    brc = json.loads(p_bc.stdout)
+    assert brc["ok"] is True and brc.get("coalesced") == 6 and len(brc["steps"]) == 6
+
+    # H4 + H8: close "" and close "active" are rejected BEFORE any Safari AE!
+    tabs_before = len(json.loads(run([SAFARI_BIN, "tabs", "--urls"])[0].stdout))
+    p_cls, _ = run([SAFARI_BIN, "close", "active"])
+    assert p_cls.returncode == 4, (p_cls.returncode, p_cls.stderr)
+    cls_err = json.loads(p_cls.stderr)
+    assert cls_err["blocked"] is True and cls_err["reason"] == "CLOSE_ACTIVE_GUARD", cls_err
+
+    p_cls_empty, _ = run([SAFARI_BIN, "close", ""])
+    assert p_cls_empty.returncode == 1, (p_cls_empty.returncode, p_cls_empty.stderr)
+    assert len(json.loads(run([SAFARI_BIN, "tabs", "--urls"])[0].stdout)) == tabs_before
+
+    # H2 + H6 + H8 + H10: Strict per-op batch schema validation rejects invalid types BEFORE tab resolution
+    # (run against a non-existent target name so even a regression can never touch `active`!)
+    bad_batches = [
+        "[null]",
+        json.dumps([{"op": "click", "selector": "#x", "allowSubmit": "false"}]),
+        json.dumps([{"op": "sleep", "seconds": None}]),
+        json.dumps([{"op": "wait", "expr": "1", "timeout": []}]),
+        json.dumps([{"op": "scroll", "px": {}}]),
+        json.dumps([{"op": "fill", "checks": [123]}]),
+        json.dumps([{"op": "fill", "checks": ["   "]}]),
+        json.dumps([{"op": "fill", "values": {"": "bad"}}]),
+        json.dumps([{"op": "press", "key": "Enter", "modifiers": {"meta": "yes"}}]),
+    ]
+    for bb in bad_batches:
+        pb, _ = run([SAFARI_BIN, "batch", "__schema_validation_only_nonexistent__", bb, "--allow-submit"])
+        assert pb.returncode == 1, (bb, pb.returncode, pb.stderr)
+        assert json.loads(pb.stderr)["failedStep"] == 0, (bb, pb.stderr)
+
+    # H2/M3: select with waitMs=0 MUST still run its first attempt cleanly and produce a batch receipt (not "Deadline exceeded before select")
+    p_w0, _ = run([SAFARI_BIN, "batch", "active", json.dumps([{"op": "select", "selector": "#nonexistent_w0_sel_xyz", "value": "x", "waitMs": 0}])])
+    assert p_w0.returncode == 3, (p_w0.returncode, p_w0.stderr)
+    w0_err = json.loads(p_w0.stderr)
+    assert w0_err.get("failedStep") == 0 and isinstance(w0_err.get("receipt"), list) and len(w0_err["receipt"]) == 1, w0_err
+
+    # M1 + L4: batch --timeout enforced strictly across BOTH sleep AND wait steps
+    p_bto, _ = run([SAFARI_BIN, "batch", "active", json.dumps([{"op": "sleep", "seconds": 0.12}, {"op": "sleep", "seconds": 0.5}]), "--timeout", "0.15"])
+    assert p_bto.returncode == 2, (p_bto.returncode, p_bto.stderr)
+    bto_err = json.loads(p_bto.stderr)
+    assert bto_err["reason"] == "BATCH_TIMEOUT" and isinstance(bto_err.get("steps"), list) and isinstance(bto_err.get("receipt"), list), bto_err
+
+    p_wto, wto_ms = run([SAFARI_BIN, "batch", "active", json.dumps([{"op": "wait", "expr": "false", "timeout": 10}]), "--timeout", "0.18"])
+    assert p_wto.returncode == 2 and wto_ms < 1200.0, (p_wto.returncode, wto_ms, p_wto.stderr)
+    wto_err = json.loads(p_wto.stderr)
+    assert wto_err["reason"] == "BATCH_TIMEOUT", wto_err
+
+    # R4-M1: Deadline enforced across resolveNeedleSync AND after click skipIfVerified pre-check!
+    p_rto, rto_ms = run([SAFARI_BIN, "eval", "__nonexistent_needle_deadline_xyz__", "1", "--timeout", "0.15"])
+    assert p_rto.returncode == 2 and rto_ms < 1500.0, (p_rto.returncode, rto_ms, p_rto.stderr)
+    p_cto, cto_ms = run([SAFARI_BIN, "batch", "active", json.dumps([
+        {"op": "sleep", "seconds": 0.12},
+        {"op": "click", "selector": "#nonexistent_post_skip_xyz", "verify": "(() => { const t = Date.now(); while (Date.now() - t < 50) {} return false; })()"},
+    ]), "--timeout", "0.14"])
+    assert p_cto.returncode == 2 and cto_ms < 1200.0, (p_cto.returncode, cto_ms, p_cto.stderr)
+    assert json.loads(p_cto.stderr)["reason"] == "BATCH_TIMEOUT", p_cto.stderr
+
+    # Error schema has BOTH "steps" and "receipt" on mixed failure
+    p_be2, _ = run([SAFARI_BIN, "batch", "active", "-"], input_text=json.dumps([
+        {"op": "eval", "js": "1"},
+        {"op": "wait", "expr": "false", "timeout": 0.12},
+    ]))
+    assert p_be2.returncode == 2, (p_be2.returncode, p_be2.stderr)
+    be2 = json.loads(p_be2.stderr)
+    assert be2["ok"] is False and be2["failedStep"] == 1 and isinstance(be2.get("steps"), list) and isinstance(be2.get("receipt"), list), be2
+
+    return f"wait {ms_ok:.1f}ms, mixed {ms_bm:.1f}ms, 6-step coalesced {ms_bc:.1f}ms, [null]+badBool+timeout+close'' guards ok"
+
+
+def test_safari_wait_provisional_nav():
+    p_sim, sim_ms = run([SAFARI_BIN, "_test-wait-nav"])
+    assert p_sim.returncode == 0, (p_sim.returncode, p_sim.stdout, p_sim.stderr)
+    sim = json.loads(p_sim.stdout)
+    assert sim["ok"] is True and sim["cases"] == 8, sim
+
+    p_help, _ = run([SAFARI_BIN, "--help"])
+    assert p_help.returncode == 0 and "--wait] [--timeout SEC]" in p_help.stdout, p_help.stdout
+
+    # Read-only live needle wait on an existing http(s) tab (zero tab mutation!)
+    p_tabs, _ = run([SAFARI_BIN, "tabs", "--urls", "--tsv"])
+    assert p_tabs.returncode == 0, p_tabs.stderr
+    needle = None
+    for line in p_tabs.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 4 and parts[3].startswith("https://"):
+            host = parts[3].split("/")[2]
+            if host:
+                needle = host
+                break
+    live_info = "no https tab"
+    if needle:
+        p_nw, nw_ms = run([SAFARI_BIN, "wait", needle, "location.href.length > 0", "--timeout", "2"])
+        assert p_nw.returncode == 0, (needle, p_nw.returncode, p_nw.stderr)
+        nw = json.loads(p_nw.stdout)
+        assert nw["ok"] is True and nw["polls"] == 1, nw
+        p_nto, _ = run([SAFARI_BIN, "wait", needle, "false", "--timeout", "0.15"])
+        assert p_nto.returncode == 2, (p_nto.returncode, p_nto.stderr)
+        nto = json.loads(p_nto.stderr)
+        assert nto["ok"] is False and nto.get("timeout") is True and not nto.get("tabChanged"), nto
+        live_info = f"live needle '{needle}' {nw_ms:.1f}ms"
+    return f"8/8 state-machine cases ({sim_ms:.1f}ms), {live_info}"
+
+
+def test_wait_download_and_synthetic_stitcher():
+    # M12: wait-download ignores partial .download sibling, waits for removal + 3 stable polls
+    with tempfile.TemporaryDirectory(prefix="sctl-dl-") as td:
+        since_ms = int(time.time() * 1000) - 500
+
+        def produce_file():
+            part = os.path.join(td, "statement.pdf.download")
+            final = os.path.join(td, "statement.pdf")
+            time.sleep(0.06)
+            with open(part, "wb") as f:
+                f.write(b"%PDF-1.7 partial")
+            # Even if final exists while .download sibling is present, wait-download must wait!
+            with open(final, "wb") as f:
+                f.write(b"%PDF-1.7")
+            time.sleep(0.18)
+            with open(final, "wb") as f:
+                f.write(b"%PDF-1.7 complete")
+            os.unlink(part)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(produce_file)
+            p_dl, dl_ms = run([SAFARI_BIN, "wait-download", "--dir", td, "--since-ms", str(since_ms), "--glob", "*.pdf", "--timeout", "4"])
+            fut.result()
+        assert p_dl.returncode == 0, (p_dl.returncode, p_dl.stderr)
+        dl = json.loads(p_dl.stdout)
+        assert dl["ok"] is True and dl["name"] == "statement.pdf" and dl["size"] == 17, dl
+
+        p_to, _ = run([SAFARI_BIN, "wait-download", "--dir", td, "--since-ms", str(int(time.time() * 1000) + 5000), "--glob", "*.csv", "--timeout", "0.2"])
+        assert p_to.returncode == 2, (p_to.returncode, p_to.stderr)
+
+    # M13: Deterministic Retina pixel-level stitch test (3 tiles: 20px chrome + 40px viewport, last delta=15px)
+    with tempfile.TemporaryDirectory(prefix="sctl-stitch-") as td:
+        gray = (128, 128, 128)
+        red = (220, 20, 20)
+        green = (20, 200, 40)
+        blue = (30, 80, 230)
+        yellow = (240, 220, 30)
+        t0_p = os.path.join(td, "t0.png")
+        t1_p = os.path.join(td, "t1.png")
+        t2_p = os.path.join(td, "t2.png")
+        out_p = os.path.join(td, "stitched.png")
+        # Tile 0: 20px chrome + 40px red (total 60px)
+        write_band_png(t0_p, 16, [gray] * 20 + [red] * 40)
+        # Tile 1: 20px chrome + 40px green (delta=40px -> keep 40px green)
+        write_band_png(t1_p, 16, [gray] * 20 + [green] * 40)
+        # Tile 2: 20px chrome + 25px yellow (overlap) + 15px blue (new bottom slice; delta=15px -> keep ONLY bottom 15px blue!)
+        write_band_png(t2_p, 16, [gray] * 20 + [yellow] * 25 + [blue] * 15)
+
+        p_st, st_ms = run([SAFARI_BIN, "_test-stitch", out_p, "20", "0,40,15", t0_p, t1_p, t2_p])
+        assert p_st.returncode == 0, (p_st.returncode, p_st.stderr)
+        res = json.loads(p_st.stdout)
+        assert res["width"] == 16 and res["height"] == 115, res  # 60 + 40 + 15 = 115!
+        w, h, rows = read_png_rgba_rows(out_p)
+        assert (w, h) == (16, 115)
+        assert tuple(rows[5][:3]) == gray, tuple(rows[5][:3])
+        assert tuple(rows[35][:3]) == red, tuple(rows[35][:3])
+        assert tuple(rows[75][:3]) == green, tuple(rows[75][:3])
+        assert tuple(rows[105][:3]) == blue, tuple(rows[105][:3])
+
+        # M8: Bottom toolbar / status bar (10px cyan band) MUST be stripped from ALL tiles when --bottom 10 is passed!
+        cyan = (0, 210, 210)
+        tb0 = os.path.join(td, "tb0.png")
+        tb1 = os.path.join(td, "tb1.png")
+        out_bot = os.path.join(td, "stitched_bot.png")
+        write_band_png(tb0, 16, [gray] * 20 + [red] * 30 + [cyan] * 10)
+        write_band_png(tb1, 16, [gray] * 20 + [yellow] * 15 + [blue] * 15 + [cyan] * 10)
+        p_sb, _ = run([SAFARI_BIN, "_test-stitch", out_bot, "20", "0,15", "--bottom", "10", tb0, tb1])
+        assert p_sb.returncode == 0, (p_sb.returncode, p_sb.stderr)
+        bw, bh, brows = read_png_rgba_rows(out_bot)
+        assert (bw, bh) == (16, 65), (bw, bh)  # 50 (20 gray + 30 red) + 15 blue = 65, ZERO cyan!
+        assert all(tuple(r[:3]) != cyan for r in brows), "M8: bottom toolbar cyan band leaked into stitched PNG!"
+        assert tuple(brows[60][:3]) == blue, tuple(brows[60][:3])
+
+        # Missing/corrupt tile must fail cleanly with rc=3 (no silent skip!)
+        p_bad, _ = run([SAFARI_BIN, "_test-stitch", out_p, "20", "0,40", t0_p, os.path.join(td, "missing.png")])
+        assert p_bad.returncode == 3, (p_bad.returncode, p_bad.stderr)
+
+    return f"wait-download {dl_ms:.0f}ms (.download sibling guarded), synthetic 16x115 RGB stitch verified ({st_ms:.0f}ms)"
+
+
+def test_safari_screenshot_readonly():
+    # Strictly single-frame --no-activate screenshot (zero scrolling on active Safari tab!)
+    with tempfile.TemporaryDirectory(prefix="sctl-shot-") as td:
+        out_png = os.path.join(td, "safari.png")
+        p, ms = run([SAFARI_BIN, "screenshot", "active", out_png, "--no-activate"])
+        if p.returncode == 5:
+            err = json.loads(p.stderr)
+            assert err["ok"] is False and err["reason"] == "SCREEN_CAPTURE_DENIED" and err["windowId"] > 0, err
+            return f"windowId={err['windowId']} clean rc=5 (Screen Recording not granted, {ms:.0f}ms)"
+        if p.returncode == 2 and "No on-screen Safari window found" in p.stderr:
+            err = json.loads(p.stderr)
+            assert err["ok"] is False, err
+            return f"clean rc=2 (Safari minimized/off-space with --no-activate, {ms:.0f}ms)"
+        assert p.returncode == 0, p.stderr
+        r = json.loads(p.stdout)
+        assert r["ok"] is True and r["fullPage"] is False and r["bytes"] > 1000, r
+        assert r.get("width", 0) > 100 and r.get("height", 0) > 100, r
+        with open(out_png, "rb") as f:
+            magic = f.read(8)
+        assert magic == b"\x89PNG\r\n\x1a\n", magic
+        return f"{r['width']}x{r['height']} ({r['bytes']}B, zero-scroll) in {ms:.0f}ms"
+
+
+def test_safari_background_defaults_and_focus_invariant():
+    def app_pids():
+        apps = json.loads(run([AX_BIN, "apps"])[0].stdout)
+        front = next((a["pid"] for a in apps if a.get("frontmost")), None)
+        safari = next((a["pid"] for a in apps if a.get("name") == "Safari"), None)
+        return front, safari
+
+    prev_front_pid, safari_pid = app_pids()
+    prev_cursor = _get_cursor_pos() if RUN_FOCUS_TESTS else None
+
+    tabs = json.loads(run([SAFARI_BIN, "tabs"])[0].stdout)
+    win1_active = next((t for t in tabs if t.get("window") == 1 and t.get("active")), None)
+
+    with tempfile.TemporaryDirectory(prefix="sctl-bg-") as td:
+        procs = []
+        touched_focus = False
+
+        def start_fixture(tag):
+            nonlocal touched_focus
+            ensure_ax_fixture()
+            journal = os.path.join(td, f"{tag}.json")
+            pid_file = journal + ".pid"
+            cmd_file = journal + ".cmd"
+            ack_file = journal + ".ack"
+            p = subprocess.Popen([str(AX_FIXTURE_BIN), journal], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            procs.append(p)
+            dl = time.time() + 5.0
+            while not os.path.exists(pid_file) and time.time() < dl:
+                time.sleep(0.03)
+            assert os.path.exists(pid_file), f"AX fixture {tag} did not start"
+            pid = int(open(pid_file).read().strip())
+            touched_focus = True
+            with open(cmd_file, "w", encoding="utf-8") as f:
+                f.write("activate")
+            dl = time.time() + 3.0
+            while not os.path.exists(ack_file) and time.time() < dl:
+                time.sleep(0.015)
+            return pid
+
+        try:
+            # 1. Strictly read-only live Safari checks (zero tab creation, zero tab switching)
+            expected_front = prev_front_pid
+            check_front_unchanged = (expected_front is not None and expected_front != safari_pid)
+            if not check_front_unchanged and RUN_FOCUS_TESTS:
+                fix_pid = start_fixture("bgfront")
+                run([AX_BIN, "click", f"pid:{fix_pid}", "^Quote$", "--all-panes"])
+                time.sleep(0.1)
+                expected_front = fix_pid
+                check_front_unchanged = True
+
+            if check_front_unchanged:
+                front_now, _ = app_pids()
+                assert front_now == expected_front and front_now != safari_pid, (
+                    f"Expected non-Safari frontmost pid {expected_front}, got {front_now} (safari={safari_pid})"
+                )
+
+            # 1a. `screenshot active` WITHOUT --no-activate must NOT steal focus (zero tab switch!)
+            shot1 = os.path.join(td, "shot1.png")
+            p_shot, _ = run([SAFARI_BIN, "screenshot", "active", shot1])
+            assert p_shot.returncode in (0, 2, 5), (p_shot.returncode, p_shot.stderr)
+            if check_front_unchanged:
+                f_after, _ = app_pids()
+                assert f_after == expected_front, f"screenshot stole focus! frontmost={f_after} expected={expected_front}"
+            if p_shot.returncode == 0:
+                r_shot = json.loads(p_shot.stdout)
+                assert r_shot["ok"] is True and r_shot["bytes"] > 1000, r_shot
+                if win1_active and win1_active.get("url"):
+                    assert r_shot.get("url") == win1_active["url"], (r_shot.get("url"), win1_active["url"])
+                with open(shot1, "rb") as f:
+                    assert f.read(8) == b"\x89PNG\r\n\x1a\n"
+
+            # 1b. `focus active --background` must NOT steal focus
+            p_foc, _ = run([SAFARI_BIN, "focus", "active", "--background"])
+            assert p_foc.returncode == 0, p_foc.stderr
+            r_foc = json.loads(p_foc.stdout)
+            assert r_foc["ok"] is True and r_foc["background"] is True, r_foc
+            if check_front_unchanged:
+                f_after, _ = app_pids()
+                assert f_after == expected_front, f"focus --background stole focus! frontmost={f_after} expected={expected_front}"
+
+            # 1c. `hover`, `click-os` (including backwards-compat `--no-activate`), and `click` do NOT steal focus
+            for cmd in (
+                [SAFARI_BIN, "hover", "active", ":not(*)", "--css"],
+                [SAFARI_BIN, "click-os", "active", ":not(*)", "--css"],
+                [SAFARI_BIN, "click-os", "active", ":not(*)", "--css", "--no-activate"],
+                [SAFARI_BIN, "click", "active", ":not(*)", "--css"],
+            ):
+                p_c, _ = run(cmd)
+                ok_rc = p_c.returncode == 3 or (
+                    cmd[1] == "click-os"
+                    and p_c.returncode == 2
+                    and "Accessibility permission required" in p_c.stderr
+                )
+                assert ok_rc, (cmd, p_c.returncode, p_c.stderr)
+                if check_front_unchanged:
+                    f_after, _ = app_pids()
+                    assert f_after == expected_front, f"{cmd[1]} stole focus! frontmost={f_after} expected={expected_front}"
+
+            # 2. Conflicting activation flags fail cleanly with rc=1 before touching Safari
+            conflict_png = os.path.join(td, "conflict.png")
+            for bad_cmd in (
+                [SAFARI_BIN, "open", "https://example.com", "--activate", "--background"],
+                [SAFARI_BIN, "screenshot", "active", conflict_png, "--activate", "--no-activate"],
+                [SAFARI_BIN, "hover", "active", "body", "--css", "--activate", "--no-activate"],
+                [SAFARI_BIN, "click-os", "active", "body", "--css", "--activate", "--no-activate"],
+            ):
+                p_bad, _ = run(bad_cmd)
+                assert p_bad.returncode == 1, (bad_cmd, p_bad.returncode, p_bad.stderr)
+
+            # 3. Deterministic background screenshot tab-switch + window-identity state machine (9 cases, zero Safari touch)
+            p_tx, tx_ms = run([SAFARI_BIN, "_test-bg-screenshot-tx"])
+            assert p_tx.returncode == 0, (p_tx.returncode, p_tx.stdout, p_tx.stderr)
+            r_tx = json.loads(p_tx.stdout)
+            assert r_tx["ok"] is True and r_tx["cases"] == 9, r_tx
+
+            # 4. Real OS focus + cursor restoration tested live on two isolated AX fixtures (opt-in via RUN_FOCUS_TESTS=1)
+            restore_note = "os-focus-restore skipped (RUN_FOCUS_TESTS=1)"
+            if RUN_FOCUS_TESTS:
+                pid1 = start_fixture("rest1")
+                pid2 = start_fixture("rest2")
+                run([AX_BIN, "click", f"pid:{pid1}", "^Quote$", "--all-panes"])
+                time.sleep(0.08)
+                p_rest, rest_ms = run([SAFARI_BIN, "_test-focus-restore", str(pid1), str(pid2)])
+                assert p_rest.returncode == 0, (p_rest.returncode, p_rest.stdout, p_rest.stderr)
+                r_rest = json.loads(p_rest.stdout)
+                assert (
+                    r_rest["ok"] is True
+                    and r_rest["backToPid1"] is True
+                    and r_rest["movedObserved"] is True
+                    and r_rest["restoredObserved"] is True
+                    and r_rest["cursorOk"] is True
+                ), r_rest
+                restore_note = f"OS focus+cursor restore ({rest_ms:.0f}ms)"
+
+            # 5. Help text accurately documents background defaults and brief OS activation + restore
+            p_help, _ = run([SAFARI_BIN, "--help"])
+            assert p_help.returncode == 0
+            assert "background by default" in p_help.stdout.lower(), p_help.stdout
+            assert "briefly raises safari and restores focus/cursor" in p_help.stdout.lower(), p_help.stdout
+            assert "focus <target> [--background]" in p_help.stdout, p_help.stdout
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+            if touched_focus:
+                if prev_cursor is not None:
+                    run([AX_BIN, "move-xy", f"{prev_cursor[0]:.1f}", f"{prev_cursor[1]:.1f}"])
+                if prev_front_pid:
+                    subprocess.run(
+                        ["osascript", "-e", f'tell application "System Events" to set frontmost of first process whose unix id is {prev_front_pid} to true'],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3
+                    )
+    front_note = f"preserved pid={expected_front}" if check_front_unchanged else "safari was frontmost"
+    return f"read-only checks ({front_note}) + 9/9 bg-shot tx ({tx_ms:.0f}ms) + {restore_note}"
+
+
+def test_safari_no_daemon_and_errors():
+    p, ms = run([SAFARI_BIN, "--no-daemon", "eval", "active", "document.readyState"])
+    assert p.returncode == 0 and p.stdout == "complete\n", (p.stdout, p.stderr)
+
+    p_miss, _ = run([SAFARI_BIN, "eval", "no-such-tab-xyz-99999", "1"])
+    assert p_miss.returncode == 2, p_miss.returncode
+
+    p_empty, _ = run([SAFARI_BIN, "eval", "", "1"])
+    assert p_empty.returncode == 1, p_empty.returncode
+
+    p_help, _ = run([SAFARI_BIN, "snapshot", "--help"])
+    assert p_help.returncode == 0 and "safari-ctl snapshot" in p_help.stdout, (p_help.returncode, p_help.stdout, p_help.stderr)
+
+    p_bad, _ = run([SAFARI_BIN, "unknown-subcmd"])
+    assert p_bad.returncode == 1
+
+    # v3.2 CLI streamlining & real-session regression tests:
+    # 1. --version / -v
+    p_ver, _ = run([SAFARI_BIN, "--version"])
+    assert p_ver.returncode == 0, p_ver.stderr
+    ver_obj = json.loads(p_ver.stdout)
+    assert ver_obj["ok"] is True and ver_obj["backend"] == "native-ae" and ver_obj["runtimeBuild"].startswith("v7-"), ver_obj
+
+    # 2. Flag-order independence (regression for `click target --text "Query"` treating "--text" as query!)
+    p_clk_flag, _ = run([SAFARI_BIN, "click", "active", "--text", "__no_such_btn_v32_xyz__"])
+    assert p_clk_flag.returncode == 3, (p_clk_flag.returncode, p_clk_flag.stderr)
+    clk_err = json.loads(p_clk_flag.stderr)
+    assert clk_err["query"] == "__no_such_btn_v32_xyz__", clk_err
+
+    # 3. Flags before target + stdin with flags before `-`
+    p_ev_flag, _ = run([SAFARI_BIN, "eval", "--timeout", "5", "active", "-"], input_text="'flag-stdin-ok'")
+    assert p_ev_flag.returncode == 0 and p_ev_flag.stdout == "flag-stdin-ok\n", (p_ev_flag.stdout, p_ev_flag.stderr)
+
+    # 4. Command aliases (`list` -> `tabs`, `text` -> `read`) & `--window W --tab T`
+    p_list, _ = run([SAFARI_BIN, "list", "--urls", "--tsv"])
+    assert p_list.returncode == 0 and len(p_list.stdout.splitlines()) >= 1, p_list.stderr
+    p_txt, _ = run([SAFARI_BIN, "text", "--window", "1", "--tab", "1", "--max", "80"])
+    assert p_txt.returncode == 0, (p_txt.returncode, p_txt.stderr)
+    txt_obj = json.loads(p_txt.stdout)
+    assert txt_obj["ok"] is True and txt_obj["window"] == 1 and txt_obj["tab"] == 1, txt_obj
+
+    # 5. Actionable AE -1728 error message + exit code 2 for nonexistent window:tab
+    p_1728, _ = run([SAFARI_BIN, "eval", "99:99", "1"])
+    assert p_1728.returncode == 2, (p_1728.returncode, p_1728.stderr)
+    e1728 = json.loads(p_1728.stderr)
+    assert e1728["ok"] is False and ("-1728" in e1728["error"] or "not found" in e1728["error"].lower()), e1728
+
+    # 6. navigate validation (read-only error paths; never mutates live tabs)
+    p_nav_u, _ = run([SAFARI_BIN, "navigate"])
+    assert p_nav_u.returncode == 1
+    p_nav_m, _ = run([SAFARI_BIN, "navigate", "__no_such_nav_tab_xyz__", "https://example.com"])
+    assert p_nav_m.returncode == 2
+
+    return f"--no-daemon {ms:.0f}ms, --version+flag-order+aliases+--window/--tab+AE-1728+navigate ok"
+
+
+def test_safari_concurrency():
+    def worker(i):
+        p, ms = run([SAFARI_BIN, "eval", "active", f"'worker-{i}-' + ({i} * 7)"])
+        assert p.returncode == 0, f"worker {i} failed: {p.stderr}"
+        assert p.stdout.strip() == f"worker-{i}-{i*7}", f"mismatch: {p.stdout!r}"
+        return ms
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        times = list(ex.map(worker, range(8)))
+    wall = (time.perf_counter() - t0) * 1000
+    return f"8 parallel ok in {wall:.0f}ms wall (max single {max(times):.0f}ms)"
+
+
+def test_safari_latency_ratchet():
+    # Warm median budgets catch 2x regressions (extra AE round-trips, O(N^2) DOM scans, 60KB read-all injection)
+    def med_ms(args, n=7, stdin_txt=None):
+        p0, _ = run([SAFARI_BIN] + args, input_text=stdin_txt)
+        assert p0.returncode == 0, (args, p0.stderr)
+        ts = []
+        for _ in range(n):
+            p, ms = run([SAFARI_BIN] + args, input_text=stdin_txt)
+            assert p.returncode == 0, (args, p.stderr)
+            ts.append(ms)
+        return statistics.median(ts)
+
+    ev_med = med_ms(["eval", "active", "document.readyState"])
+    rd_med = med_ms(["read", "active", "--max", "4000"])
+    sn_med = med_ms(["snapshot", "active", "--max-text", "4000", "--max-refs", "150"])
+    bt_steps = json.dumps([{"op": "read", "max": 60}, {"op": "snapshot", "interactiveOnly": True, "maxRefs": 15}] * 3)
+    bt_med = med_ms(["batch", "active", "-"], stdin_txt=bt_steps)
+
+    # Warm read-all per-tab budget (old v3.1 cold was ~94 ms/tab; v3.2 zero-injection is ~10-20 ms/tab)
+    ra_samples = []
+    ra_cnt = 1
+    for _ in range(2):
+        p_ra, ra_ms = run([SAFARI_BIN, "read-all", "--max", "1000"])
+        assert p_ra.returncode == 0, p_ra.stderr
+        ra_cnt = max(1, json.loads(p_ra.stdout).get("count", 1))
+        ra_samples.append(ra_ms / ra_cnt)
+    ra_per_tab = min(ra_samples)
+
+    # tabs (3 AppleEvents) and read-all (N+2) are pipelined: they must cost a few evals, not one per event
+    tb_med = med_ms(["tabs", "--tsv"])
+    ra_ms_total = ra_per_tab * ra_cnt
+    assert tb_med < 2.2 * ev_med, f"tabs is no longer pipelined: {tb_med:.1f}ms vs eval {ev_med:.1f}ms"
+    if ra_cnt >= 10:
+        assert ra_ms_total < 0.6 * ra_cnt * ev_med, f"read-all is no longer pipelined: {ra_ms_total:.0f}ms for {ra_cnt} tabs"
+    assert ev_med < 20.0, f"Latency regression: eval active median {ev_med:.1f}ms >= 20ms"
+    assert rd_med < 24.0, f"Latency regression: read active median {rd_med:.1f}ms >= 24ms"
+    assert sn_med < 28.0, f"Latency regression: snapshot active median {sn_med:.1f}ms >= 28ms"
+    assert bt_med < 24.0, f"Latency regression: 6-step coalesced batch median {bt_med:.1f}ms >= 24ms"
+    assert ra_per_tab < 45.0, f"Latency regression: read-all {ra_per_tab:.1f}ms/tab >= 45ms/tab ({ra_cnt} tabs)"
+    return f"eval {ev_med:.1f}ms, read {rd_med:.1f}ms, snap {sn_med:.1f}ms, batch6 {bt_med:.1f}ms, read-all {ra_ms_total:.0f}ms ({ra_cnt} tabs), tabs {tb_med:.1f}ms"
+
+
+# ---------------------------------------------------------------------------
+# Part 3: Self-contained headless Chrome raw-CDP DOM + Strict CSP + Security Matrix
+# Tests src/safari-runtime.js v7 directly (zero Playwright, zero Safari mutation!)
+# ---------------------------------------------------------------------------
+
+def test_safari_runtime_dom_and_fuzz():
+    chrome_bin = _resolve_chrome_bin()
+    if not chrome_bin:
+        raise RuntimeError("Google Chrome not found")
+
+    js_driver = r"""
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+
+const runtimeSrc = fs.readFileSync(process.env.RUNTIME_JS, 'utf8');
+
+const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sctl-cdp-'));
+const chrome = spawn(process.env.CHROME_BIN, [
+  '--headless=new',
+  '--disable-gpu',
+  '--no-first-run',
+  '--no-default-browser-check',
+  `--user-data-dir=${userDataDir}`,
+  '--remote-debugging-port=0',
+  'about:blank',
+], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+const wsReady = new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('Chrome CDP startup timeout')), 10000);
+  let stderr = '';
+  chrome.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+    const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+    if (m) {
+      clearTimeout(timer);
+      resolve(m[1]);
+    }
+  });
+  chrome.on('exit', (code) => {
+    clearTimeout(timer);
+    reject(new Error(`Chrome exited early (${code}): ${stderr}`));
+  });
+});
+
+async function makeCdp(url) {
+  const ws = new WebSocket(url);
+  await new Promise((res, rej) => {
+    ws.addEventListener('open', res, { once: true });
+    ws.addEventListener('error', rej, { once: true });
+  });
+  let id = 0;
+  const pending = new Map();
+  ws.addEventListener('message', (ev) => {
+    const msg = JSON.parse(String(ev.data));
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+      else resolve(msg.result);
+    }
+  });
+  const send = (method, params = {}, sessionId = undefined) => new Promise((resolve, reject) => {
+    const mid = ++id;
+    pending.set(mid, { resolve, reject });
+    const req = { id: mid, method, params };
+    if (sessionId) req.sessionId = sessionId;
+    ws.send(JSON.stringify(req));
+  });
+  return { ws, send };
+}
+
+try {
+  const wsUrl = await wsReady;
+  const cdp = await makeCdp(wsUrl);
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  await cdp.send('Page.enable', {}, sessionId);
+  await cdp.send('Runtime.enable', {}, sessionId);
+
+  const evalJs = async (expression) => {
+    const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
+    if (r.exceptionDetails) {
+      throw new Error('Page JS exception: ' + JSON.stringify(r.exceptionDetails));
+    }
+    return r.result ? r.result.value : undefined;
+  };
+
+  // Strict CSP meta tag blocks unsafe-eval! Runtime must execute cleanly under strict CSP.
+  const html = `<!doctype html><html><head>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' data: 'unsafe-inline'">
+    <title>DOM Lab</title>
+    <style>body{height:2400px;margin:0;padding:10px}#inner-frame{border:4px solid #333;padding:6px;width:300px;height:140px}</style>
+  </head><body>
+    <a href="#link-a" onclick="event.preventDefault()">Link ÅÄÖ</a>
+    <form id="main-form" onsubmit="event.preventDefault(); window._submitCount = (window._submitCount || 0) + 1;">
+      <label for="f_name">Name</label>
+      <input id="f_name" name="name" type="text" />
+      <label for="f_pass">Password</label>
+      <input id="f_pass" name="password" type="password" value="InitialSecret99" />
+      <label for="f_cc">Card</label>
+      <input id="f_cc" name="card_field" type="text" autocomplete="cc-number" value="4111222233334444" />
+      <label for="f_api_secret">API Token</label>
+      <textarea id="f_api_secret" name="api_token">fixture_tok_999</textarea>
+      <label for="f_country">Country</label>
+      <select id="f_country" name="country">
+        <option value="us">United States</option>
+        <option value="se">Sweden</option>
+        <option value="de">Germany</option>
+        <option value="del">Delete Everything</option>
+      </select>
+      <label for="f_dup">Action</label>
+      <select id="f_dup" name="dup_action">
+        <option value="1">Delete</option>
+        <option value="1">Keep</option>
+      </select>
+      <div id="ce_bio" contenteditable="true" role="textbox" aria-label="Bio">old</div>
+      <div id="ce_secret" contenteditable="true" role="textbox" aria-label="API Secret">ce_super_secret_888</div>
+      <div id="cm_box" class="cm-content" contenteditable="true" aria-label="ACL Policy">old-acl</div>
+      <div id="cm_secret" class="cm-content" contenteditable="true" aria-label="Secret Token Editor">cm-old</div>
+      <input id="f_agree" name="agree" type="checkbox" />
+      <input id="f_fake_aria_chk" name="fake_aria_chk" type="checkbox" aria-checked="true" />
+      <input id="f_disabled_chk" name="disabled_chk" type="checkbox" disabled />
+      <input id="f_danger_chk" name="danger_chk" type="checkbox" aria-label="Confirm Delete" />
+      <input id="f_cv" name="cv" type="file" />
+      <button id="btn_save" type="button">Save</button>
+      <button id="btn_draft" type="button">Save Draft</button>
+      <button id="btn_cpp" type="button">C++ (Draft) [$10]</button>
+      <button id="btn_sub" type="submit"><span id="sub_inner_span">Submit Application</span></button>
+      <div id="wrap_sub_box" style="width:120px;height:40px;display:flex;align-items:center;justify-content:center"><button id="wrap_sub_btn" type="submit" style="width:100px;height:36px">Submit Now</button></div>
+      <label id="lbl_sub" for="btn_sub">Continue via label</label>
+      <input id="btn_img_sub" type="image" alt="Continue" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" style="width:24px;height:24px" />
+      <button id="btn_nested_sub" type="submit"><span id="nested_role_btn" role="button">Continue</span></button>
+      <button id="btn_long_lbl" type="button" aria-label="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa confirm now">Ok</button>
+      <div id="deep_submit_host"></div>
+      <div id="slot_submit_host"><span id="slotted_inner">Slotted Continue</span></div>
+      <button id="btn_pay" type="button">Betala nu</button>
+      <div id="aria_pay" role="button" tabindex="0">Confirm Payment</div>
+      <button id="btn_combo" type="button" role="combobox" aria-haspopup="listbox" aria-controls="listbox" aria-label="Role Picker">Choose role</button>
+      <div id="listbox" role="listbox" style="display:none">
+        <div role="option" id="opt_eng">Staff Engineer</div>
+        <div role="option" id="opt_sec">Security Architect</div>
+        <div role="option" id="opt_del">Delete Account</div>
+      </div>
+      <div id="unrelated_listbox" role="listbox" style="display:block">
+        <div role="option" id="opt_unrelated" onclick="window._unrelatedClicked=true">Security Architect</div>
+      </div>
+      <button id="btn_future_combo" type="button" role="combobox" aria-haspopup="listbox" aria-controls="future_unmounted_listbox">Choose future</button>
+      <button id="btn_async_combo" type="button" role="combobox" aria-haspopup="listbox" aria-controls="async_listbox" aria-label="Async Picker">Choose async</button>
+      <div id="async_listbox" role="listbox" style="display:none">
+        <div role="option" id="opt_async_1">Async Choice</div>
+      </div>
+      <select id="f_lbl_opt" name="lbl_opt"><option value="safe" label="Safe">Safe</option><option value="x" label="Delete Everything">Harmless Text</option></select>
+      <label id="wrap_secret_lbl">PIN Code <div id="ce_pin_plain" contenteditable="PlainText-Only" aria-label="PIN">§</div></label>
+      <input id="f_late_secret" name="plain_field" type="text" value="late_label_secret_42" />
+      <label for="f_late_secret">Secret Late Token</label>
+      <div id="gsc_row" role="row" onclick="window._gscRowClicked = (window._gscRowClicked || 0) + 1"><span>Page with redirect</span></div>
+    </form>
+    <div id="wrap_iframe_submit" style="width:160px;height:60px;display:block"><iframe id="sub-frame" style="width:160px;height:60px;border:0;display:block" srcdoc="<body style='margin:0'><form onsubmit='event.preventDefault()'><button type='submit' style='width:160px;height:60px'>Pay Now</button></form></body>"></iframe></div>
+    <div id="shadow-host"></div>
+    <iframe id="inner-frame" srcdoc="<body style='margin:0'><button id='if_btn' style='margin:10px' onclick='window._ifClicked=(window._ifClicked||0)+1'>Frame Action</button><input id='if_inp' aria-label='Frame Note' /><iframe id='nested-xorigin' sandbox='' title='Nested Cross Origin' style='width:90px;height:30px;display:block' srcdoc='<button>X</button>'></iframe></body>"></iframe>
+    <iframe id="xorigin-frame" sandbox="" title="Cross Origin Box" style="width:120px;height:40px" srcdoc="<button>Opaque</button>"></iframe>
+    <script>
+      window._events = [];
+      ['btn_save', 'btn_draft', 'btn_cpp'].forEach(id => {
+        const el = document.getElementById(id);
+        ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(ev => {
+          el.addEventListener(ev, () => window._events.push(id + ':' + ev));
+        });
+      });
+      document.getElementById('btn_combo').addEventListener('click', () => {
+        document.getElementById('listbox').style.display = 'block';
+      });
+      document.getElementById('opt_sec').addEventListener('click', () => {
+        document.getElementById('btn_combo').textContent = 'Security Architect';
+        document.getElementById('listbox').style.display = 'none';
+      });
+      document.getElementById('btn_async_combo').addEventListener('click', () => {
+        setTimeout(() => { document.getElementById('async_listbox').style.display = 'block'; }, 25);
+      });
+      document.getElementById('opt_async_1').addEventListener('click', () => {
+        document.getElementById('btn_async_combo').textContent = 'Async Choice';
+        document.getElementById('async_listbox').style.display = 'none';
+      });
+      window._ceInputs = 0;
+      document.getElementById('ce_bio').addEventListener('input', () => { window._ceInputs++; });
+      window._cmText = 'old-acl';
+      const cmEl = document.getElementById('cm_box');
+      cmEl.cmTile = {
+        parent: {
+          root: {
+            view: {
+              state: { get doc() { return { get length() { return window._cmText.length; }, toString() { return window._cmText; } }; } },
+              dispatch({ changes }) { window._cmText = changes.insert; cmEl.textContent = changes.insert; }
+            }
+          }
+        }
+      };
+      window._keys = [];
+      document.getElementById('f_name').addEventListener('keydown', (e) => {
+        window._keys.push({ key: e.key, meta: e.metaKey, shift: e.shiftKey });
+      });
+      const cmSecEl = document.getElementById('cm_secret');
+      window._cmSecText = 'cm-old';
+      cmSecEl.cmTile = { parent: { root: { view: { state: { get doc() { return { get length() { return window._cmSecText.length; }, toString() { return window._cmSecText; } }; } }, dispatch({ changes }) { window._cmSecText = changes.insert; cmSecEl.textContent = changes.insert; } } } } };
+      // Build 40-deep nested element inside <button type="submit"> AND slotted submit button inside Shadow DOM (H1)
+      let deepBtn = document.createElement('button');
+      deepBtn.type = 'submit';
+      let deepCur = deepBtn;
+      for (let di = 0; di < 40; di++) {
+        const d = document.createElement('div');
+        deepCur.appendChild(d);
+        deepCur = d;
+      }
+      deepCur.id = 'deep_40_leaf';
+      deepCur.textContent = 'Deep Continue';
+      document.getElementById('deep_submit_host').appendChild(deepBtn);
+      const slotHost = document.getElementById('slot_submit_host');
+      const slotSr = slotHost.attachShadow({ mode: 'open' });
+      slotSr.innerHTML = '<form onsubmit="event.preventDefault(); window._submitCount=(window._submitCount||0)+1;"><button type="submit"><slot></slot></button></form>';
+      const host = document.getElementById('shadow-host');
+      const sr = host.attachShadow({ mode: 'open' });
+      sr.innerHTML = '<button id="sh_btn">Shadow Action</button><input id="sh_inp" aria-label="Shadow Email" /><label for="sh_sec">API Key</label><input id="sh_sec" value="sh_secret_xyz" /><input id="sh_file" type="file" />';
+      window._shClicked = 0;
+      sr.getElementById('sh_btn').addEventListener('click', () => { window._shClicked++; });
+      try { eval('1+1'); window._evalBlocked = false; } catch (e) { window._evalBlocked = true; }
+    </script>
+  </body></html>`;
+
+  const { frameTree } = await cdp.send('Page.getFrameTree', {}, sessionId);
+  await cdp.send('Page.setDocumentContent', { frameId: frameTree.frame.id, html }, sessionId);
+  await new Promise(r => setTimeout(r, 150));
+
+  // Verify strict CSP blocks eval() inside the page's own script context
+  const evalBlocked = await evalJs("window._evalBlocked === true");
+  if (!evalBlocked) throw new Error('Expected strict CSP to block page eval()');
+
+  // Monkey-patch Array.from (Goodreads regression) and inject window.__sctl v7
+  await evalJs("Array.from = () => { throw new Error('broken Array.from'); }; 'ok'");
+  await evalJs(runtimeSrc);
+  const ver = await evalJs('window.__sctl && window.__sctl.v');
+  if (ver !== 7) throw new Error('Unexpected runtime version: ' + ver);
+
+  const call = async (fn, ...args) => JSON.parse(await evalJs(`window.__sctl.${fn}(${args.map(a => JSON.stringify(a)).join(',')})`));
+
+  // 1. snapshot discovers main + Shadow DOM + same-origin iframe + crossOriginFrames (even under maxRefs truncation!)
+  const snapSmall = await call('snapshot', { maxText: 200, maxRefs: 2, interactiveOnly: true });
+  if (!snapSmall.refsTruncated || !Array.isArray(snapSmall.crossOriginFrames) || snapSmall.crossOriginFrames.length < 2) {
+    throw new Error('L3: maxRefs aborted crossOriginFrames discovery: ' + JSON.stringify(snapSmall));
+  }
+  const nestedXo = snapSmall.crossOriginFrames.find(f => f.id === 'nested-xorigin');
+  const topXo = snapSmall.crossOriginFrames.find(f => f.id === 'xorigin-frame');
+  if (!nestedXo || !topXo || nestedXo.rect.x <= 10 || nestedXo.rect.y <= 10) {
+    throw new Error('L3: nested cross-origin iframe offset missing: ' + JSON.stringify(snapSmall.crossOriginFrames));
+  }
+
+  // M8: Monotonic ref IDs — old @e1 from snapSmall MUST return STALE_REF after next snapshot!
+  const oldRef1 = snapSmall.refs[0].ref;
+  const snap = await call('snapshot', { maxText: 1000, maxRefs: 100, interactiveOnly: false });
+  if (!snap.ok || snap.refCount < 10) throw new Error('Snapshot too small');
+  if (snap.refs[0].ref === oldRef1) throw new Error('M8: snapshot reused ref ID ' + oldRef1);
+  const staleOld = await call('click', oldRef1, false, false, '', false, {});
+  if (staleOld.ok || staleOld.error !== 'STALE_REF') throw new Error('M8: old snapshot ref was not STALE_REF: ' + JSON.stringify(staleOld));
+
+  // H7 + H9: Password, autocomplete=cc-number, and sensitive textarea MUST all be redacted in snapshot!
+  const passRef = snap.refs.find(r => r.id === 'f_pass');
+  const ccRef = snap.refs.find(r => r.id === 'f_cc');
+  const tokRef = snap.refs.find(r => r.id === 'f_api_secret');
+  const snapJson = JSON.stringify(snap);
+  if (!passRef || passRef.value !== '[REDACTED]' || !ccRef || ccRef.value !== '[REDACTED]' || !tokRef || tokRef.value !== '[REDACTED]' ||
+      snapJson.includes('InitialSecret99') || snapJson.includes('4111222233334444') || snapJson.includes('fixture_tok_999') ||
+      snapJson.includes('ce_super_secret_888') || snapJson.includes('sh_secret_xyz') || snapJson.includes('§') ||
+      snapJson.includes('late_label_secret_42')) {
+    throw new Error('H7/H9: sensitive field leaked in snapshot: ' + JSON.stringify({ passRef, ccRef, tokRef }));
+  }
+  const lateSecRef = snap.refs.find(r => r.id === 'f_late_secret');
+  if (!lateSecRef || lateSecRef.label !== 'Secret Late Token' || lateSecRef.value !== '[REDACTED]') {
+    throw new Error('v3.2 forward-label resolution/redaction failed: ' + JSON.stringify(lateSecRef));
+  }
+
+  const shBtnRef = snap.refs.find(r => r.text === 'Shadow Action' && r.inShadow);
+  const shInpRef = snap.refs.find(r => r.label === 'Shadow Email' && r.inShadow);
+  const shFileRef = snap.refs.find(r => r.id === 'sh_file' && r.inShadow);
+  const ifBtnRef = snap.refs.find(r => r.text === 'Frame Action' && r.inFrame);
+  const ifInpRef = snap.refs.find(r => r.label === 'Frame Note' && r.inFrame);
+  const subRef = snap.refs.find(r => r.id === 'btn_sub');
+  const payRef = snap.refs.find(r => r.text === 'Betala nu');
+  const comboRef = snap.refs.find(r => r.id === 'btn_combo');
+  if (!shBtnRef || !shInpRef || !shFileRef || !ifBtnRef || !ifInpRef || !subRef || !payRef || !comboRef) {
+    throw new Error('Missing expected refs in snapshot');
+  }
+
+  // 2. Shadow DOM + iframe @eN click
+  const cSh = await call('click', shBtnRef.ref, false, false, '', false, {});
+  if (!cSh.ok || (await evalJs('window._shClicked')) !== 1) throw new Error('Shadow click failed');
+  const cIf = await call('click', ifBtnRef.ref, false, false, '', false, {});
+  if (!cIf.ok || (await evalJs("document.getElementById('inner-frame').contentWindow._ifClicked")) !== 1) throw new Error('Iframe click failed');
+
+  // 3. Pointer event sequence + --strict ambiguity guard + 30x regex fuzz
+  await evalJs('window._events = []');
+  const cSave = await call('click', 'Save', false, false, '', false, {});
+  if (!cSave.ok || cSave.clicked !== 'Save') throw new Error('Save click failed');
+  const evs = await evalJs('window._events');
+  for (const needed of ['btn_save:pointerdown', 'btn_save:mousedown', 'btn_save:pointerup', 'btn_save:mouseup', 'btn_save:click']) {
+    if (!evs.includes(needed)) throw new Error('Missing pointer event ' + needed);
+  }
+  const cAmb = await call('click', 'Save', false, false, '', false, { strict: true });
+  if (!cAmb.ambiguous || cAmb.count !== 2) throw new Error('Strict ambiguity failed');
+  const cCpp = await call('click', 'C++ (Draft) [$10]', false, false, '', false, {});
+  if (!cCpp.ok) throw new Error('Regex fallback failed');
+  // v3.2 SPA clickable row fallback (e.g. Google Search Console role="row")
+  const cRow = await call('click', 'Page with redirect', false, false, '', false, { literalText: true });
+  if (!cRow.ok || (await evalJs('window._gscRowClicked')) !== 1) {
+    throw new Error('v3.2 SPA clickable row fallback failed: ' + JSON.stringify(cRow));
+  }
+  const fuzzInputs = [
+    '(((', '[[[', '***', '+++', '???', '\\', 'C++', 'a(b[c{d', '.*+?', '^$', 'foo|bar(',
+    '$$$', 'åäö[test]', '🚀(1+2)', 'Save (Draft', ')))', '\\\\\\', 'a{2,1}', '(?invalid)',
+    'Price $9.99+', '[role="button"]', 'a/b/c\\d', '100% (ok)', 'x|', '|y', '---',
+    'Tab\tName', 'Line\nBreak', 'Quote"Here', "Single'Quote",
+  ];
+  for (const q of fuzzInputs) {
+    const r = await call('click', q, false, false, '', false, {});
+    if (typeof r.ok !== 'boolean') throw new Error('Fuzz broke click on ' + q);
+  }
+
+  // 4. H1 + H5 Complete SUBMIT_GUARD matrix (image submit, label.control, nested role=button inside submit, child span, native select dangerous option, runDomBatch — verify ACTUAL submitCount === 0!)
+  await evalJs('window._submitCount = 0');
+  for (const [q, css] of [
+    [subRef.ref, false], ['#btn_sub', true], ['#sub_inner_span', true],
+    ['#lbl_sub', true], ['#btn_img_sub', true], ['#nested_role_btn', true],
+    ['#deep_40_leaf', true], ['#slotted_inner', true], ['#btn_long_lbl', true],
+    ['Submit Application', false], [payRef.ref, false], ['Betala nu', false],
+  ]) {
+    const blk = await call('click', q, css, false, '', false, {});
+    if (!blk.blocked || blk.reason !== 'SUBMIT_GUARD') throw new Error('H1/H5 click submit guard failed for ' + q + ': ' + JSON.stringify(blk));
+  }
+  const batchNested = await call('runDomBatch', [{ op: 'click', selector: '#nested_role_btn', _stepIdx: 0 }], false);
+  if (batchNested.ok !== false || batchNested.exitCode !== 4) {
+    throw new Error('H1 runDomBatch allowed nested role=button submit: ' + JSON.stringify(batchNested));
+  }
+  const selNativeDanger = await call('select', 'country', false, 'Delete Everything', false);
+  if (!selNativeDanger.blocked || selNativeDanger.reason !== 'SUBMIT_GUARD') {
+    throw new Error('M4 native select bypassed SUBMIT_GUARD: ' + JSON.stringify(selNativeDanger));
+  }
+  // H1/M4: fill() on native <select> MUST also block dangerous option (including via option.label!) AND select("Keep") with duplicate value="1" must pick Keep (index 1), NOT Delete (index 0)!
+  const fillDangerOpt = await call('fill', { country: 'Delete Everything' }, {}, []);
+  if (fillDangerOpt.ok !== false || !fillDangerOpt.filled.country.blocked) {
+    throw new Error('H1/M4 fill on native select bypassed SUBMIT_GUARD: ' + JSON.stringify(fillDangerOpt));
+  }
+  const selOptLabelDanger = await call('select', 'lbl_opt', false, 'x', false);
+  const fillOptLabelDanger = await call('fill', { lbl_opt: 'Harmless Text' }, {}, []);
+  if (!selOptLabelDanger.blocked || !fillOptLabelDanger.filled.lbl_opt.blocked) {
+    throw new Error('H1 option.label bypassed SUBMIT_GUARD: ' + JSON.stringify({ selOptLabelDanger, fillOptLabelDanger }));
+  }
+  const selDupKeep = await call('select', 'dup_action', false, 'Keep', false);
+  if (!selDupKeep.ok || selDupKeep.label !== 'Keep' || selDupKeep.selectedIndex !== 1) {
+    throw new Error('H1/M4 duplicate option.value selected wrong option: ' + JSON.stringify(selDupKeep));
+  }
+  // H2: empty key in fill must fail with EMPTY_KEY, never mutate first labeled field!
+  const emptyFill = await call('fill', { '': 'SHOULD_NOT_FILL' }, {}, []);
+  if (emptyFill.ok !== false || emptyFill.filled[''].error !== 'EMPTY_KEY') {
+    throw new Error('H2 empty key in fill did not fail cleanly: ' + JSON.stringify(emptyFill));
+  }
+  if ((await evalJs('window._submitCount')) !== 0) {
+    throw new Error('H1: form submit event fired despite SUBMIT_GUARD!');
+  }
+  // M5: Native checkbox with checked=false and aria-checked="true" MUST actually become checked=true!
+  const chkFakeAria = await call('fill', {}, {}, ['fake_aria_chk']);
+  if (!chkFakeAria.ok || (await evalJs("document.getElementById('f_fake_aria_chk').checked")) !== true) {
+    throw new Error('M5 native checkbox fooled by aria-checked=true: ' + JSON.stringify(chkFakeAria));
+  }
+  const chkBtn = await call('fill', {}, {}, ['css:#btn_sub']);
+  if (chkBtn.ok !== false || chkBtn.checked['css:#btn_sub'].error !== 'NOT_CHECKABLE') {
+    throw new Error('H5 fill --check allowed non-checkable button: ' + JSON.stringify(chkBtn));
+  }
+  const chkDisabled = await call('fill', {}, {}, ['disabled_chk']);
+  if (chkDisabled.ok !== false || chkDisabled.checked.disabled_chk.error !== 'DISABLED') {
+    throw new Error('M5 fill --check reported ok on disabled checkbox: ' + JSON.stringify(chkDisabled));
+  }
+  const chkDanger = await call('fill', {}, {}, ['danger_chk']);
+  if (chkDanger.ok !== false || !chkDanger.checked.danger_chk.blocked) {
+    throw new Error('H5 fill --check bypassed SUBMIT_GUARD: ' + JSON.stringify(chkDanger));
+  }
+  const selDanger = await call('select', comboRef.ref, false, 'Delete Account', false);
+  if (!selDanger.blocked || selDanger.reason !== 'SUBMIT_GUARD') {
+    throw new Error('H5 select bypassed SUBMIT_GUARD: ' + JSON.stringify(selDanger));
+  }
+  const prSpaceAria = await call('press', ' ', '#aria_pay', {}, false);
+  const prEnterAria = await call('press', 'Enter', '#aria_pay', {}, false);
+  if (!prSpaceAria.blocked || !prEnterAria.blocked) {
+    throw new Error('H5 press Space/Enter on ARIA button bypassed SUBMIT_GUARD');
+  }
+  // H6: string "false" for per-step allowSubmit must NOT unlock SUBMIT_GUARD even when global allowSubmit=true
+  const badBatchBool = await call('runDomBatch', [{ op: 'click', ref: payRef.ref, allowSubmit: 'false', _stepIdx: 0 }], true);
+  if (badBatchBool.ok !== false || badBatchBool.exitCode !== 4) {
+    throw new Error('H6 runDomBatch accepted string "false" as allowSubmit=true: ' + JSON.stringify(badBatchBool));
+  }
+
+  // 5. Fill + sensitive field redaction (password + cc-number + textarea) + single input event on CE + CM6 + Shadow upload
+  const fillRes = await call('fill',
+    { name: 'Joel ÅÄÖ', password: 'NewPassword42', card_field: '4242424242424242', api_token: 'fixture_tok_777', country: 'Sweden', ce_bio: 'Hello CE åäö', cm_box: '{"acls":[]}', cm_secret: 'cm_top_secret_555', [shInpRef.ref]: 'shadow@example.com', [ifInpRef.ref]: 'iframe-note' },
+    { [shFileRef.ref]: { name: 'shadow.pdf', mime: 'application/pdf', b64: Buffer.from('%PDF-1.7').toString('base64') } },
+    ['agree']
+  );
+  if (!fillRes.ok || fillRes.filled.country.value !== 'se' || fillRes.filled.cm_box.mode !== 'cm6' || fillRes.attached[shFileRef.ref].size !== 8) {
+    throw new Error('Fill failed: ' + JSON.stringify(fillRes));
+  }
+  const fillJson = JSON.stringify(fillRes);
+  if (fillRes.filled.password.value !== '[REDACTED]' || fillRes.filled.card_field.value !== '[REDACTED]' || fillRes.filled.api_token.value !== '[REDACTED]' || fillRes.filled.cm_secret.value !== '[REDACTED]' ||
+      fillJson.includes('NewPassword42') || fillJson.includes('4242424242424242') || fillJson.includes('fixture_tok_777') || fillJson.includes('cm_top_secret_555')) {
+    throw new Error('H7/H9: sensitive field leaked in fill receipt: ' + JSON.stringify(fillRes.filled));
+  }
+  if ((await evalJs('window._ceInputs')) !== 1) throw new Error('Double input event on contenteditable');
+
+  // 6. select + non-destructive mismatch + async ARIA combobox
+  const selNative = await call('select', 'country', false, 'Germany', false);
+  if (!selNative.ok || selNative.value !== 'de') throw new Error('Native select failed');
+  const badFill = await call('fill', { country: 'NoSuchLand', nonexistent_x: 'abc' }, {}, []);
+  if (badFill.ok !== false || badFill.filled.country.error !== 'OPTION_NOT_FOUND' || (await evalJs("document.getElementById('f_country').value")) !== 'de') {
+    throw new Error('Non-destructive select mismatch failed');
+  }
+  // M4: Unmounted aria-controls="future_unmounted_listbox" MUST return pending:true (NEVER click #unrelated_listbox!),
+  // and concurrent select() calls use independent comboTokens!
+  await evalJs('window._unrelatedClicked = false');
+  const futInit = await call('select', '#btn_future_combo', true, 'Security Architect', false);
+  if (futInit.ok || !futInit.pending || !futInit.comboToken || (await evalJs('window._unrelatedClicked')) === true) {
+    throw new Error('M4 unmounted aria-controls leaked into unrelated listbox: ' + JSON.stringify(futInit));
+  }
+  const selAria = await call('select', comboRef.ref, false, 'Security Architect', false);
+  if (!selAria.ok || selAria.chosen !== 'Security Architect' || (await evalJs('window._unrelatedClicked')) === true) {
+    throw new Error('M4 scoped ARIA select failed or clicked unrelated listbox: ' + JSON.stringify(selAria));
+  }
+  // Retry futInit with its own comboToken AFTER selAria opened #listbox -> MUST STILL stay pending (NOT click #listbox!)
+  const futRetry = await call('pickOption', '#btn_future_combo', 'Security Architect', false, futInit.comboToken);
+  if (futRetry.ok || !futRetry.pending) {
+    throw new Error('M4 concurrent comboToken leaked into second combobox listbox: ' + JSON.stringify(futRetry));
+  }
+  // R4-M4: If the tracked combobox is replaced/removed in DOM, comboToken MUST abort with STALE_COMBO (NEVER fall back to global listboxes!)
+  await evalJs("document.getElementById('btn_future_combo').remove(); 'ok'");
+  const futStale = await call('pickOption', '#btn_future_combo', 'Security Architect', false, futInit.comboToken);
+  if (futStale.ok || futStale.pending !== false || futStale.error !== 'STALE_COMBO' || (await evalJs('window._unrelatedClicked')) === true) {
+    throw new Error('R4-M4 disconnected combobox token fell back to global listbox: ' + JSON.stringify(futStale));
+  }
+  const asyncInit = await call('select', '#btn_async_combo', true, 'Async Choice', false);
+  if (asyncInit.ok || !asyncInit.pending || asyncInit.visibleOptions !== 0) throw new Error('Async ARIA pending check failed');
+  let asyncPick = null;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    await new Promise(r => setTimeout(r, 25));
+    asyncPick = await call('pickOption', '#btn_async_combo', 'Async Choice', false, asyncInit.comboToken);
+    if (asyncPick.ok || !asyncPick.pending) break;
+  }
+  if (!asyncPick || !asyncPick.ok || asyncPick.chosen !== 'Async Choice') throw new Error('Async ARIA pick failed: ' + JSON.stringify(asyncPick));
+
+  // 7. Coalesced runDomBatch + guard abort
+  const cb = await call('runDomBatch', [
+    { op: 'read', max: 80, _stepIdx: 0 },
+    { op: 'scroll', dir: 'down', px: 400, _stepIdx: 1 },
+    { op: 'scroll', dir: 'top', px: 0, _stepIdx: 2 },
+    { op: 'click', ref: payRef.ref, _stepIdx: 3 },
+  ], false);
+  if (cb.ok !== false || cb.failedStep !== 3 || cb.exitCode !== 4) {
+    throw new Error('Coalesced batch submit guard abort failed: ' + JSON.stringify(cb));
+  }
+
+  // 8. press + stale ref + deep read + password redaction in read --forms
+  const prKey = await call('press', 'Enter', '#f_name', { meta: true, shift: true }, false);
+  if (!prKey.ok || (await evalJs('window._keys[0].meta')) !== true) throw new Error('Press failed');
+  await evalJs("document.getElementById('shadow-host').shadowRoot.getElementById('sh_btn').remove()");
+  const stale = await call('click', shBtnRef.ref, false, false, '', false, {});
+  if (stale.ok || stale.error !== 'STALE_REF') throw new Error('Stale ref detection failed');
+  const readRes = await call('read', { max: 1000, links: true, buttons: true, forms: true });
+  if (!readRes.forms.some(f => f.id === 'sh_inp') || !readRes.buttons.some(b => b.text === 'Frame Action')) {
+    throw new Error('Deep read missed shadow/iframe');
+  }
+  const readJson = JSON.stringify(readRes);
+  if (readJson.includes('NewPassword42') || readJson.includes('4242424242424242') || readJson.includes('fixture_tok_777') || readJson.includes('ce_super_secret_888') || readJson.includes('sh_secret_xyz') || readJson.includes('§')) {
+    throw new Error('H7/H9: sensitive value leaked in read output');
+  }
+
+  // 9. M9 + H9: Passive network capture (bounded preview, URL sanitization, shrinking max, late response after stop ignored, third-party wrapper preserved)
+  await evalJs("window.fetch.__tag = 'orig-fetch'; 'ok'");
+  const netStart = await call('net', 'start', { max: 20, captureBodies: true });
+  if (!netStart.ok || !netStart.recording || netStart.max !== 20) throw new Error('net start failed');
+  await evalJs(`(async () => {
+    for (let i = 0; i < 12; i++) {
+      await fetch('data:application/json,' + encodeURIComponent(JSON.stringify({ idx: i })));
+    }
+    await new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', 'data:text/plain,hello-xhr-secret');
+      xhr.onload = () => resolve();
+      xhr.onerror = () => resolve();
+      xhr.send();
+    });
+    return 'done';
+  })()`);
+  // Shrink max from 20 to 10 while active -> must trim immediately!
+  const netShrink = await call('net', 'start', { max: 10, captureBodies: true });
+  if (!netShrink.alreadyActive || netShrink.count !== 10) throw new Error('M9: shrinking max did not trim buffer: ' + JSON.stringify(netShrink));
+  const netRead = await call('net', 'read', {});
+  if (netRead.count !== 10 || !netRead.entries.some(e => e.kind === 'xhr' && e.bodyPreview === 'hello-xhr-secret' && !e.url.includes('hello-xhr-secret'))) {
+    throw new Error('H9/M9 net capture or URL sanitization failed: ' + JSON.stringify(netRead));
+  }
+  // Delayed fetch that resolves AFTER net('stop') MUST NOT be recorded!
+  await evalJs(`(() => {
+    const orig = window.fetch;
+    window._latePromise = new Promise(res => setTimeout(res, 60)).then(() => orig('data:text/plain,late-after-stop'));
+    window._thirdPartyWrapper = function(...a) { return orig.apply(this, a); };
+    window._thirdPartyWrapper.__thirdParty = true;
+    window.fetch = window._thirdPartyWrapper;
+    return 'ok';
+  })()`);
+  const netStop = await call('net', 'stop', {});
+  if (!netStop.ok || netStop.recording !== false) throw new Error('net stop failed');
+  // Third-party wrapper installed after net('start') MUST NOT be clobbered by stop!
+  if ((await evalJs("Boolean(window.fetch && window.fetch.__thirdParty)")) !== true) {
+    throw new Error('M9: net stop clobbered later third-party fetch wrapper');
+  }
+  await evalJs("window._latePromise");
+  await new Promise(r => setTimeout(r, 30));
+  const netAfterStop = await call('net', 'read', { filter: 'late-after-stop' });
+  if (netAfterStop.count !== 0) throw new Error('M9: late fetch after stop was recorded!');
+
+  // 10. locateForOs (iframe border+padding offset + SUBMIT_GUARD + hover) + locatePairForOs + scrollInfo
+  const locIf = await call('locateForOs', ifBtnRef.ref, false, false, { checkSubmit: true });
+  const ifRect = await evalJs("(() => { const fr = document.getElementById('inner-frame').getBoundingClientRect(); const br = document.getElementById('inner-frame').contentDocument.getElementById('if_btn').getBoundingClientRect(); return { fx: Math.round(fr.left + 10 + br.left + br.width/2), fy: Math.round(fr.top + 10 + br.top + br.height/2) }; })()");
+  if (!locIf.ok || Math.abs(locIf.vx - ifRect.fx) > 2 || Math.abs(locIf.vy - ifRect.fy) > 2) {
+    throw new Error('M11: iframe border+padding offset mismatch: ' + JSON.stringify({ locIf, ifRect }));
+  }
+  const locBlk = await call('locateForOs', '#sub_inner_span', true, false, { checkSubmit: true });
+  if (locBlk.ok || !locBlk.blocked) throw new Error('H5: locateForOs child span missed SUBMIT_GUARD');
+  // H4: Container whose center hits a blocked submit button (directly OR inside a same-origin iframe!) MUST be blocked!
+  const locWrapBlk = await call('locateForOs', '#wrap_sub_box', true, false, { checkSubmit: true, checkHitPoint: true });
+  if (locWrapBlk.ok || !locWrapBlk.blocked) throw new Error('H4: locateForOs container hitting child submit button was not blocked: ' + JSON.stringify(locWrapBlk));
+  const locIfWrapBlk = await call('locateForOs', '#wrap_iframe_submit', true, false, { checkSubmit: true, checkHitPoint: true });
+  const locIfDirectBlk = await call('locateForOs', '#sub-frame', true, false, { checkSubmit: true, checkHitPoint: true });
+  if (locIfWrapBlk.ok || !locIfWrapBlk.blocked || locIfDirectBlk.ok || !locIfDirectBlk.blocked) {
+    throw new Error('R4-H4: locateForOs hitting blocked submit inside same-origin iframe was not blocked: ' + JSON.stringify({ locIfWrapBlk, locIfDirectBlk }));
+  }
+  const pairRes = await call('locatePairForOs', '#btn_save', '#btn_draft', true);
+  if (!pairRes.ok || !pairRes.from.inViewport || !pairRes.to.inViewport) throw new Error('M11: locatePairForOs failed');
+  await evalJs("window._hovered = false; document.getElementById('btn_save').addEventListener('mouseover', () => { window._hovered = true; });");
+  const locHov = await call('locateForOs', '#btn_save', true, false, { dispatchHover: true });
+  if (!locHov.ok || (await evalJs('window._hovered')) !== true) throw new Error('locateForOs dispatchHover failed');
+  // M5: Shadow DOM input focus verification via getRootNode().activeElement
+  const locShFocus = await call('locateForOs', shInpRef.ref, false, false, { focus: true });
+  if (!locShFocus.ok || locShFocus.focused !== true) {
+    throw new Error('M5: Shadow DOM input focus check returned false: ' + JSON.stringify(locShFocus));
+  }
+  const si = await call('scrollInfo');
+  if (si.scrollH < 2000 || si.maxScrollY <= 0 || si.dpr < 1) throw new Error('scrollInfo failed');
+
+  // 11. Deterministic JS latency ratchet on a 1,500-node DOM with 200 labeled inputs (guards O(1) labelMap & isInteractiveEl)
+  const jsPerf = await evalJs(`(() => {
+    const box = document.createElement('div');
+    box.id = 'perf-lab';
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < 200; i++) {
+      const wrap = document.createElement('div');
+      const sp = document.createElement('span'); sp.textContent = 'row ' + i;
+      const lbl = document.createElement('label'); lbl.htmlFor = 'pf_' + i; lbl.textContent = 'Field ' + i;
+      const inp = document.createElement('input'); inp.id = 'pf_' + i; inp.type = 'text';
+      const btn = document.createElement('button'); btn.type = 'button'; btn.textContent = 'Act ' + i;
+      const p1 = document.createElement('div'); const p2 = document.createElement('span'); p2.textContent = 'pad';
+      wrap.append(sp, lbl, inp, btn, p1, p2);
+      frag.appendChild(wrap);
+    }
+    box.appendChild(frag);
+    document.body.appendChild(box);
+    window.__sctl.snapshot({ maxText: 4000, maxRefs: 150 }); // warmup
+    const t0 = performance.now();
+    window.__sctl.snapshot({ maxText: 4000, maxRefs: 150 });
+    const snapMs = performance.now() - t0;
+    const t1 = performance.now();
+    window.__sctl.read({ max: 4000, links: true, buttons: true, forms: true });
+    const readMs = performance.now() - t1;
+    box.remove();
+    return { snapMs: +snapMs.toFixed(2), readMs: +readMs.toFixed(2) };
+  })()`);
+  const perfBudgetMs = process.env.CI ? 250 : 25;
+  if (jsPerf.snapMs >= perfBudgetMs || jsPerf.readMs >= perfBudgetMs) {
+    throw new Error('JS DOM latency regression on 1500-node DOM (budget ' + perfBudgetMs + 'ms): ' + JSON.stringify(jsPerf));
+  }
+
+  cdp.ws.close();
+  console.log('ALL_CDP_RUNTIME_AND_FUZZ_OK');
+} finally {
+  chrome.kill('SIGKILL');
+  await new Promise((r) => { chrome.once('exit', r); setTimeout(r, 300); });
+  try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+}
+"""
+    p, ms = run(["node", "--input-type=module", "-e", js_driver], env={"CHROME_BIN": chrome_bin, "RUNTIME_JS": RUNTIME_JS}, timeout=30)
+    assert p.returncode == 0 and "ALL_CDP_RUNTIME_AND_FUZZ_OK" in p.stdout, (p.returncode, p.stdout, p.stderr)
+    return f"v7 strict-CSP+H5-matrix+H9-redaction+M8-monotonic+M9-net+M11-iframeBorder+L3-xOrigin+30x-fuzz ok ({ms:.0f}ms)"
+
+
+# ---------------------------------------------------------------------------
+# Part 4: Native standalone mac-use CLIs + M18 custom SHARE_DIR install
+# ---------------------------------------------------------------------------
+
+def test_standalone_native_clis_and_custom_install():
+    p1, m1 = run([CLIP_BIN, "info"])
+    assert p1.returncode == 0 and "types" in json.loads(p1.stdout), p1.stderr
+
+    p2, m2 = run([NOTIFY_BIN, "Smoke", "--dry-run"])
+    assert p2.returncode == 0 and json.loads(p2.stdout)["dryRun"] is True, p2.stderr
+    # L2: 139 ASCII + emoji surrogate pair in --hook mode must truncate safely without JSON serialization failure
+    hook_payload = json.dumps({"message": ("a" * 139) + "🚀", "cwd": "/tmp/test"})
+    p2u, _ = run([NOTIFY_BIN, "--hook", "--dry-run"], input_text=hook_payload)
+    assert p2u.returncode == 0, (p2u.returncode, p2u.stdout, p2u.stderr)
+    nu = json.loads(p2u.stdout)
+    assert nu.get("ok") is True and len(nu["message"]) <= 140, nu
+
+    with tempfile.NamedTemporaryFile(prefix="mfc-", delete=False) as tf:
+        tmp_path = tf.name
+    try:
+        p3, _ = run([FILES_BIN, "tags-add", "TestTag", tmp_path])
+        assert p3.returncode == 0 and json.loads(p3.stdout)["ok"] is True, p3.stderr
+        p4, m4 = run([FILES_BIN, "tags-get", tmp_path])
+        assert "TestTag" in json.loads(p4.stdout)[0]["tags"], p4.stdout
+        p5, _ = run([FILES_BIN, "tags-rm", "TestTag", tmp_path])
+        assert p5.returncode == 0 and json.loads(p5.stdout)["files"][0]["tags"] == [], p5.stdout
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+    # L1 + M18: Verify custom BIN_DIR + SHARE_DIR containing a SPACE works for BOTH mac-ax-ctl AND safari-ctl!
+    with tempfile.TemporaryDirectory(prefix="macuse-inst-") as td:
+        bdir = os.path.join(td, "my bin dir")
+        sdir = os.path.join(td, "my share dir")
+        tbuild = os.path.join(td, "my build dir")
+        ax_sock = os.path.join(td, "axsock")
+        sf_sock = os.path.join(td, "sfsock")
+        os.makedirs(ax_sock, mode=0o700)
+        os.makedirs(sf_sock, mode=0o700)
+        p_inst = subprocess.run(
+            ["bash", str(REPO_ROOT / "build.sh")],
+            env={**os.environ, "INSTALL": "1", "BUILD_DIR": tbuild, "BIN_DIR": bdir, "SHARE_DIR": sdir},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert p_inst.returncode == 0, (p_inst.stdout, p_inst.stderr)
+
+        p_chrome = subprocess.run([os.path.join(bdir, "chrome-ctl"), "--port", "1", "status"], capture_output=True, text=True, timeout=15)
+        assert p_chrome.returncode == 0 and json.loads(p_chrome.stdout)["running"] is False, p_chrome
+        assert not [l for l in subprocess.run(["otool", "-L", CHROME_CTL_BIN], capture_output=True, text=True).stdout.splitlines()[1:] if "/libSystem." not in l and "clang_rt" not in l and "libc++" not in l], "chrome-ctl must only link libSystem"
+        p_doc = subprocess.run(
+            [os.path.join(bdir, "mac-ax-ctl"), "doctor"],
+            env={**os.environ, "MAC_AX_CTL_SOCK_DIR": ax_sock},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert p_doc.returncode == 0 and json.loads(p_doc.stdout)["ok"] is True, p_doc.stderr
+        p_st = subprocess.run(
+            [os.path.join(bdir, "mac-ax-ctl"), "daemon", "status"],
+            env={**os.environ, "MAC_AX_CTL_SOCK_DIR": ax_sock},
+            capture_output=True, text=True, timeout=15,
+        )
+        st = json.loads(p_st.stdout)
+        assert st.get("running") is True and os.path.realpath(sdir) in st["version"], f"Expected custom SHARE_DIR {sdir} in ax daemon version: {st}"
+        subprocess.run([os.path.join(bdir, "mac-ax-ctl"), "daemon", "stop"], env={**os.environ, "MAC_AX_CTL_SOCK_DIR": ax_sock}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # Also verify safari-ctl + safari-ctld + safari-runtime.js resolve from the space-containing custom SHARE_DIR!
+        clean_sf_env = {k: v for k, v in os.environ.items() if k not in ("SAFARI_CTL_RUNTIME", "MAC_USE_SHARE_DIR")}
+        clean_sf_env["SAFARI_CTL_SOCK_DIR"] = sf_sock
+        p_sf = subprocess.run(
+            [os.path.join(bdir, "safari-ctl"), "snapshot", "active", "--interactive-only", "--max-refs", "5"],
+            env=clean_sf_env,
+            capture_output=True, text=True, timeout=15,
+        )
+        assert p_sf.returncode == 0 and json.loads(p_sf.stdout).get("ok") is True, (p_sf.stdout, p_sf.stderr)
+        p_sfst = subprocess.run(
+            [os.path.join(bdir, "safari-ctl"), "daemon", "status"],
+            env=clean_sf_env,
+            capture_output=True, text=True, timeout=15,
+        )
+        sfst = json.loads(p_sfst.stdout)
+        assert sfst.get("running") is True and os.path.realpath(sdir) in sfst["version"] and sfst.get("runtime", "").startswith(os.path.realpath(sdir)), f"Expected custom SHARE_DIR {sdir} in safari daemon status: {sfst}"
+        subprocess.run([os.path.join(bdir, "safari-ctl"), "daemon", "stop"], env=clean_sf_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    return f"clip-ctl {m1:.1f}ms, mac-notify+unicode {m2:.1f}ms, mac-files-ctl {m4:.1f}ms, space SHARE_DIR (ax+safari) ok"
+
+
+def test_zero_inject_cold_read_and_persistent_client():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("safari_ctl_client", str(REPO_ROOT / "lib" / "safari_ctl_client.py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["safari_ctl_client"] = mod
+    spec.loader.exec_module(mod)
+    SafariCtlClient = mod.SafariCtlClient
+
+    with tempfile.TemporaryDirectory(prefix="sctl-keepalive-") as td:
+        os.chmod(td, 0o700)
+        with SafariCtlClient(
+            sock_dir=td,
+            cli_bin=SAFARI_BIN,
+            daemon_bin=BUILD_DIR / "safari-ctld",
+            runtime_path=RUNTIME_JS,
+        ) as client:
+            st0 = client.daemon_status()
+            assert st0["ok"] is True and st0["running"] is True, st0
+            assert client.connect_count == 1
+            inits_before = st0["runtimeInits"]
+
+            # Cold plain `read` uses zero-injection fast path (or already-loaded runtime) -> 0 runtimeInits!
+            r0 = client.read("active", max_chars=500)
+            assert r0.get("ok") is True and "url" in r0, r0
+            st1 = client.daemon_status()
+            assert st1["runtimeInits"] == inits_before, f"Expected 0 runtimeInits on plain read, got {st1['runtimeInits'] - inits_before}"
+
+            # 8 rapid calls on the SAME persistent socket (connect_count stays 1)
+            times = []
+            for _ in range(8):
+                t0 = time.perf_counter()
+                rr = client.read("active", max_chars=500)
+                times.append((time.perf_counter() - t0) * 1000)
+                assert rr.get("ok") is True
+            assert client.connect_count == 1, f"Expected single keep-alive socket, got {client.connect_count}"
+
+            # Restart daemon -> client must auto-reconnect transparently!
+            client.call("daemon", "stop")
+            time.sleep(0.05)
+            st2 = client.daemon_status()
+            assert st2["ok"] is True and st2["running"] is True
+            assert client.connect_count >= 2, f"Expected reconnect after stop, got {client.connect_count}"
+            client.call("daemon", "stop")
+
+    med = sorted(times)[len(times) // 2]
+    return f"keep-alive 1 sock/10 calls, 0 runtimeInits on cold read, persistent read med={med:.1f}ms"
+
+
+class ChromeCli:
+    """Runs chrome-ctl against one port. Returns parsed JSON; raises RuntimeError with the tool's error text."""
+
+    def __init__(self, port, env=None):
+        self.port = port
+        self.env = env
+
+    def raw(self, *args, input_text=None):
+        return run([CHROME_CTL_BIN, "--port", str(self.port), *args], input_text=input_text, env=self.env)[0]
+
+    def __call__(self, *args, input_text=None):
+        p = self.raw(*args, input_text=input_text)
+        if p.returncode not in (0, 3):  # 3: the page answered ok:false
+            raise RuntimeError(json.loads(p.stderr)["error"])
+        return json.loads(p.stdout)
+
+    def tabs(self, *args):
+        return self("tabs", *args)["tabs"]
+
+
+def free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_chrome_hostile_replies():
+    """chrome-ctl must turn any broken reply into rc 2 with a JSON error: no crash, no hang, no non-loopback connection."""
+    import base64
+    import hashlib
+    import re
+    import socket
+    import struct
+    import threading
+
+    def http_reply(body, length=None, status="200 OK"):
+        return f"HTTP/1.1 {status}\r\ncontent-length: {len(body) if length is None else length}\r\n\r\n".encode() + body
+
+    def frame(payload, first=0x81, length=None):
+        n = len(payload) if length is None else length
+        return bytes([first]) + (bytes([n]) if n < 126 else b"\x7e" + struct.pack("!H", n) if n < 65536 else b"\x7f" + struct.pack("!Q", n)) + payload
+
+    srv = socket.create_server(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    tab = lambda ws: http_reply(json.dumps([{"type": "page", "url": "u", "title": "t", "id": "1", "webSocketDebuggerUrl": ws}]).encode())
+    good_tab = tab(f"ws://127.0.0.1:{port}/devtools/1")
+    state = {}
+
+    def read_request(c):
+        """One whole masked text frame; False when the client closes."""
+        take = lambda n: c.recv(n, socket.MSG_WAITALL)
+        head = take(2)
+        if len(head) < 2 or head[0] & 15 != 1:
+            return False
+        n = head[1] & 127
+        if n > 125:
+            n = int.from_bytes(take(2 if n == 126 else 8), "big")
+        return len(take(n + 4)) == n + 4
+
+    def answer(c):
+        req = b""
+        while b"\r\n\r\n" not in req and (part := c.recv(65536)):
+            req += part
+        if b"Upgrade: websocket" not in req:
+            c.sendall(state["http"])
+            return
+        key = re.search(rb"Sec-WebSocket-Key: (\S+)", req)[1]
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        c.sendall(b"HTTP/1.1 101 OK\r\nSec-WebSocket-Accept: " + (state.get("accept") or accept) + b"\r\n\r\n")
+        if not state.get("accept"):
+            for reply in state["ws"] if isinstance(state["ws"], list) else [state["ws"]]:
+                if not read_request(c):
+                    return
+                state["asked"] = state.get("asked", 0) + 1
+                c.sendall(reply)
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            with c:
+                try:
+                    answer(c)
+                except OSError:
+                    pass  # chrome-ctl hung up early, as it should on a bad reply
+
+    threading.Thread(target=serve, daemon=True).start()
+    cli = ChromeCli(port)
+    bad_http = [
+        b"", b"garbage\r\n\r\n", b"HTTP/1.1 200 OK\r\n", http_reply(b"[]", length=99), http_reply(b"[]", length=2**63),
+        http_reply(b"nope", status="404 Not Found"), http_reply(b""), http_reply(b"[{]"), http_reply(b'["\\u12"]'), http_reply(b'["\\'),
+        http_reply(b"[" * 200000), http_reply(b'{"a":' * 5000), b"X" * 200000,
+        tab("ws://example.com:9222/x"), tab("ws://127.0.0.1.example.com:9222/x"), tab("ws://127.0.0.1:99999/x"), tab("wss://127.0.0.1:1/x"),
+    ]
+    ok = b'{"id": 1, "result": {"result": {"value": "fine"}}}'
+    bad_ws = [
+        b"", frame(ok, length=200), frame(b"", length=2**62), frame(b"not json"), frame(ok, first=0x88), b"\x81\xfe" + ok,
+        frame(b'{"id": 1, "error": {"message": "x"}}'), frame(b'{"id": 1, "result": {"exceptionDetails": {}}}'), frame(b"[1]"),
+    ]
+    n = 0
+    try:
+        for reply in bad_http:
+            state = {"http": reply, "ws": frame(ok)}
+            p = cli.raw("eval", "active", "1")
+            assert p.returncode == 2 and json.loads(p.stderr)["ok"] is False, (reply[:80], p)
+            n += 1
+        for reply in bad_ws:
+            state = {"http": good_tab, "ws": reply}
+            p = cli.raw("eval", "active", "1")
+            assert p.returncode == 2 and json.loads(p.stderr)["ok"] is False, (reply[:80], p)
+            n += 1
+        # A page that needs the runtime costs three evaluations: plain read, inject, full read (no second probe)
+        value = lambda i, v: frame(json.dumps({"id": i, "result": {"result": {"value": v}}}).encode())
+        state = {"http": good_tab, "ws": [value(1, "__NEED_FULL__"), value(2, False), value(3, '{"text": "body"}'), value(4, "extra")]}
+        p = cli.raw("read", "active")
+        assert p.returncode == 0 and "body" in p.stdout and state["asked"] == 3, (state["asked"], p)
+        # Wrongly typed fields read as empty, also in the raw TSV output
+        for bad in (7, True, None, [1], {"a": 1}):
+            state = {"http": http_reply(json.dumps([{"type": "page", "url": bad, "title": bad, "id": bad, "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/x"}]).encode())}
+            p = cli.raw("tabs", "--tsv")
+            assert p.returncode == 0 and p.stdout.count("\t") >= 1 and p.stdout.strip("\n").split("\t")[-1] == "", (bad, p)
+            t = json.loads(cli.raw("tabs").stdout)
+            t = (t["tabs"] if isinstance(t, dict) else t)[0]
+            assert t["url"] == "" and t["title"] == "", (bad, t)
+        state = {"http": good_tab, "ws": frame(ok), "accept": b"wrong"}
+        assert "rejected" in cli.raw("eval", "active", "1").stderr
+        # Events and split messages before the answer are fine
+        state = {"http": good_tab, "ws": frame(b'{"method": "Event"}') + frame(ok[:20], first=0x01) + frame(ok[20:], first=0x80)}
+        p = cli.raw("eval", "active", "1")
+        assert p.returncode == 0 and p.stdout == "fine\n", p
+    finally:
+        srv.close()
+
+    for args in (["--port", "0", "tabs"], ["--port", "x", "tabs"], ["--port", "70000", "tabs"]):
+        p, _ = run([CHROME_CTL_BIN, *args])
+        assert p.returncode == 2 and "Port must be" in p.stderr, p
+
+    # stop must never signal a process that merely reused the number in an old pid file
+    with tempfile.TemporaryDirectory(prefix="chrome-stop-") as state:
+        lonely = free_port()
+        bystander = subprocess.Popen(["/bin/sleep", "30"])
+        try:
+            pid_file = Path(state, f"chrome-{lonely}.pid")
+            pid_file.write_text(f"{bystander.pid}\n")
+            res = ChromeCli(lonely, {"MAC_USE_STATE_DIR": state})("stop")
+            time.sleep(0.05)
+            assert res["stopped"] is False and res["pid"] is None and bystander.poll() is None, res
+            assert not pid_file.exists()
+        finally:
+            bystander.kill()
+            bystander.wait()
+    return f"{n} hostile replies + bad ports rejected, stop spares a reused pid"
+
+
+def test_chrome_cdp_live():
+    import http.server
+    import threading
+
+    # Live Chrome CDP end-to-end test + benchmark
+    chrome_bin = _resolve_chrome_bin()
+    if not chrome_bin:
+        return "Chrome absent, skipped CDP"
+
+    # Local fixture HTTP server
+    html_page = (
+        "<!doctype html><html><head><title>CDP Fast Fixture</title></head><body>"
+        "<h1>Fast Page</h1><p id='status'>initial</p>"
+        "<button id='btn' onclick=\"document.getElementById('status').textContent='clicked'\">Click Me</button>"
+        "<button id='sub' type='submit'>Submit Order</button>"
+        "<div id='sec' contenteditable='true' aria-label='BankID secret'>TOP-SECRET-1234</div>"
+        "</body></html>"
+    ).encode("utf-8")
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html_page)
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    http_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    cdp_port = free_port()
+    cdp = ChromeCli(cdp_port)
+
+    with tempfile.TemporaryDirectory(prefix="chrome-cdp-test-") as prof:
+        url = f"http://127.0.0.1:{http_port}/"
+        proc = subprocess.Popen(
+            [
+                chrome_bin, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                f"--remote-debugging-port={cdp_port}", f"--user-data-dir={prof}",
+                url,
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            # Wait for Chrome CDP ready
+            deadline = time.monotonic() + 10.0
+            ready = False
+            while time.monotonic() < deadline:
+                if cdp("status")["tabCount"] >= 1:
+                    ready = True
+                    break
+                time.sleep(0.05)
+            assert ready, "Headless Chrome CDP did not become ready"
+
+            # Open 3 additional tabs via CDP /json/new so we have 4 tabs for parallel read-all
+            for idx in (2, 3, 4):
+                cdp("open", f"{url}?t={idx}", "--wait")
+            assert len(cdp.tabs()) >= 4, cdp.tabs()
+            # H7 secret redaction on sensitive contenteditable via fast-path fallback
+            rd = cdp("read", "active")
+            assert rd["ok"] is True and "TOP-SECRET-1234" not in rd["text"], rd
+
+            # Snapshot + click @eN + SUBMIT_GUARD check
+            snap = cdp("snapshot", "active")
+            btn_ref = next(r["ref"] for r in snap["refs"] if r.get("text") == "Click Me")
+            sub_ref = next(r["ref"] for r in snap["refs"] if r.get("text") == "Submit Order")
+            clk = cdp("click", "active", btn_ref)
+            assert clk["ok"] is True, clk
+            rd2 = cdp("read", "active")
+            assert "clicked" in rd2["text"], rd2
+            # Submit guard must block without allow_submit
+            sub_res = cdp("click", "active", sub_ref)
+            assert sub_res.get("ok") is False and sub_res.get("blocked") is True, f"Expected SUBMIT_GUARD block: {sub_res}"
+
+            # Batch (click + read in 1 CDP evaluate)
+            b_res = cdp("batch", "active", "-", input_text=json.dumps([{"op": "click", "ref": btn_ref}, {"op": "read", "max": 500}]))
+            assert b_res.get("ok") is True and len(b_res.get("receipt", [])) == 2, b_res
+
+            # Parallel read-all across 4 tabs
+            t_ra = time.perf_counter()
+            ra = cdp("read-all")
+            ra_ms = (time.perf_counter() - t_ra) * 1000
+            assert ra["ok"] is True and ra["count"] == 4, ra
+
+            # Benchmark whole CLI calls, process start included
+            r_times = []
+            c_times = []
+            for _ in range(10):
+                t0 = time.perf_counter()
+                cdp("read", "active")
+                r_times.append((time.perf_counter() - t0) * 1000)
+                t0 = time.perf_counter()
+                cdp("click", "active", btn_ref)
+                c_times.append((time.perf_counter() - t0) * 1000)
+
+            assert cdp("tabs", "--urls")["count"] == 4
+            assert cdp("status")["running"] is True
+            assert cdp("wait", "active", "document.readyState === 'complete'")["ok"] is True
+            # Active tab close guard must block literal "active", numeric "1:1", and active URL/title substring without --force
+            assert "--force" in cdp.raw("close", "active").stderr
+            active_tab = next(t for t in cdp.tabs() if t.get("active"))
+            active_query = "?" + active_tab["url"].split("?", 1)[1] if "?" in active_tab["url"] else active_tab["url"]
+            assert "--force" in cdp.raw("close", "1:1").stderr, "close 1:1 bypassed active-tab guard"
+            assert "--force" in cdp.raw("close", active_query).stderr, f"close {active_query} bypassed active-tab guard"
+            assert len(cdp.tabs()) == 4
+
+            # SUBMIT_GUARD matrix on non-form type=button controls (English + Swedish + NFD decomposed + benign control witness)
+            # plus fill --allow-submit on dangerous <select> option and press Enter exit 3!
+            guard_js = """(() => {
+              window.__guardClicks = [];
+              const host = document.createElement('div');
+              host.id = 'guard-matrix';
+              const labels = [
+                'Checkout', 'Place order', 'Place your order', 'Complete order', 'Complete payment', 'Order',
+                'Buy now', 'Transfer funds', 'Send', 'Subscribe',
+                'Slutför köp', 'Slutför köpet', 'Genomför köpet', 'Slutför betalning', 'Slutför din beställning',
+                'Lägg beställning', 'Beställ', 'Till kassan', 'Överför', 'Prenumerera', 'Skicka',
+                'Ko\\u0308p', 'O\\u0308verfo\\u0308r',
+                'Show details'
+              ];
+              labels.forEach((lbl, idx) => {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.id = 'gb-' + idx;
+                b.textContent = lbl;
+                b.addEventListener('click', () => window.__guardClicks.push(lbl));
+                host.appendChild(b);
+              });
+              const sel = document.createElement('select');
+              sel.id = 'pay-method';
+              sel.name = 'payment';
+              sel.innerHTML = '<option value="none">Select</option><option value="bank">Bank transfer</option>';
+              host.appendChild(sel);
+              document.body.appendChild(host);
+              return true;
+            })()"""
+            assert cdp("eval", "active", guard_js) is True
+            guarded_labels = (
+                "Checkout", "Place order", "Place your order", "Complete order", "Complete payment", "Order",
+                "Buy now", "Transfer funds", "Send", "Subscribe",
+                "Slutför köp", "Slutför köpet", "Genomför köpet", "Slutför betalning", "Slutför din beställning",
+                "Lägg beställning", "Beställ", "Till kassan", "Överför", "Prenumerera", "Skicka",
+                "Ko\u0308p", "O\u0308verfo\u0308r",
+            )
+            for idx, lbl in enumerate(guarded_labels):
+                p_blk = cdp.raw("click", "active", f"#gb-{idx}", "--css")
+                assert p_blk.returncode == 3, (lbl, p_blk.returncode, p_blk.stdout, p_blk.stderr)
+                blk_obj = json.loads(p_blk.stdout)
+                assert blk_obj.get("ok") is False and blk_obj.get("reason") == "SUBMIT_GUARD", (lbl, blk_obj)
+            # press Enter on a guarded button must also return exit 3 (G9)
+            p_ent = cdp.raw("press", "active", "Enter", "#gb-0")
+            assert p_ent.returncode == 3 and json.loads(p_ent.stdout).get("reason") == "SUBMIT_GUARD", (p_ent.returncode, p_ent.stdout, p_ent.stderr)
+            assert cdp("eval", "active", "window.__guardClicks") == [], "SUBMIT_GUARD leaked click to page"
+            # Benign control button still clicks cleanly
+            p_ok = cdp.raw("click", "active", f"#gb-{len(guarded_labels)}", "--css")
+            assert p_ok.returncode == 0, (p_ok.returncode, p_ok.stdout, p_ok.stderr)
+            assert cdp("eval", "active", "window.__guardClicks") == ["Show details"]
+            # fill --allow-submit unlocks dangerous select option while default fill blocks it (C3)
+            p_fblk = cdp.raw("fill", "active", '{"payment":"Bank transfer"}')
+            assert p_fblk.returncode == 3 and json.loads(p_fblk.stdout).get("reason") == "SUBMIT_GUARD", (p_fblk.returncode, p_fblk.stdout, p_fblk.stderr)
+            p_fok = cdp.raw("fill", "active", '{"payment":"Bank transfer"}', "--allow-submit")
+            assert p_fok.returncode == 0 and json.loads(p_fok.stdout).get("ok") is True, (p_fok.returncode, p_fok.stdout, p_fok.stderr)
+
+            # Text survives both ways: JSON escapes, raw output, non-ASCII needles and lone surrogates
+            text = 'å😀"\\\u2028\x7f'
+            assert cdp.raw("eval", "active", "-", input_text=json.dumps(text)).stdout == text + "\n"
+            assert cdp("eval", "active", "({a: ['å', null, 1.5], e: {}})") == {"a": ["å", None, 1.5], "e": {}}
+            assert cdp.raw("eval", "active", "['\\ud83d']").stdout == '["\\ud83d"]\n'
+            cdp.raw("eval", "?t=3", "document.title = 'ÄLG'")
+            assert len(cdp.tabs("älg")) == 1
+            assert "JS exception: Error: nej" in cdp.raw("eval", "active", "throw new Error('nej')").stderr
+
+            non_active_q = "?t=4" if active_query != "?t=4" else "?t=3"
+            closed = cdp("close", non_active_q)
+            assert closed["url"].endswith(non_active_q) and len(cdp.tabs()) == 3, closed
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            srv.shutdown()
+
+    # launch --headless with READ-ONLY shareDir (simulates Homebrew Cellar pkgshare) and separate stateDir
+    with tempfile.TemporaryDirectory(prefix="chrome-ro-share-") as ro_share, \
+         tempfile.TemporaryDirectory(prefix="chrome-state-") as state_dir:
+        shutil.copy2(RUNTIME_JS, os.path.join(ro_share, "safari-runtime.js"))
+        os.chmod(ro_share, 0o555)
+        try:
+            lport = free_port()
+            lcdp = ChromeCli(lport, {"MAC_USE_SHARE_DIR": ro_share, "MAC_USE_STATE_DIR": state_dir})
+            try:
+                launched = lcdp("launch", "--headless")
+                assert launched["running"] is True and launched["alreadyRunning"] is False, launched
+                assert launched["profile"].startswith(state_dir), launched
+                assert os.path.exists(os.path.join(state_dir, f"chrome-{lport}.pid")), os.listdir(state_dir)
+                assert os.listdir(ro_share) == ["safari-runtime.js"], os.listdir(ro_share)
+                assert lcdp("launch", "--headless")["alreadyRunning"] is True
+            finally:
+                stopped = lcdp("stop")
+            assert stopped["stopped"] is True and stopped["pid"] == launched["pid"], stopped
+        finally:
+            os.chmod(ro_share, 0o755)
+
+    # Failed launch after spawn (blocked PID file path) must clean up the spawned Chrome process (G2/C6)
+    with tempfile.TemporaryDirectory(prefix="chrome-pid-block-") as state_dir:
+        bport = free_port()
+        os.mkdir(os.path.join(state_dir, f"chrome-{bport}.pid"))
+        p_fail = run([CHROME_CTL_BIN, "--port", str(bport), "launch", "--headless"], env={"MAC_USE_STATE_DIR": state_dir})[0]
+        assert p_fail.returncode != 0, (p_fail.returncode, p_fail.stdout, p_fail.stderr)
+        time.sleep(0.15)
+        st_after = ChromeCli(bport, {"MAC_USE_STATE_DIR": state_dir})("status")
+        assert st_after["running"] is False, f"Orphaned Chrome left running after PID-file open error: {st_after}"
+
+    r_med = sorted(r_times)[len(r_times) // 2]
+    c_med = sorted(c_times)[len(c_times) // 2]
+    cli_budget_ms = 500.0 if (os.environ.get("CI") or "asan" in CHROME_CTL_BIN.lower()) else 12.0
+    assert r_med < cli_budget_ms and c_med < cli_budget_ms, (
+        f"chrome-ctl too slow, process start included: read={r_med:.2f}ms click={c_med:.2f}ms (budget={cli_budget_ms}ms)"
+    )
+    return f"whole CLI call read med={r_med:.2f}ms, click med={c_med:.2f}ms, 4-tab parallel read-all={ra_ms:.1f}ms"
+
+
+def test_harness_retro_regressions():
+    """Guards for real-session failures found in harness retro:
+    - snapshot flag parity (--max-text/--max, --interactive-only/--interactive)
+    - unknown --flag rejection (no silent swallowing into positional args)
+    - js alias for eval (inline + stdin)
+    - fill no-op rejection, positional <key> <value>, and CSS attribute '=' splitting
+    - wait --text / --selector, navigate/open/click --wait-text/--wait-selector flags
+    - click --text/--literal regex anchor hint on NOT_FOUND
+    - SafariCtlClient H1 non-replay on mutating command after send
+    """
+    import http.server
+    import socket as pysock
+    import struct as pystruct
+    import threading
+    sys.path.insert(0, str(REPO_ROOT / "lib"))
+    from safari_ctl_client import SafariCtlClient, SafariCtlError
+
+    def run_safari(args, stdin_data=None):
+        p, _ = run([SAFARI_BIN, *args], input_text=stdin_data)
+        return p
+
+    # 1. CLI flag & alias guards against isolated daemon (strictly read-only on live Safari!)
+    p_unk = run_safari(["snapshot", "active", "--bogus-flag"])
+    assert p_unk.returncode == 1 and "Unknown flag" in p_unk.stderr, (p_unk.returncode, p_unk.stderr)
+
+    p_unk_wd = run_safari(["wait-download", "--bogus-wd"])
+    assert p_unk_wd.returncode == 1 and "Unknown flag" in p_unk_wd.stderr, (p_unk_wd.returncode, p_unk_wd.stderr)
+
+    # snapshot accepts BOTH --max/--interactive and --max-text/--interactive-only
+    p_s1 = run_safari(["snapshot", "active", "--interactive", "--max", "200", "--max-refs", "5"])
+    assert p_s1.returncode == 0, p_s1.stderr
+    d_s1 = json.loads(p_s1.stdout)
+    assert d_s1["ok"] is True and "text" not in d_s1, d_s1
+
+    p_s2 = run_safari(["snapshot", "active", "--interactive-only", "--max-text", "200", "--max-refs", "5"])
+    assert p_s2.returncode == 0, p_s2.stderr
+    d_s2 = json.loads(p_s2.stdout)
+    assert d_s2["ok"] is True and "text" not in d_s2, d_s2
+
+    # js alias (inline + stdin)
+    p_js = run_safari(["js", "active", "21 * 2"])
+    assert p_js.returncode == 0 and p_js.stdout.strip() == "42", (p_js.returncode, p_js.stdout, p_js.stderr)
+    p_js_in = run_safari(["js", "active", "-"], stdin_data="JSON.stringify({a: 7})")
+    assert p_js_in.returncode == 0 and json.loads(p_js_in.stdout) == {"a": 7}, (p_js_in.returncode, p_js_in.stdout, p_js_in.stderr)
+
+    p_cs = run_safari(["click", "no-such-tab-zzz", "x", "--max-refs", "5"])
+    assert p_cs.returncode == 1 and "require --snapshot" in p_cs.stderr, (p_cs.returncode, p_cs.stderr)
+
+    # fill rejects empty no-op and malformed 2-arg invocations BEFORE touching Safari
+    p_fn = run_safari(["fill", "active"])
+    assert p_fn.returncode == 1 and "requires at least one field" in p_fn.stderr, (p_fn.returncode, p_fn.stderr)
+    p_f2 = run_safari(["fill", "active", "@e1"])
+    assert p_f2.returncode == 1 and "Usage:" in p_f2.stderr, (p_f2.returncode, p_f2.stderr)
+    p_fbad = run_safari(["fill", "active", "--set", "input[aria-label*=unclosed"])
+    assert p_fbad.returncode == 1 and "Expected KEY=VALUE" in p_fbad.stderr, (p_fbad.returncode, p_fbad.stderr)
+
+    # wait --text and --selector work on live active tab without manual JS quoting
+    p_ws = run_safari(["wait", "active", "--selector", "body", "--timeout", "5"])
+    assert p_ws.returncode == 0 and json.loads(p_ws.stdout)["ok"] is True, (p_ws.stdout, p_ws.stderr)
+
+    # close guards: bare numeric target ("close 1") and ambiguous substring ("close https") MUST fail closed (rc=4)
+    p_cnum = run_safari(["close", "1"])
+    assert p_cnum.returncode == 4 and "CLOSE_NUMERIC_TARGET_GUARD" in p_cnum.stderr, (p_cnum.returncode, p_cnum.stderr)
+    p_tabs_all = run_safari(["tabs", "--urls", "--tsv"])
+    https_cnt = sum(1 for l in p_tabs_all.stdout.splitlines() if "\thttps://" in l)
+    if https_cnt >= 2:
+        p_camb = run_safari(["close", "https://"])
+        assert p_camb.returncode == 4 and "CLOSE_AMBIGUOUS_TARGET" in p_camb.stderr, (p_camb.returncode, p_camb.stderr)
+
+    # tabs --tsv and tabs --urls --tsv always produce 5 tab-separated columns (W\tT\tACTIVE\tURL\tTITLE)
+    p_tsv = run_safari(["tabs", "--urls", "--tsv"])
+    assert p_tsv.returncode == 0 and p_tsv.stdout.strip(), p_tsv.stderr
+    for line in p_tsv.stdout.splitlines():
+        cols = line.split("\t")
+        assert len(cols) == 5 and cols[0].isdigit() and cols[1].isdigit() and cols[2] in ("0", "1"), f"Bad TSV cols: {cols}"
+
+    # 2. SafariCtlClient H1 non-replay: fake server drops connection AFTER reading mutating request -> MUST NOT replay!
+    with tempfile.TemporaryDirectory(prefix="sctl-h1-py-") as td:
+        os.chmod(td, 0o700)
+        sock_path = os.path.join(td, "bridge.sock")
+        seen_mut = [0]
+        srv_sock = pysock.socket(pysock.AF_UNIX, pysock.SOCK_STREAM)
+        srv_sock.bind(sock_path)
+        srv_sock.listen(4)
+
+        def fake_srv():
+            try:
+                srv_sock.settimeout(2.0)
+                conn, _ = srv_sock.accept()
+            except OSError:
+                return
+            try:
+                raw_len = conn.recv(4)
+                if len(raw_len) == 4:
+                    flen = pystruct.unpack("!I", raw_len)[0]
+                    got = b""
+                    while len(got) < flen:
+                        ch = conn.recv(flen - len(got))
+                        if not ch:
+                            break
+                        got += ch
+                    # First call: tabs succeeds to leave keep-alive socket open!
+                    out = b"[]"
+                    hdr = pystruct.pack("!IiII", 0, 0, len(out), 0)
+                    conn.sendall(hdr + out)
+                    # Wait for second request on same keep-alive socket, then drop mid-flight
+                    raw_len2 = conn.recv(4)
+                    if len(raw_len2) == 4:
+                        flen2 = pystruct.unpack("!I", raw_len2)[0]
+                        got2 = b""
+                        while len(got2) < flen2:
+                            ch = conn.recv(flen2 - len(got2))
+                            if not ch:
+                                break
+                            got2 += ch
+                        if b"click" in got2:
+                            seen_mut[0] += 1
+            finally:
+                conn.close()
+
+        th = threading.Thread(target=fake_srv, daemon=True)
+        th.start()
+        try:
+            with SafariCtlClient(sock_dir=td, cli_bin=SAFARI_BIN, daemon_bin=BUILD_DIR / "safari-ctld", runtime_path=RUNTIME_JS) as c:
+                assert c.call_json("tabs") == []
+                raised = False
+                try:
+                    c.call("click", "active", "@e1")
+                except SafariCtlError as exc:
+                    raised = "refusing to replay" in str(exc)
+                assert raised, "Expected SafariCtlClient to refuse replaying mutating command after keep-alive drop"
+                assert seen_mut[0] == 1, f"Mutating command was replayed {seen_mut[0]} times!"
+        finally:
+            srv_sock.close()
+            th.join(timeout=2.0)
+
+    # 3. Runtime live contract in isolated headless Chrome CDP (fill CSS '=', click regex hint, settle)
+    chrome_bin = _resolve_chrome_bin()
+    if not chrome_bin:
+        return "CLI + H1 Python client guards ok (Chrome absent)"
+
+    html = (
+        "<!doctype html><html><head><title>Retro Fixture</title></head><body>"
+        "<input aria-label='Inspect any URL in example.com' type='text' value=''>"
+        "<button id='save'>Save</button>"
+        "<button id='del' type='submit'>Delete All</button>"
+        "</body></html>"
+    ).encode("utf-8")
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    http_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cdp_port = free_port()
+    cdp = ChromeCli(cdp_port)
+
+    with tempfile.TemporaryDirectory(prefix="chrome-hr-test-") as prof:
+        proc = subprocess.Popen(
+            [chrome_bin, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+             f"--remote-debugging-port={cdp_port}", f"--user-data-dir={prof}", f"http://127.0.0.1:{http_port}/"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if cdp("status")["running"] and cdp.tabs(f"127.0.0.1:{http_port}"):
+                    break
+                time.sleep(0.05)
+            cdp("wait", "active", "document.readyState === 'complete' && document.querySelector('#save') !== null", "--timeout", "5")
+            cdp("snapshot", "active")
+            # CSS attribute selector without css: prefix works in fill()
+            f_res = cdp("eval", "active", """JSON.parse(window.__sctl.fill({'input[aria-label*="Inspect any URL"]': 'https://rundvy.com/?a=1'}, {}, []))""")
+            assert f_res["ok"] is True and f_res["filled"]['input[aria-label*="Inspect any URL"]']["value"] == "https://rundvy.com/?a=1", f_res
+
+            # click with literalText=true + ^Save$ returns NOT_FOUND with regex hint
+            c_nf = cdp("eval", "active", """JSON.parse(window.__sctl.click('^Save$', false, false, '', false, {literalText: true}))""")
+            assert c_nf["ok"] is False and c_nf["error"] == "NOT_FOUND" and "hint" in c_nf, c_nf
+
+            # click --snapshot settle logic: waits for late DOM changes and for a navigation started by the click
+            p_sj = run_safari(["_test-settle-js"])
+            assert p_sj.returncode == 0, p_sj.stderr
+            sj = json.loads(p_sj.stdout)
+            def settle(action):
+                cdp("eval", "active", f"(()=>{{{sj['arm']}{action};return 1;}})()")
+                t0 = time.monotonic()
+                polls = 0
+                while time.monotonic() - t0 < 3.0:
+                    polls += 1
+                    try:
+                        if cdp("eval", "active", sj["expr"]) is True:
+                            return polls
+                    except Exception:
+                        pass  # execution context replaced mid-navigation
+                    time.sleep(0.03)
+                raise AssertionError(f"never settled: {action}")
+            assert settle("setTimeout(()=>{const p=document.createElement('p');p.id='late';p.textContent='x';document.body.append(p);},60)") > 1
+            assert cdp("eval", "active", "document.getElementById('late') !== null") is True
+            # Changes that keep URL, element count and text length still count: 12 x 40 ms, then 100 ms of quiet
+            # Open shadow roots and same-origin iframes count too, also a shadow root attached after the click
+            cdp("eval", "active", """(()=>{const h=document.createElement('div'),f=document.createElement('iframe');h.id='host';f.id='frame';
+                f.srcdoc='<p>x</p>';document.body.append(h,f);h.attachShadow({mode:'open'}).innerHTML='<p>x</p>';return 1;})()""")
+            cdp("wait", "active", "document.getElementById('frame').contentDocument.querySelector('p') !== null", "--timeout", "5")
+            inner = "window.__n=0;const f=i=>{p().textContent=String(i%10);window.__n=i;if(i<12)setTimeout(f,40,i+1);};"
+            for where in (
+                "const p=()=>document.getElementById('host').shadowRoot.querySelector('p');" + inner + "f(1);",
+                "const p=()=>document.getElementById('frame').contentDocument.querySelector('p');" + inner + "f(1);",
+                "const p=()=>document.getElementById('late').shadowRoot.firstChild;" + inner +
+                "setTimeout(()=>{document.getElementById('late').attachShadow({mode:'open'}).append('x');f(1);},50);",
+            ):
+                settle("{" + where + "}")
+                assert cdp("eval", "active", "window.__n") == 12, where
+            for change in ("p.textContent=String(i%10)", "p.className='c'+i%2", "p.setAttribute('aria-label',i%2)", "p.toggleAttribute('checked')"):
+                settle(f"{{const p=document.getElementById('late');window.__n=0;const f=i=>{{{change};window.__n=i;if(i<12)setTimeout(f,40,i+1);}};f(1);}}")
+                assert cdp("eval", "active", "window.__n") == 12, change
+            settle("location.href='/next'")
+            assert cdp("eval", "active", "[location.pathname]") == ["/next"]
+            cdp("snapshot", "active")
+
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            srv.shutdown()
+
+    return "snapshot/fill/js/wait/TSV-parity/H1-py-nonreplay ok"
+
+
+def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
+    """Ratchet zero-spawn pipe mode, --compact/--diff refs & tokens, compound 1-turn settle, --fast, and NDJSON fuzz."""
+    import http.server
+    import re
+    import statistics
+    import threading
+
+    def make_hostile_ndjson(valid_cmd: list[str]) -> list[str]:
+        return [
+            "not json",
+            "{",
+            "}",
+            "[]",
+            "[123]",
+            "[null]",
+            '{"args": 1}',
+            '{"args": []}',
+            json.dumps({"args": valid_cmd, "unknown": True}),
+            json.dumps({"args": valid_cmd, "stdin": 42}),
+            '{"args": ' + json.dumps(valid_cmd) + ', "stdin": "a", "stdin": "b"}',
+            '["unterminated',
+            '["bad\\xescape"]',
+            '["\\u123"]',
+            '["' + valid_cmd[0] + '\\u0000tail"]',
+            '{"args": ' + json.dumps(valid_cmd) + ', "stdin": "a\\u0000b"}',
+            '"bare string"',
+            json.dumps(valid_cmd) + " trailing",
+        ]
+
+    TEST_ENV = dict(os.environ)
+    TEST_ENV["SAFARI_CTL_RUNTIME"] = RUNTIME_JS
+    TEST_ENV["SAFARI_CTL_SOCK_DIR"] = TEST_SAFARI_SOCK_DIR
+    TEST_ENV["MAC_AX_CTL_SOCK_DIR"] = TEST_AX_SOCK_DIR
+
+    # 1. ctl-client.c pipe mode (mac-ax-ctl + safari-ctl): hostile NDJSON fuzz (incl. NUL + valid-cmd unknown keys) + latency
+    ax_hostile = make_hostile_ndjson(["doctor"])
+    p_ax = subprocess.Popen(
+        [AX_BIN, "pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1, env=TEST_ENV,
+    )
+    try:
+        for bad in ax_hostile:
+            p_ax.stdin.write(bad + "\n")
+        p_ax.stdin.write(json.dumps({"args": ["doctor"], "stdin": "ignored"}) + "\n")
+        p_ax.stdin.flush()
+        bad_replies = [json.loads(p_ax.stdout.readline()) for _ in ax_hostile]
+        assert all(r["exit"] == 1 for r in bad_replies), [(ax_hostile[i], r) for i, r in enumerate(bad_replies) if r["exit"] != 1]
+        ok_rep = json.loads(p_ax.stdout.readline())
+        assert ok_rep["exit"] == 0 and json.loads(ok_rep["stdout"])["ok"] is True, ok_rep
+
+        ax_pipe_ts = []
+        for _ in range(15):
+            t0 = time.perf_counter()
+            p_ax.stdin.write('["doctor"]\n')
+            p_ax.stdin.flush()
+            r = json.loads(p_ax.stdout.readline())
+            ax_pipe_ts.append((time.perf_counter() - t0) * 1000.0)
+            assert r["exit"] == 0, r
+        ax_pipe_med = statistics.median(ax_pipe_ts[1:])
+        assert ax_pipe_med < 5.0, f"mac-ax-ctl pipe doctor too slow: {ax_pipe_med:.2f}ms"
+    finally:
+        p_ax.stdin.close()
+        assert p_ax.wait(timeout=10) == 0
+
+    # 2. mac-ax-ctl inspect --compact & --diff deterministic tests on ax-fixture (size, mutation diff, rename, twin same-title window, option change)
+    ensure_ax_fixture()
+    with tempfile.TemporaryDirectory(prefix="ax-diff-test-") as td:
+        journal = os.path.join(td, "j.json")
+        proc_ax = subprocess.Popen([str(AX_FIXTURE_BIN), journal], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            dl = time.time() + 5.0
+            while not os.path.exists(journal + ".pid") and time.time() < dl:
+                time.sleep(0.03)
+            assert os.path.exists(journal + ".pid"), "ax-fixture pid missing"
+            app = "pid:" + Path(journal + ".pid").read_text().strip()
+            time.sleep(0.2)
+
+            p_j, _ = run([AX_BIN, "inspect", app, "--all-panes"])
+            p_c, _ = run([AX_BIN, "inspect", app, "--all-panes", "--compact"])
+            p_d1, _ = run([AX_BIN, "inspect", app, "--all-panes", "--compact", "--diff"])
+            assert p_j.returncode == 0 and p_c.returncode == 0 and p_d1.returncode == 0
+            assert len(p_c.stdout) < len(p_j.stdout) * 0.5, (len(p_c.stdout), len(p_j.stdout))
+            assert "unchanged" in p_d1.stdout, p_d1.stdout
+
+            # Mutate field -> diff must report ~ mutation
+            p_set, _ = run([AX_BIN, "set", app, "--id", "subject", "DiffCheck", "--all-panes"])
+            assert p_set.returncode == 0, p_set.stderr
+            p_d2, _ = run([AX_BIN, "inspect", app, "--all-panes", "--compact", "--diff"])
+            assert p_d2.returncode == 0 and "~ " in p_d2.stdout and "DiffCheck" in p_d2.stdout, p_d2.stdout
+
+            # G9: Renaming window keeps same AXUIElement diff baseline -> still unchanged!
+            ack = Path(journal + ".ack")
+            if ack.exists(): ack.unlink()
+            Path(journal + ".cmd").write_text("rename")
+            dl = time.time() + 5.0
+            while not ack.exists() and time.time() < dl: time.sleep(0.02)
+            time.sleep(0.08)
+            p_ren, _ = run([AX_BIN, "inspect", app, "--all-panes", "--compact", "--diff"])
+            assert p_ren.returncode == 0 and "unchanged" in p_ren.stdout, p_ren.stdout
+
+            # Restore title and open twin window with the EXACT SAME title ("AX Test Fixture") -> separate diff baseline!
+            ack.unlink()
+            Path(journal + ".cmd").write_text("restore-title")
+            dl = time.time() + 5.0
+            while not ack.exists() and time.time() < dl: time.sleep(0.02)
+            ack.unlink()
+            Path(journal + ".cmd").write_text("open-twin")
+            dl = time.time() + 5.0
+            while not ack.exists() and time.time() < dl: time.sleep(0.02)
+            time.sleep(0.12)
+            p_twin, _ = run([AX_BIN, "inspect", app, "--all-panes", "--compact", "--diff"])
+            assert p_twin.returncode == 0 and "TwinOnly" in p_twin.stdout and "unchanged" not in p_twin.stdout, p_twin.stdout
+            p_twin2, _ = run([AX_BIN, "inspect", app, "--all-panes", "--compact", "--diff"])
+            assert p_twin2.returncode == 0 and "unchanged" in p_twin2.stdout, p_twin2.stdout
+
+            # C11: Changing --limit invalidates diff key -> full compact snapshot instead of false removed lines
+            p_opt, _ = run([AX_BIN, "inspect", app, "--all-panes", "--limit", "1", "--compact", "--diff"])
+            assert p_opt.returncode == 0 and "# DIFF " not in p_opt.stdout, p_opt.stdout
+        finally:
+            proc_ax.terminate()
+            try: proc_ax.wait(timeout=3)
+            except subprocess.TimeoutExpired: proc_ax.kill()
+
+    # 3. safari-ctl simple read-only checks (content-agnostic per G11: no fragile size ratios or unchanged asserts on live Safari)
+    p_sc, _ = run([SAFARI_BIN, "snapshot", "active", "--compact"])
+    p_sd, _ = run([SAFARI_BIN, "snapshot", "active", "--compact", "--diff"])
+    p_rc, _ = run([SAFARI_BIN, "read", "active", "--compact"])
+    p_sa, _ = run([SAFARI_BIN, "snapshot-all", "--compact", "--interactive-only"])
+    assert p_sc.returncode == 0 and p_sd.returncode == 0 and p_rc.returncode == 0 and p_sa.returncode == 0
+    assert p_sc.stdout.startswith("# ") and p_sd.stdout.startswith("# ")
+    assert p_rc.stdout.startswith("# ") and "=== 1:" in p_sa.stdout
+
+    # C6/C9/G14: --compact/--diff without --snapshot rejected before touching any tab (safe nonexistent target / missing URL even if guard regresses)
+    for bad_cmd in (
+        [SAFARI_BIN, "navigate", "__nonexistent_c6_guard__", "https://example.invalid", "--compact"],
+        [SAFARI_BIN, "fill", "__nonexistent_c6_guard__", "a", "b", "--compact"],
+        [SAFARI_BIN, "batch", "__nonexistent_c6_guard__", "[]", "--diff"],
+        [SAFARI_BIN, "open", "--compact"],
+    ):
+        p_c6, _ = run(bad_cmd)
+        assert p_c6.returncode == 1 and "require --snapshot" in (p_c6.stdout + p_c6.stderr), (bad_cmd, p_c6.returncode, p_c6.stderr)
+
+    # C7/C23/G4/G12/G22: Safari batch --snapshot honors --timeout on mixed and coalesced paths with consistent receipts (without arming settleArmJS on read-only batches!)
+    p_bt, _ = run([SAFARI_BIN, "batch", "active", '[{"op":"sleep","seconds":0.06}]', "--timeout", "0.024", "--snapshot"])
+    assert p_bt.returncode == 2, (p_bt.returncode, p_bt.stdout, p_bt.stderr)
+    bt_err = json.loads(p_bt.stderr)
+    assert bt_err.get("reason") == "BATCH_TIMEOUT" and bt_err.get("failedStep") in (0, 1) and len(bt_err.get("receipt", [])) == bt_err.get("failedStep"), bt_err
+
+    p_btc, _ = run([SAFARI_BIN, "batch", "active", '[{"op":"read","max":50}]', "--timeout", "0.005", "--snapshot"])
+    assert p_btc.returncode == 2, (p_btc.returncode, p_btc.stdout, p_btc.stderr)
+    btc_err = json.loads(p_btc.stderr)
+    assert btc_err.get("reason") == "BATCH_TIMEOUT" and btc_err.get("failedStep") in (0, 1) and len(btc_err.get("receipt", [])) == btc_err.get("failedStep"), btc_err
+
+    # Safari parallel (read-only across live tabs, including same-tab wave 2 + upfront validation)
+    p_tabs_par, _ = run([SAFARI_BIN, "tabs"])
+    assert p_tabs_par.returncode == 0, p_tabs_par.stderr
+    par_tabs = json.loads(p_tabs_par.stdout)
+    par_targets = [f"{t['window']}:{t['tab']}" for t in par_tabs[:4] if str(t.get("url", "")).startswith(("http://", "https://"))]
+    if par_targets:
+        par_spec = [{"op": "eval", "target": tgt, "js": "document.title"} for tgt in par_targets]
+        par_spec.append({"op": "read", "target": par_targets[0], "compact": True, "max": 120})
+        par_spec.append({"op": "eval", "target": par_targets[0], "js": "'__NEED_INIT__'"})
+        p_spar, _ = run([SAFARI_BIN, "parallel", json.dumps(par_spec)])
+        assert p_spar.returncode == 0, (p_spar.returncode, p_spar.stdout, p_spar.stderr)
+        spar_obj = json.loads(p_spar.stdout)
+        assert spar_obj.get("ok") is True and spar_obj.get("failed") == 0 and len(spar_obj.get("results", [])) == len(par_spec), spar_obj
+        assert [r["index"] for r in spar_obj["results"]] == list(range(len(par_spec))), spar_obj
+        assert spar_obj["results"][-1]["value"] == "__NEED_INIT__", spar_obj["results"][-1]
+        # C12/C16/G23: Search-based Safari target matching exactly 1 tab as case-insensitive substring + trailing // comment + wave-2 read
+        uniq_url = None
+        for cand in par_tabs:
+            u = str(cand.get("url", ""))
+            if not u.startswith(("http://", "https://")):
+                continue
+            ul = u.lower()
+            matches = sum(1 for x in par_tabs if ul in str(x.get("url", "")).lower() or ul in str(x.get("title", "")).lower())
+            if matches == 1:
+                uniq_url = u
+                break
+        if uniq_url:
+            p_ssearch, _ = run([SAFARI_BIN, "parallel", json.dumps([
+                {"op": "eval", "target": uniq_url, "js": "'use strict';\ndocument.title // trailing comment"},
+                {"op": "read", "target": uniq_url, "max": 80},
+            ])])
+            assert p_ssearch.returncode == 0 and json.loads(p_ssearch.stdout).get("ok") is True, (p_ssearch.returncode, p_ssearch.stdout, p_ssearch.stderr)
+        # C6: Safari parallel settle + trailing snapshot path (read-only batch on 2 live tabs)
+        if len(par_targets) >= 2:
+            p_spar_snap, _ = run([SAFARI_BIN, "parallel", json.dumps([
+                {"op": "batch", "target": par_targets[0], "steps": [{"op": "read", "max": 50}], "snapshot": True, "compact": True, "interactiveOnly": True},
+                {"op": "batch", "target": par_targets[1], "steps": [{"op": "read", "max": 50}], "snapshot": True, "compact": True, "interactiveOnly": True},
+            ])])
+            assert p_spar_snap.returncode == 0, (p_spar_snap.returncode, p_spar_snap.stdout, p_spar_snap.stderr)
+            ss_obj = json.loads(p_spar_snap.stdout)
+            assert ss_obj.get("ok") is True and all(isinstance(r.get("snapshot"), dict) and r.get("settleMs") == 0 for r in ss_obj["results"]), ss_obj
+        # G12: --no-daemon parallel - reads stdin cleanly
+        p_nd_par = subprocess.run(
+            [SAFARI_BIN, "--no-daemon", "parallel", "-"],
+            input=json.dumps([{"op": "eval", "target": par_targets[0], "js": "document.title"}]),
+            capture_output=True, text=True, env=TEST_ENV, timeout=15,
+        )
+        assert p_nd_par.returncode == 0 and json.loads(p_nd_par.stdout).get("ok") is True, (p_nd_par.returncode, p_nd_par.stdout, p_nd_par.stderr)
+    # C4/C5/C6/G7/G8/G15: upfront validation rejects bad op, non-string target, null/array max, and batch files without crashing daemon
+    for bad_par in (
+        '[{"op":"nope","target":"active"}]',
+        '[{"op":"read","target":123}]',
+        '[{"op":"read","target":null}]',
+        '[{"op":"read","max":null}]',
+        '[{"op":"read","max":[1]}]',
+        '[{"op":"fill","target":"active","values":{"a":"1"},"click":123}]',
+        '[{"op":"fill","target":"active","values":{"a":"1"},"checks":"policy"}]',
+        '[{"op":"fill","target":"active","values":{"a":"1"},"checks":[12]}]',
+        '[{"op":"fill","target":"active","values":{"a":"1"},"files":{"f":"/etc/hosts"}}]',
+        '[{"op":"batch","target":"active","steps":[{"op":"fill","values":{"a":"1"},"files":{"f":"/etc/hosts"}}]}]',
+    ):
+        p_spar_bad, _ = run([SAFARI_BIN, "parallel", bad_par])
+        assert p_spar_bad.returncode == 1, (bad_par, p_spar_bad.returncode, p_spar_bad.stdout, p_spar_bad.stderr)
+
+    # C24/G10 (Safari): batch with snapshot preserves steps JSON cleanly
+    p_sbs, _ = run([SAFARI_BIN, "batch", "active", '[{"op":"snapshot","interactiveOnly":true}]', "--snapshot", "--compact", "--diff", "--interactive-only"])
+    assert p_sbs.returncode == 0, p_sbs.stderr
+    sbs_obj = json.loads(p_sbs.stdout)
+    assert sbs_obj.get("ok") is True and len(sbs_obj.get("steps", [])) == 1, p_sbs.stdout[:250]
+
+    p_sp = subprocess.Popen(
+        [SAFARI_BIN, "pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1, env=TEST_ENV,
+    )
+    try:
+        sp_ts = []
+        for _ in range(15):
+            t0 = time.perf_counter()
+            p_sp.stdin.write('["daemon","status"]\n')
+            p_sp.stdin.flush()
+            r = json.loads(p_sp.stdout.readline())
+            sp_ts.append((time.perf_counter() - t0) * 1000.0)
+            assert r["exit"] == 0, r
+        sp_pipe_med = statistics.median(sp_ts[1:])
+        assert sp_pipe_med < 5.0, f"safari-ctl pipe daemon status too slow: {sp_pipe_med:.2f}ms"
+    finally:
+        p_sp.stdin.close()
+        assert p_sp.wait(timeout=10) == 0
+
+    # 4. chrome-ctl deterministic tests: C1/G1 ref preservation, G8 diff fields, C2/G3 async settle & link nav,
+    #    C4/C5/G5 --fast scoping, C6/G2 active tab mutation freshness, G4 multi-tab pipe arena, G12 build upgrade, G13 read --compact sections, G14 pipe fuzz
+    chrome_app = _resolve_chrome_bin()
+    if not chrome_app:
+        return f"ax-pipe {ax_pipe_med:.2f}ms, safari-pipe {sp_pipe_med:.2f}ms (Chrome absent)"
+
+    asset_hits = []
+    rows = "".join(f"<tr><td>R{i}</td><td><a href='/r/{i}'>Link {i}</a></td><td><button id='b{i}'>Btn {i}</button></td></tr>" for i in range(40))
+    page_html = (
+        "<!doctype html><html><head><title>Speed Test</title></head><body>"
+        "<img src='/pic.png' width='4' height='4'><script src='/api/analytics/firstparty.js'></script>"
+        "<p id='st'>init</p>"
+        "<label for='name'>Name</label><input id='name' name='name'>"
+        "<input name='nick' type='text' required placeholder='Nick'>"
+        "<label><input id='agree' name='agree' type='checkbox'> Agree</label>"
+        "<button id='sw' role='switch' aria-checked='false'>Dark Mode</button>"
+        "<label for='plan'>Plan</label><select id='plan' name='plan'><option value='a'>Alpha</option></select>"
+        "<div id='rerender-box'><button id='rr'>ReRenderMe</button></div>"
+        "<div id='dup-box'><button class='del'>Delete</button><button class='del'>Delete</button><button class='del'>Delete</button></div>"
+        "<button id='go' onclick=\"setTimeout(()=>{document.getElementById('st').textContent='async:'+document.getElementById('name').value}, 50)\">Apply</button>"
+        "<button id='fetchbtn' onclick=\"fetch('/api/slow').then(r=>r.text()).then(t=>{document.getElementById('st').textContent='fetched:'+t})\">FetchAPI</button>"
+        "<button id='streambtn' onclick=\"fetch('/api/stream-body').then(r=>r.text()).then(t=>{document.getElementById('st').textContent='streamed:'+t})\">StreamAPI</button>"
+        "<button id='readerbtn' onclick=\"fetch('/api/stream-reader').then(async r=>{const rd=r.body.getReader();const dc=new TextDecoder();let out='';for(;;){const c=await rd.read();if(c.done)break;out+=dc.decode(c.value,{stream:true});}document.getElementById('st').textContent='reader:'+out;})\">ReaderAPI</button>"
+        "<button id='pipebtn' onclick=\"fetch('/api/stream-reader').then(async r=>{const rd=r.body.pipeThrough(new TextDecoderStream()).getReader();let out='';for(;;){const c=await rd.read();if(c.done)break;out+=c.value;}document.getElementById('st').textContent='piped:'+out;})\">PipeAPI</button>"
+        "<button id='forawaitbtn' onclick=\"fetch('/api/stream-reader').then(async r=>{const dc=new TextDecoder();let out='';for await(const c of r.body){out+=dc.decode(c,{stream:true});}document.getElementById('st').textContent='forawait:'+out;})\">ForAwaitAPI</button>"
+        "<button id='pipetobtn' onclick=\"fetch('/api/stream-reader').then(async r=>{const dc=new TextDecoder();let out='';await r.body.pipeTo(new WritableStream({write(c){out+=dc.decode(c,{stream:true});}}));document.getElementById('st').textContent='pipeto:'+out;})\">PipeToAPI</button>"
+        "<button id='t21btn' onclick=\"for(let i=0;i<20;i++){const x=setTimeout(()=>{},50);clearTimeout(x);}setTimeout(()=>{document.getElementById('st').textContent='timer21-ok'},100)\">Timer21</button>"
+        "<button id='pollbtn' onclick=\"document.getElementById('st').textContent='polling-started';(function tick(){window.__pollTid=setTimeout(tick,40);})();\">StartPoll</button>"
+        "<button id='poll300btn' onclick=\"document.getElementById('st').textContent='poll300-started';(function tick(){window.__pollTid=setTimeout(tick,300);})();\">StartPoll300</button>"
+        "<button id='pollasyncbtn' onclick=\"document.getElementById('st').textContent='pollasync-started';window.__pollRun=true;(async()=>{while(window.__pollRun){await new Promise(r=>setTimeout(r,40));}})();\">StartPollAsync</button>"
+        "<button id='pollasyncfetchbtn' onclick=\"document.getElementById('st').textContent='pollasyncfetch-started';window.__pollRun=true;(async()=>{while(window.__pollRun){await new Promise(r=>setTimeout(r,40));await Promise.all([fetch('/api/fast-json').then(r=>r.json()),fetch('/api/fast-json').then(r=>r.json())]);}})();\">StartPollAsyncFetch</button>"
+        "<button id='pollfetchbtn' onclick=\"document.getElementById('st').textContent='pollfetch-started';window.__pollRun=true;(function tick(){if(!window.__pollRun)return;fetch('/api/fast-ping').then(()=>{if(window.__pollRun)window.__pollTid=setTimeout(tick,100);});})();\">StartPollFetch</button>"
+        "<button id='pollclearbtn' onclick=\"document.getElementById('st').textContent='pollclear-started';window.__pollRun=true;(function tick(){clearTimeout(window.__pollTid);if(window.__pollRun)window.__pollTid=setTimeout(tick,40);})();\">StartPollClear</button>"
+        "<button id='polljitbtn' onclick=\"document.getElementById('st').textContent='polljit-started';window.__pollRun=true;let j=0;(function tick(){if(window.__pollRun)window.__pollTid=setTimeout(tick,(j++%2)?40:45);})();\">StartPollJitter</button>"
+        "<button id='pollworkerbtn' onclick=\"document.getElementById('st').textContent='pollworker-started';window.__pollRun=true;const wk=new Worker(URL.createObjectURL(new Blob(['onmessage=()=>{}'],{type:'application/javascript'})));window.__pollWk=wk;(function tick(){if(!window.__pollRun){wk.terminate();return;}wk.postMessage('hb');window.__pollTid=setTimeout(tick,40);})();\">StartPollWorker</button>"
+        "<button id='pollxhrbtn' onclick=\"document.getElementById('st').textContent='pollxhr-started';window.__pollRun=true;(function tick(){if(!window.__pollRun)return;const x=new XMLHttpRequest();x.onload=()=>{if(window.__pollRun)window.__pollTid=setTimeout(tick,100);};x.open('GET','/api/fast-ping');x.send();})();\">StartPollXHR</button>"
+        "<button id='pollsiblingbtn' onclick=\"document.getElementById('st').textContent='pollsibling-started';window.__pollRun=true;(function tick(){if(!window.__pollRun)return;setTimeout(()=>{},1);window.__pollTid=setTimeout(tick,40);})();\">StartPollSibling</button>"
+        "<button id='steps3fetchbtn' onclick=\"setTimeout(function step1(){setTimeout(function step2(){setTimeout(function step3(){fetch('/api/slow').then(r=>r.text()).then(t=>{document.getElementById('st').textContent='steps3:'+t;});},250);},250);},250);\">Steps3Fetch</button>"
+        "<button id='steps4fetchbtn' onclick=\"window.__pollRun=true;const sl=(ms)=>new Promise(r=>setTimeout(r,ms));(async()=>{while(window.__pollRun)await sl(40);})();(async()=>{await sl(180);await sl(180);await sl(180);await sl(180);let d=0;for(let k=0;k<3;k++){const x=new XMLHttpRequest();x.onload=()=>{d++;if(d===3)document.getElementById('st').textContent='steps4:3xhr-ok';};x.open('GET','/api/slow');x.send();}})();\">Steps4Fetch</button>"
+        "<button id='steps4seqbtn' onclick=\"window.__pollRun=true;const sl=(ms)=>new Promise(r=>setTimeout(r,ms));(async()=>{while(window.__pollRun)await sl(40);})();(async()=>{let last='';for(let i=0;i<4;i++){await sl(180);setTimeout(()=>{},1);if(i===3){const r=await Promise.race([sl(100),fetch('/api/stream-reader')]);const rd=r.body.getReader();const dc=new TextDecoder();let o='';for(;;){const c=await rd.read();if(c.done)break;o+=dc.decode(c.value,{stream:true});}last=o;}else{last=await fetch('/api/slow').then(r=>r.text());}}document.getElementById('st').textContent='steps4seq:'+last;})();\">Steps4Seq</button>"
+        "<button id='steps4renderbtn' onclick=\"const sl=(ms)=>new Promise(r=>setTimeout(r,ms));(async()=>{await sl(180);await sl(180);await sl(180);await sl(180);setTimeout(()=>{document.getElementById('st').textContent='steps4-rendered';},100);})();\">Steps4Render</button>"
+        "<button id='clonebtn' onclick=\"fetch('/api/stream-reader').then(async r=>{const rd=r.clone().body.getReader();const dc=new TextDecoder();let o='';for(;;){const c=await rd.read();if(c.done)break;o+=dc.decode(c.value,{stream:true});}document.getElementById('st').textContent='cloned:'+o;})\">CloneAPI</button>"
+        "<a id='hashspalink' href='#' onclick=\"event.preventDefault();import('/api/lazy-mod.js?hash').then(m=>{document.getElementById('st').textContent='hashspa:'+m.label;});\">HashSpa</a>"
+        "<button id='remifrbtn' onclick=\"const f=document.getElementById('sameifr');if(f&&f.contentWindow){f.contentWindow.setTimeout(()=>{},450);setTimeout(()=>{f.remove();document.getElementById('st').textContent='ifr-removed';},30);}\">RemIfr</button>"
+        "<iframe id='sameifr' src='/ifr' width='120' height='40'></iframe>"
+        "<button id='chain6btn' onclick=\"(function step(n){if(n>=6){document.getElementById('st').textContent='chain6-done';return;}setTimeout(()=>step(n+1),40);})(1);\">Chain6</button>"
+        "<button id='chain400btn' onclick=\"setTimeout(()=>{setTimeout(()=>{document.getElementById('st').textContent='chain400-done';},100);},400);\">Chain400</button>"
+        "<button id='par3x400btn' onclick=\"setTimeout(()=>{},400);setTimeout(()=>{},400);setTimeout(()=>{setTimeout(()=>{document.getElementById('st').textContent='par3x400-done';},100);},400);\">Par3x400</button>"
+        "<button id='concbtn' onclick=\"window.__pollRun=true;const sl=(ms)=>new Promise(r=>setTimeout(r,ms));(async function poll(){while(window.__pollRun)await sl(47);})();(async function work(){await sl(400);await sl(47);document.getElementById('st').textContent='conc-chain-done';})();\">ConcPollAndChain</button>"
+        "<button id='concforeachbtn' onclick=\"window.__pollRun=true;const run=(ms,left)=>{if(left===0){document.getElementById('st').textContent='foreach-chain-done';return;}if(left>5&&!window.__pollRun)return;const nxt=ms===400?100:ms;window.__pollTid=setTimeout(()=>run(nxt,left-1),nxt);};[[47,999],[400,1]].forEach(([ms,left])=>setTimeout(()=>run(ms,left),ms));\">ConcForEach</button>"
+        "<a id='lazylink' href='/lazy-route' onclick=\"event.preventDefault();event.stopPropagation();import('/api/lazy-mod.js').then(m=>{document.getElementById('st').textContent=m.label;});\">LazyRoute</a>"
+        "<button id='lazybtn' onclick=\"import('/api/lazy-mod.js?button').then(m=>{document.getElementById('st').textContent='btn:'+m.label;});\">LazyBtn</button>"
+        "<svg width='40' height='20'><a id='svglnk' href='/slow-next'><text x='0' y='15'>SvgNext</text></a></svg>"
+        "<button id='unch' onclick=\"document.getElementById('st').textContent='unch-clicked'\">UnchangedBtn</button>"
+        "<button id='r19microbtn' onclick=\"queueMicrotask(()=>{document.getElementById('st').textContent='r19-micro-ok';document.getElementById('r19microbtn').setAttribute('aria-pressed','true');})\">R19Micro</button>"
+        "<button id='r19nooppollbtn' onclick=\"document.getElementById('st').textContent='r19-noop-started';window.__pollRun=true;(function tick(){if(!window.__pollRun)return;const inp=document.getElementById('name');inp.name='';inp.name='name';const t=document.getElementById('st').firstChild;if(t)t.nodeValue=t.nodeValue;window.__pollTid=setTimeout(tick,45);})();\">R19NoopPoll</button>"
+        "<form id='prevform'><button id='prevbtn' type='submit'>PreventedForm</button></form>"
+        "<script>window.addEventListener('submit',(e)=>{if(e.target&&e.target.id==='prevform'){e.preventDefault();document.getElementById('st').textContent='form-prevented';}},false);"
+        "window.addEventListener('hashchange',()=>{if(location.hash==='#spa-route'){setTimeout(()=>{document.getElementById('st').textContent='hash-rendered';},45);}});</script>"
+        "<a id='next' href='/next'>NextPage</a>"
+        "<a id='slowlink' href='/slow-next'>SlowNextPage</a>"
+        "<a id='slowspa' href='/slow-spa'>SlowSpaPage</a>"
+        "<button id='pay' type='submit'>Pay Now</button>"
+        f"<table>{rows}</table></body></html>"
+    ).encode("utf-8")
+    next_html = b"<!doctype html><html><head><title>Next Page</title></head><body><h1 id='nh'>Arrived Next</h1><div id='sec'>Section</div><button id='back'>Back</button></body></html>"
+    delayed_spa_html = (
+        b"<!doctype html><html><head><title>Delayed SPA</title></head><body><div id='root'>loading</div>"
+        b"<script>window.addEventListener('load',()=>{setTimeout(()=>{document.getElementById('root').innerHTML='<button id=\"hydrated\">HydratedReady</button>';}, 60);});</script>"
+        b"</body></html>"
+    )
+    slow_spa_html = (
+        b"<!doctype html><html><head><title>Slow SPA</title></head><body><div id='root'>booting</div>"
+        b"<script>window.addEventListener('load',()=>{setTimeout(()=>{document.getElementById('root').innerHTML='<button id=\"slowdone\">SlowSpaDone</button>';}, 200);});</script>"
+        b"</body></html>"
+    )
+    unsettled_html = (
+        b"<!doctype html><html><head><title>Unsettled Page</title></head><body><div id='tick'>0</div>"
+        b"<script>let n=0;setInterval(()=>{document.getElementById('tick').textContent=String(++n);}, 10);</script>"
+        b"</body></html>"
+    )
+
+    firstparty_hits = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            p = self.path.split("?")[0]
+            if p.endswith(".png"):
+                asset_hits.append(p)
+                self.send_response(200); self.send_header("Content-Type", "application/octet-stream"); self.end_headers(); self.wfile.write(b"x")
+            elif p == "/api/analytics/firstparty.js":
+                firstparty_hits.append(p)
+                self.send_response(200); self.send_header("Content-Type", "application/javascript"); self.end_headers(); self.wfile.write(b"window.__fpAnalytics=1;")
+            elif p == "/api/slow":
+                time.sleep(0.08)
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.end_headers(); self.wfile.write(b"slow-ok")
+            elif p == "/api/fast-ping":
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+            elif p == "/api/fast-json":
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", "11"); self.end_headers(); self.wfile.write(b'{"ok":true}')
+            elif p == "/api/lazy-mod.js":
+                time.sleep(0.06)
+                mod = b"export const label = 'lazy-import-done';"
+                self.send_response(200); self.send_header("Content-Type", "application/javascript"); self.send_header("Content-Length", str(len(mod))); self.end_headers(); self.wfile.write(mod)
+            elif p == "/api/stream-body":
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", "9"); self.end_headers(); self.wfile.flush()
+                time.sleep(0.065)
+                self.wfile.write(b"body-done"); self.wfile.flush()
+            elif p == "/api/stream-reader":
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", "11"); self.end_headers(); self.wfile.flush()
+                time.sleep(0.16)
+                self.wfile.write(b"reader-done"); self.wfile.flush()
+            elif p == "/ifr":
+                ih = (
+                    b"<!doctype html><html><body><p id='ist'>ifr-init</p>"
+                    b"<button id='ifrbtn' onclick=\"setTimeout(()=>{document.getElementById('ifrbtn').textContent='IfrDone';},60)\">IfrAsync</button>"
+                    b"<script>window.__ifrTicks=0;window.__stopIfrInt=(matchId)=>{let id=0;do{id=setInterval(()=>{window.__ifrTicks++;},15);clearInterval(id);}while(matchId&&id<matchId);return id;};</script>"
+                    b"</body></html>"
+                )
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(ih))); self.end_headers(); self.wfile.write(ih)
+            elif p == "/unsettled":
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(unsettled_html))); self.end_headers(); self.wfile.write(unsettled_html)
+            elif p == "/hang":
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers(); self.wfile.write(b"<html><body>hanging")
+                self.wfile.flush()
+                time.sleep(2.5)
+                try: self.wfile.write(b"</body></html>")
+                except Exception: pass
+            elif p == "/slow-spa":
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(slow_spa_html))); self.end_headers(); self.wfile.write(slow_spa_html)
+            elif p == "/slow-first-byte":
+                time.sleep(0.45)
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(next_html))); self.end_headers(); self.wfile.write(next_html)
+            elif p == "/delayed-spa":
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(delayed_spa_html))); self.end_headers(); self.wfile.write(delayed_spa_html)
+            elif p == "/next" or p == "/slow-next":
+                if p == "/slow-next":
+                    time.sleep(0.15)
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(next_html))); self.end_headers(); self.wfile.write(next_html)
+            else:
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(page_html))); self.end_headers(); self.wfile.write(page_html)
+        def log_message(self, *a): pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    http_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cdp_port = free_port()
+    cbin = CHROME_CTL_BIN
+    cbase = [cbin, "--port", str(cdp_port)]
+    with tempfile.TemporaryDirectory(prefix="chrome-speed-test-") as prof:
+        url = f"http://127.0.0.1:{http_port}/"
+        proc = subprocess.Popen(
+            [chrome_app, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+             f"--remote-debugging-port={cdp_port}", f"--user-data-dir={prof}", "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            dl = time.monotonic() + 10.0
+            while time.monotonic() < dl:
+                r = subprocess.run(cbase + ["status"], capture_output=True, text=True, env=TEST_ENV)
+                if r.returncode == 0 and '"running": true' in r.stdout:
+                    break
+                time.sleep(0.05)
+
+            # C5 + C26 + G6: one-shot navigate --fast blocks .png while ALLOWING main doc with tracker word in query AND first-party /api/analytics/
+            asset_hits.clear(); firstparty_hits.clear()
+            p_fast_only = subprocess.run(cbase + ["navigate", "active", url + "?ref=google-analytics&src=hotjar", "--fast"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_fast_only.returncode == 0, p_fast_only.stderr
+            assert len(asset_hits) == 0, f"one-shot navigate --fast failed to block assets: {asset_hits}"
+            assert len(firstparty_hits) > 0, "C26/G6: --fast wrongly blocked first-party /api/analytics/!"
+
+            # C2 + G1: navigate --snapshot settles post-load async SPA hydration (60ms after load) before taking snapshot!
+            p_spa = subprocess.run(cbase + ["navigate", "active", f"http://127.0.0.1:{http_port}/delayed-spa", "--snapshot", "--compact"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_spa.returncode == 0 and "HydratedReady" in p_spa.stdout, p_spa.stdout
+
+            # --fast --snapshot --compact
+            asset_hits.clear()
+            p_nav = subprocess.run(cbase + ["navigate", "active", url, "--fast", "--snapshot", "--compact"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_nav.returncode == 0, p_nav.stderr
+            assert len(asset_hits) == 0, f"--fast failed to block assets: {asset_hits}"
+            assert "# Speed Test |" in p_nav.stdout and "@e" in p_nav.stdout, p_nav.stdout[:200]
+
+            # G13: read --compact preserves --links --forms --buttons including name fallback, req, and explicit checkbox state
+            p_rc_full = subprocess.run(cbase + ["read", "active", "--compact", "--links", "--forms", "--buttons"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_rc_full.returncode == 0 and "## links" in p_rc_full.stdout and "## forms" in p_rc_full.stdout and "## buttons" in p_rc_full.stdout, p_rc_full.stdout[:400]
+            assert "[nick]" in p_rc_full.stdout and " req" in p_rc_full.stdout and "[unchecked]" in p_rc_full.stdout and "val=on" not in p_rc_full.stdout, p_rc_full.stdout[:600]
+
+            # Compact vs JSON size ratchet + C1/G1 unchanged ref STILL CLICKABLE after --diff!
+            p_cj = subprocess.run(cbase + ["snapshot", "active"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            snap_obj = json.loads(p_cj.stdout)
+            unch_ref = next(x["ref"] for x in snap_obj["refs"] if x.get("id") == "unch")
+            p_cc = subprocess.run(cbase + ["snapshot", "active", "--compact"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            # Re-fetch ref from latest full snapshot before diff
+            p_cj2 = subprocess.run(cbase + ["snapshot", "active"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            unch_ref = next(x["ref"] for x in json.loads(p_cj2.stdout)["refs"] if x.get("id") == "unch")
+            p_cd = subprocess.run(cbase + ["snapshot", "active", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert len(p_cc.stdout) < len(p_cj.stdout) * 0.5, (len(p_cc.stdout), len(p_cj.stdout))
+            assert "unchanged" in p_cd.stdout and len(p_cd.stdout) < len(p_cj.stdout) * 0.05, p_cd.stdout
+            # C1/G1: clicking unchanged ref from snapshot before --diff MUST SUCCEED
+            p_clk_unch = subprocess.run(cbase + ["click", "active", unch_ref], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_clk_unch.returncode == 0 and json.loads(p_clk_unch.stdout)["ok"] is True, (p_clk_unch.stdout, p_clk_unch.stderr)
+            p_st = subprocess.run(cbase + ["eval", "active", "document.getElementById('st').textContent"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_st.stdout.strip() == "unch-clicked", p_st.stdout
+
+            # G8: --diff detects added <select> option, toggled aria-required, AND changed name with stable id
+            p_i0 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_i0.returncode == 0
+            subprocess.run(cbase + ["eval", "active", "(()=>{const o=document.createElement('option');o.value='b';o.textContent='Beta';document.getElementById('plan').appendChild(o);return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_i1 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "unchanged" not in p_i1.stdout and "~ " in p_i1.stdout, p_i1.stdout
+            subprocess.run(cbase + ["eval", "active", "(()=>{document.getElementById('name').setAttribute('aria-required','true');return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_i2 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "unchanged" not in p_i2.stdout and "~ " in p_i2.stdout and "req" in p_i2.stdout, p_i2.stdout
+            subprocess.run(cbase + ["eval", "active", "(()=>{document.getElementById('name').name='full_name_v2';return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_i3 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "unchanged" not in p_i3.stdout and "~ " in p_i3.stdout and "full_name_v2" in p_i3.stdout, p_i3.stdout
+            # C22/G8: role change on same connected element is detected by --diff while preserving its ref
+            subprocess.run(cbase + ["eval", "active", "(()=>{document.getElementById('name').setAttribute('role','combobox');return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_i4 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "unchanged" not in p_i4.stdout and "~ " in p_i4.stdout and "combobox#name" in p_i4.stdout, p_i4.stdout
+
+            # C25: text change beyond maxText is detected (not "unchanged") and compact headers include text-trunc
+            p_t0 = subprocess.run(cbase + ["snapshot", "active", "--max", "60", "--compact"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_t0.returncode == 0 and "text-trunc" in p_t0.stdout.splitlines()[0], p_t0.stdout[:200]
+            p_t1 = subprocess.run(cbase + ["snapshot", "active", "--max", "60", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "text-trunc" in p_t1.stdout and "unchanged" in p_t1.stdout, p_t1.stdout
+            subprocess.run(cbase + ["eval", "active", "(()=>{const d=document.createElement('div');d.id='tail-note';d.textContent='changed-tail-beyond-cut';document.body.appendChild(d);return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_t2 = subprocess.run(cbase + ["snapshot", "active", "--max", "60", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "unchanged" not in p_t2.stdout and "text changed beyond maxText" in p_t2.stdout, p_t2.stdout
+
+            # G28: adding a cross-origin iframe is NOT reported as unchanged in --diff
+            subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            subprocess.run(cbase + ["eval", "active", "(()=>{const f=document.createElement('iframe');f.id='xo';f.setAttribute('sandbox','allow-scripts');f.srcdoc='<p>xo</p>';f.style.width='100px';f.style.height='40px';document.body.appendChild(f);return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            subprocess.run(cbase + ["wait", "active", "(()=>{const f=document.getElementById('xo');try{return !f.contentDocument;}catch(e){return true;}})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_xo = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "unchanged" not in p_xo.stdout and "iframe " in p_xo.stdout, p_xo.stdout[:300]
+
+            # G12: legacy window.__sctlLastSnap (byKey/keys without byRef/refIds) falls back to full snapshot instead of crashing
+            subprocess.run(cbase + ["eval", "active", "(()=>{window.__sctlLastSnap={url:location.href,title:document.title,maxRefs:150,byKey:{},keys:[]};return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_leg = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_leg.returncode == 0 and p_leg.stdout.startswith("# Speed Test |") and "# DIFF " not in p_leg.stdout, p_leg.stdout[:200]
+
+            # G30 + G27: syntax-check the real settleArmJS/settleExprJS and back/forward/reload JS generated by safari-ctld.m, and verify leaving guard in Chrome
+            ctld_src = (REPO_ROOT / "src" / "safari-ctld.m").read_text(encoding="utf-8")
+            assert '[NSString stringWithFormat:@"(()=>{%@%@return location.href;})()"' in ctld_src
+            assert 'if(!window.__sctlLeaving){%@}' in ctld_src
+            arm_m = re.search(r'static NSString \*settleArmJS\(void\) \{\s*return (.*?);\n\}', ctld_src, re.S)
+            assert arm_m, "settleArmJS not found"
+            arm_js = "".join(re.findall(r'@"([^"]*)"', arm_m.group(1)))
+            for nav_stmt in ("history.back();", "history.forward();", "location.reload();"):
+                gen_js = f"(()=>{{{arm_js}{nav_stmt}return location.href;}})()"
+                p_syn = subprocess.run(cbase + ["eval", "active", f"(()=>{{new Function({json.dumps(gen_js)});return 1;}})()"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+                assert p_syn.returncode == 0 and p_syn.stdout.strip() == "1", (nav_stmt, p_syn.stderr)
+            safe_arm_js = f"(()=>{{{arm_js}window.__sctlLeaving=true;if(!window.__sctlLeaving){{{arm_js}}}const k=window.__sctlLeaving===true;window.__sctlLeaving=false;return k;}})()"
+            p_c21 = subprocess.run(cbase + ["eval", "active", safe_arm_js], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_c21.returncode == 0 and p_c21.stdout.strip() == "true", (p_c21.stdout, p_c21.stderr)
+            # C1/C4/C5/C6/C7/G3/G8: Extract actual Safari mixed-batch eval format string from src/safari-ctld.m,
+            # execute it in Chrome (const {setTimeout}=window must NOT TDZ-throw, return 42, 350ms timer tracked),
+            # and verify both read-only waveOpMutates guards exist in safari-ctld.m!
+            assert 'NSString *strictLead = startsWithStrictDirective(userJs) ? @"\'use strict\';\\n" : @"";' in ctld_src
+            assert 'window.__sctl.scroll(' in ctld_src and 'mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall' in ctld_src
+            assert 'if (![waveOpMutates[k] boolValue]) {' in ctld_src
+            assert 'if (wIdx + 1 < waves.count && [waveObjs[k][@"ok"] boolValue] && [waveOpMutates[k] boolValue]) {' in ctld_src
+            assert 'mixedArmedSettle ? ensureArmJS : settleArmJS(), NO, MIN(5.0, rem)' in ctld_src
+            assert 'NSString *navArm = ([op isEqualToString:@"reload"] || !mixedArmedSettle) ? settleArmJS() : ensureArmJS;' in ctld_src
+            ev_fmt_m = re.search(r'userJs = \[NSString stringWithFormat:@"([^"]+)", strictLead, arm, userJs\];', ctld_src)
+            assert ev_fmt_m, "mixed-batch eval format string not found in src/safari-ctld.m"
+            ev_fmt = ev_fmt_m.group(1).replace("\\n", "\n")
+            eval_user = "'use strict'; const {setTimeout}=window; setTimeout(()=>{document.getElementById('st').textContent='eval-tdz-ok';},350); (function(){return this===undefined?42:0;})()"
+            gen_eval_js = ev_fmt.replace("%@", "'use strict';\n", 1).replace("%@", arm_js, 1).replace("%@", eval_user, 1)
+            p_g3 = subprocess.run(cbase + ["eval", "active", gen_eval_js], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_g3.returncode == 0 and p_g3.stdout.strip() == "42", (p_g3.returncode, p_g3.stdout, p_g3.stderr)
+            p_g3t = subprocess.run(cbase + ["eval", "active", "Boolean(window.__sctlSettle && window.__sctlSettle.tids && window.__sctlSettle.tids.size >= 1)"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_g3t.returncode == 0 and p_g3t.stdout.strip() == "true", p_g3t.stdout
+            p_g3w = subprocess.run(cbase + ["wait", "active", "document.getElementById('st').textContent === 'eval-tdz-ok'", "--timeout", "1.5"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_g3w.returncode == 0, p_g3w.stderr
+
+            # C3/G5: Read-only batch --snapshot and parallel read-only batch on a fresh page skip settle (settleMs==0 and no window.__sctlSettle)!
+            subprocess.run(cbase + ["navigate", "active", f"http://127.0.0.1:{http_port}/next", "--wait"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_ro_b = subprocess.run(cbase + ["batch", "active", '[{"op":"read","max":50}]', "--snapshot"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            ro_b = json.loads(p_ro_b.stdout)
+            assert p_ro_b.returncode == 0 and ro_b.get("settleMs") == 0 and isinstance(ro_b.get("snapshot"), dict), ro_b
+            p_ro_p = subprocess.run(cbase + ["parallel", '[{"op":"batch","target":"active","steps":[{"op":"read","max":50}],"snapshot":true}]'], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            ro_p = json.loads(p_ro_p.stdout)
+            assert p_ro_p.returncode == 0 and ro_p["results"][0].get("settleMs") == 0 and isinstance(ro_p["results"][0].get("snapshot"), dict), ro_p
+            p_ro_chk = subprocess.run(cbase + ["eval", "active", "window.__sctlSettle === undefined"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_ro_chk.returncode == 0 and p_ro_chk.stdout.strip() == "true", p_ro_chk.stdout
+            subprocess.run(cbase + ["navigate", "active", url, "--wait", "--snapshot", "--compact"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+
+            # C7/G2: Synthetic unit test of exact tabSnapshotShowsShift from src/safari-ctld.m (never mutating live Safari tabs)
+            shift_m = re.search(r'static BOOL tabSnapshotShowsShift\(.*?\n\}', ctld_src, re.S)
+            assert shift_m, "tabSnapshotShowsShift not found in src/safari-ctld.m"
+            with tempfile.TemporaryDirectory() as td_shift:
+                driver_m = Path(td_shift) / "shift_test.m"
+                driver_bin = Path(td_shift) / "shift_test"
+                driver_m.write_text(
+                    "#import <Foundation/Foundation.h>\n" + shift_m.group(0) + "\n"
+                    "int main(void) { @autoreleasepool {\n"
+                    "  NSString *nu = nil;\n"
+                    "  // 1. Cmd-click inserts new tab at 1:2 (active/W:T, empty needle) -> SHIFT\n"
+                    "  NSArray *o1 = @[@[@\"https://a.test\", @\"https://b.test\"]];\n"
+                    "  NSArray *c1 = @[@[@\"https://a.test\", @\"https://new.test\", @\"https://b.test\"]];\n"
+                    "  if (!tabSnapshotShowsShift(1, 2, @\"https://b.test\", @\"\", @\"url\", o1, c1, nil, &nu)) return 11;\n"
+                    "  // 2. Swap tab A and B (active/W:T, same count, empty needle) -> SHIFT\n"
+                    "  NSArray *c2 = @[@[@\"https://b.test\", @\"https://a.test\"]];\n"
+                    "  if (!tabSnapshotShowsShift(1, 1, @\"https://a.test\", @\"\", @\"url\", o1, c2, nil, &nu)) return 12;\n"
+                    "  // 3. Duplicate URL at 1:1 & 1:2, insert pushes 1:2 to 1:3 -> SHIFT\n"
+                    "  NSArray *o3 = @[@[@\"https://dup.test\", @\"https://dup.test\"]];\n"
+                    "  NSArray *c3 = @[@[@\"https://dup.test\", @\"https://new.test\", @\"https://dup.test\"]];\n"
+                    "  if (!tabSnapshotShowsShift(1, 2, @\"https://dup.test\", @\"\", @\"url\", o3, c3, nil, &nu)) return 13;\n"
+                    "  // 4. Duplicate URL at 1:1 & 1:2, 1:2 legitimately navigates -> NO SHIFT\n"
+                    "  NSArray *c4 = @[@[@\"https://dup.test\", @\"https://next.test\"]];\n"
+                    "  nu = nil;\n"
+                    "  if (tabSnapshotShowsShift(1, 2, @\"https://dup.test\", @\"\", @\"url\", o3, c4, nil, &nu) || ![nu isEqualToString:@\"https://next.test\"]) return 14;\n"
+                    "  // 5. Tab closed in window -> SHIFT\n"
+                    "  NSArray *c5 = @[@[@\"https://b.test\"]];\n"
+                    "  if (!tabSnapshotShowsShift(1, 1, @\"https://a.test\", @\"\", @\"url\", o1, c5, nil, &nu)) return 15;\n"
+                    "  // 6. Search target navigated (needle gone) then pushed to 1:3 -> SHIFT\n"
+                    "  NSArray *o6 = @[@[@\"https://a.test\", @\"https://checkout.test\"]];\n"
+                    "  NSArray *c6 = @[@[@\"https://a.test\", @\"https://other.test\", @\"https://checkout.test\"]];\n"
+                    "  if (!tabSnapshotShowsShift(1, 2, @\"https://checkout.test\", @\"cart\", @\"url\", o6, c6, nil, &nu)) return 16;\n"
+                    "  // 7. Legitimate same-tab navigation -> NO SHIFT\n"
+                    "  NSArray *c7 = @[@[@\"https://a.test\", @\"https://b.test/step2\"]];\n"
+                    "  nu = nil;\n"
+                    "  if (tabSnapshotShowsShift(1, 2, @\"https://b.test\", @\"\", @\"url\", o1, c7, nil, &nu) || ![nu isEqualToString:@\"https://b.test/step2\"]) return 17;\n"
+                    "  // 8. G1: [A,B] -> [A,X,C] (tab inserted in front of B while B also navigated to C) -> SHIFT\n"
+                    "  NSArray *c8 = @[@[@\"https://a.test\", @\"https://x.test\", @\"https://c.test\"]];\n"
+                    "  if (!tabSnapshotShowsShift(1, 2, @\"https://b.test\", @\"\", @\"url\", o1, c8, nil, &nu)) return 18;\n"
+                    "  // 9. G1: [A,B] -> [A,B,C] (B opened C in a new tab without navigating itself) -> NO SHIFT\n"
+                    "  NSArray *c9 = @[@[@\"https://a.test\", @\"https://b.test\", @\"https://c.test\"]];\n"
+                    "  nu = nil;\n"
+                    "  if (tabSnapshotShowsShift(1, 2, @\"https://b.test\", @\"\", @\"url\", o1, c9, nil, &nu) || ![nu isEqualToString:@\"https://b.test\"]) return 19;\n"
+                    "  return 0;\n"
+                    "} }\n",
+                    encoding="utf-8",
+                )
+                p_sc = subprocess.run(
+                    ["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", str(driver_m), "-framework", "Foundation", "-o", str(driver_bin)],
+                    capture_output=True, text=True, timeout=20,
+                )
+                assert p_sc.returncode == 0, p_sc.stderr
+                p_sr = subprocess.run([str(driver_bin)], capture_output=True, text=True, timeout=10)
+                assert p_sr.returncode == 0, (p_sr.returncode, p_sr.stderr)
+
+            # G2 + G3 + G4: password type-flip omits prevValue; aria-checked on role=switch triggers diff; reordering two controls emits full snapshot with preserved refs
+            subprocess.run(cbase + ["eval", "active", "(()=>{const n=document.getElementById('name');n.value='SecretBefore123';return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            subprocess.run(cbase + ["eval", "active", "(()=>{document.getElementById('name').type='password';return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_g2 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "[REDACTED]" in p_g2.stdout and "SecretBefore123" not in p_g2.stdout, p_g2.stdout
+            subprocess.run(cbase + ["eval", "active", "(()=>{document.getElementById('name').type='text';document.getElementById('sw').setAttribute('aria-checked','mixed');return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_g3m = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "~ " in p_g3m.stdout and "#sw" in p_g3m.stdout and "[-]" in p_g3m.stdout, p_g3m.stdout
+            subprocess.run(cbase + ["eval", "active", "(()=>{document.getElementById('sw').setAttribute('aria-checked','true');return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_g3 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "~ " in p_g3.stdout and "#sw" in p_g3.stdout and "[x]" in p_g3.stdout, p_g3.stdout
+            # G4: reordering two controls WITH simultaneous addition emits full snapshot (never misses reorder behind + C)
+            subprocess.run(cbase + ["eval", "active", "(()=>{const b=document.getElementById('dup-box');b.appendChild(b.firstElementChild);const nb=document.createElement('button');nb.id='extra-btn';nb.textContent='Extra';b.appendChild(nb);return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_g4 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "unchanged" not in p_g4.stdout and p_g4.stdout.startswith("# Speed Test |") and "# DIFF " not in p_g4.stdout, p_g4.stdout[:200]
+
+            # C24 + G10 (Chrome): batch with read/snapshot + --snapshot --compact --diff preserves steps JSON and internal snapshot refs stay clickable!
+            p_cbs = subprocess.run(
+                cbase + ["batch", "active", '[{"op":"read","max":80},{"op":"snapshot","interactiveOnly":true}]', "--snapshot", "--compact", "--diff", "--interactive"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_cbs.returncode == 0, p_cbs.stderr
+            cbs_obj = json.loads(p_cbs.stdout)
+            assert cbs_obj.get("ok") is True and len(cbs_obj.get("receipt", [])) == 2, cbs_obj
+            snap_refs_internal = cbs_obj["receipt"][1].get("refs", [])
+            unch_internal = next(x["ref"] for x in snap_refs_internal if x.get("id") == "unch")
+            p_g10_clk = subprocess.run(cbase + ["click", "active", unch_internal], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_g10_clk.returncode == 0 and json.loads(p_g10_clk.stdout).get("ok") is True, (p_g10_clk.stdout, p_g10_clk.stderr)
+
+            # C15/G1: Same-markup innerHTML re-render emits - oldRef & + newRef; removing first of 3 identical buttons removes its exact ref!
+            p_rr0 = subprocess.run(cbase + ["snapshot", "active", "--interactive"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            rr_refs = json.loads(p_rr0.stdout)["refs"]
+            rr_old = next(x["ref"] for x in rr_refs if x.get("id") == "rr")
+            del_refs = [x["ref"] for x in rr_refs if x.get("text") == "Delete"]
+            assert len(del_refs) == 3, del_refs
+            subprocess.run(cbase + ["eval", "active", "(()=>{document.getElementById('rerender-box').innerHTML='<button id=\"rr\">ReRenderMe</button>';document.querySelector('#dup-box .del').remove();return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_rr1 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert "unchanged" not in p_rr1.stdout, p_rr1.stdout
+            assert f"- {rr_old} " in p_rr1.stdout and "+ @e" in p_rr1.stdout and "ReRenderMe" in p_rr1.stdout, p_rr1.stdout
+            assert f"- {del_refs[0]} " in p_rr1.stdout and f"- {del_refs[2]} " not in p_rr1.stdout, p_rr1.stdout
+
+            # C16/G6: Cross-page navigation WITH #hash waits for slow new document (loaderId present) AND same-doc #hash succeeds quickly
+            p_sh = subprocess.run(cbase + ["navigate", "active", f"{url}#top", "--wait"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_sh.returncode == 0, p_sh.stderr
+            p_ch = subprocess.run(cbase + ["navigate", "active", f"http://127.0.0.1:{http_port}/slow-next#sec", "--snapshot", "--compact"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_ch.returncode == 0 and "# Next Page |" in p_ch.stdout and "Arrived Next" in p_ch.stdout, p_ch.stdout
+            subprocess.run(cbase + ["navigate", "active", url, "--wait", "--snapshot", "--compact"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+
+            # Adaptive DOM-settle: sync click settleMs < 60ms (G17), prevented form submit < 90ms (G5),
+            # streamed fetch body (C1/G1), 21st timer after 20 cancelled timers (C2/G3), same-doc #hash route (C3),
+            # slow link (150ms), and navigating click -> 200ms post-load SPA (G2).
+            p_sync = subprocess.run(
+                cbase + ["click", "active", "#unch", "--css", "--snapshot"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_sync.returncode == 0, p_sync.stderr
+            sync_obj = json.loads(p_sync.stdout)
+            assert sync_obj.get("ok") is True and sync_obj.get("settled") is True and "unch-clicked" in json.dumps(sync_obj.get("snapshot", {})), sync_obj
+            if "asan" not in os.path.basename(cbin).lower():
+                assert sync_obj.get("settleMs", 999) < 60, f"adaptive sync click settleMs too slow: {sync_obj}"
+
+            # G5: preventDefault() form submit settles fast (~20ms, NOT 250ms nav wait)
+            p_prev = subprocess.run(
+                cbase + ["click", "active", "#prevbtn", "--css", "--allow-submit", "--snapshot"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_prev.returncode == 0, p_prev.stderr
+            prev_obj = json.loads(p_prev.stdout)
+            assert prev_obj.get("ok") is True and "form-prevented" in json.dumps(prev_obj.get("snapshot", {})), prev_obj
+            if "asan" not in os.path.basename(cbin).lower():
+                assert prev_obj.get("settleMs", 999) < 90, f"G5 prevented form submit waited too long: {prev_obj}"
+
+            # C1/G1: fetch with immediate headers + 65ms delayed body waits for r.text() completion
+            p_str = subprocess.run(
+                cbase + ["click", "active", "#streambtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_str.returncode == 0 and "streamed:body-done" in p_str.stdout, p_str.stdout
+
+            # G5/G7: fetch with immediate headers + 160ms delayed chunk via getReader(), pipeThrough().getReader(), AND for await!
+            p_rdr = subprocess.run(
+                cbase + ["click", "active", "#readerbtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_rdr.returncode == 0 and "reader:reader-done" in p_rdr.stdout, p_rdr.stdout
+            p_pipe = subprocess.run(
+                cbase + ["click", "active", "#pipebtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_pipe.returncode == 0 and "piped:reader-done" in p_pipe.stdout, p_pipe.stdout
+            p_fa = subprocess.run(
+                cbase + ["click", "active", "#forawaitbtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_fa.returncode == 0 and "forawait:reader-done" in p_fa.stdout, p_fa.stdout
+            p_p2 = subprocess.run(
+                cbase + ["click", "active", "#pipetobtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_p2.returncode == 0 and "pipeto:reader-done" in p_p2.stdout, p_p2.stdout
+            p_cl = subprocess.run(
+                cbase + ["click", "active", "#clonebtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_cl.returncode == 0 and "cloned:reader-done" in p_cl.stdout, p_cl.stdout
+
+            # C5/C6/G9: Navigate with --snapshot (triggers addScriptToEvaluateOnNewDocument in child iframe too!),
+            # verify clicking #ifrbtn waits for the iframe's 60ms timer, AND bare clearInterval inside iframe stops
+            # the iframe interval while leaving top-page timer with matching id alive!
+            p_ifr_s = subprocess.run(cbase + ["snapshot", "active", "--interactive"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            ifr_ref = next(x["ref"] for x in json.loads(p_ifr_s.stdout)["refs"] if x.get("id") == "ifrbtn")
+            p_ifr_c = subprocess.run(
+                cbase + ["click", "active", ifr_ref, "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_ifr_c.returncode == 0 and "IfrDone" in p_ifr_c.stdout, p_ifr_c.stdout
+            p_c5 = subprocess.run(
+                cbase + ["eval", "active", "new Promise(res=>{window.__topAlive=0;const tid=setInterval(()=>{window.__topAlive++;},20);const iw=document.getElementById('sameifr').contentWindow;const iid=iw.__stopIfrInt(tid);setTimeout(()=>{clearInterval(tid);res(JSON.stringify({top:window.__topAlive,ifr:iw.__ifrTicks,tid,iid}));},90);})"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            c5_obj = json.loads(p_c5.stdout.strip())
+            assert c5_obj["tid"] == c5_obj["iid"] and c5_obj["top"] >= 2 and c5_obj["ifr"] == 0, c5_obj
+
+            # C2/G3: 20 cancelled timers do not exhaust budget before 21st 100ms timer
+            p_t21 = subprocess.run(
+                cbase + ["click", "active", "#t21btn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_t21.returncode == 0 and "timer21-ok" in p_t21.stdout, p_t21.stdout
+
+            # C15/C2/C8/C12/G1/G4/G5/G7/G11/G16: sync 40ms, sync 300ms, async/await 40ms, async 40ms+fetch, fetch->100ms, XHR->100ms, sibling-first 40ms, self-clearing 40ms, jittered 40/45ms, and Worker.postMessage 40ms polling loops ALL settle cleanly (< 1500ms, NOT 2000ms)!
+            for poll_sel, poll_tok in (("#pollbtn", "polling-started"), ("#poll300btn", "poll300-started"), ("#pollasyncbtn", "pollasync-started"), ("#pollasyncfetchbtn", "pollasyncfetch-started"), ("#pollfetchbtn", "pollfetch-started"), ("#pollxhrbtn", "pollxhr-started"), ("#pollsiblingbtn", "pollsibling-started"), ("#pollclearbtn", "pollclear-started"), ("#polljitbtn", "polljit-started"), ("#pollworkerbtn", "pollworker-started")):
+                p_poll = subprocess.run(
+                    cbase + ["click", "active", poll_sel, "--css", "--snapshot"],
+                    capture_output=True, text=True, env=TEST_ENV, timeout=15,
+                )
+                assert p_poll.returncode == 0, p_poll.stderr
+                poll_obj = json.loads(p_poll.stdout)
+                assert poll_obj.get("ok") is True and poll_obj.get("settled") is True and poll_tok in json.dumps(poll_obj.get("snapshot", {})), (poll_sel, poll_obj)
+                if "asan" not in os.path.basename(cbin).lower():
+                    assert poll_obj.get("settleMs", 9999) < 1500, f"polling loop {poll_sel} stalled settle: {poll_obj}"
+                subprocess.run(cbase + ["eval", "active", "window.__pollRun=false;clearTimeout(window.__pollTid);if(window.__pollWk){window.__pollWk.terminate();window.__pollWk=null;}"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+
+            # G21 + C11 + G13: finite 6x40ms chain, 400ms+100ms chain, AND 3 parallel 400ms timers + 100ms follow-up MUST all be captured!
+            p_ch6 = subprocess.run(
+                cbase + ["click", "active", "#chain6btn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_ch6.returncode == 0 and "chain6-done" in p_ch6.stdout, p_ch6.stdout
+            p_ch400 = subprocess.run(
+                cbase + ["click", "active", "#chain400btn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_ch400.returncode == 0 and "chain400-done" in p_ch400.stdout, p_ch400.stdout
+            p_p3 = subprocess.run(
+                cbase + ["click", "active", "#par3x400btn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_p3.returncode == 0 and "par3x400-done" in p_p3.stdout, p_p3.stdout
+
+            # G1/G6: 3 distinct 250ms timers + 80ms fetch AND 4x180ms waits + 80ms fetch (with concurrent 40ms poll) MUST capture the fetch result!
+            p_s3f = subprocess.run(
+                cbase + ["click", "active", "#steps3fetchbtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_s3f.returncode == 0 and "steps3:slow-ok" in p_s3f.stdout, p_s3f.stdout
+            p_s4f = subprocess.run(
+                cbase + ["click", "active", "#steps4fetchbtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            subprocess.run(cbase + ["eval", "active", "window.__pollRun=false;clearTimeout(window.__pollTid)"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            assert p_s4f.returncode == 0 and "steps4:3xhr-ok" in p_s4f.stdout, p_s4f.stdout
+            p_s4s = subprocess.run(
+                cbase + ["click", "active", "#steps4seqbtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            subprocess.run(cbase + ["eval", "active", "window.__pollRun=false;clearTimeout(window.__pollTid)"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            assert p_s4s.returncode == 0 and "steps4seq:reader-done" in p_s4s.stdout, p_s4s.stdout
+            # G2: 4 x 180ms awaits followed by a 100ms one-shot render timer MUST wait and capture 'steps4-rendered'!
+            p_s4r = subprocess.run(
+                cbase + ["click", "active", "#steps4renderbtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_s4r.returncode == 0 and "steps4-rendered" in p_s4r.stdout, p_s4r.stdout
+            # G3: Extract actual settleEnsureArmJS and settleExprJS from src/safari-ctld.m and verify
+            # settleExprJS stays false while the 400ms timer is pending across a same-document hash change!
+            ens_m = re.search(r'static NSString \*settleEnsureArmJS\(void\) \{(.*?)\n\}', ctld_src, re.S)
+            exp_m = re.search(r'static NSString \*settleExprJS\(void\) \{(.*?)\n\}', ctld_src, re.S)
+            assert ens_m and exp_m, "settleEnsureArmJS or settleExprJS not found in src/safari-ctld.m"
+            ensure_js = "".join(re.findall(r'@"([^"]*)"', ens_m.group(1))).replace("%@", arm_js)
+            expr_js = "".join(re.findall(r'@"([^"]*)"', exp_m.group(1))).replace("%@", arm_js)
+            p_g3h = subprocess.run(
+                cbase + ["eval", "active", f"(()=>{{{arm_js}setTimeout(()=>{{document.getElementById('st').textContent='hash-timer-400';}},400);{ensure_js}location.hash='#g3-hash';return JSON.stringify({{sz:window.__sctlSettle.tids.size,now:{expr_js}}});}})()"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            g3h_obj = json.loads(p_g3h.stdout.strip())
+            assert p_g3h.returncode == 0 and g3h_obj["sz"] >= 1 and g3h_obj["now"] is False, (g3h_obj, p_g3h.stderr)
+            time.sleep(0.12)
+            p_g3mid = subprocess.run(cbase + ["eval", "active", expr_js], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_g3mid.returncode == 0 and p_g3mid.stdout.strip() == "false", (p_g3mid.stdout, p_g3mid.stderr)
+            p_g3hw = subprocess.run(cbase + ["wait", "active", expr_js, "--timeout", "1.5"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_g3hw.returncode == 0, p_g3hw.stderr
+            p_g3st = subprocess.run(cbase + ["eval", "active", "document.getElementById('st').textContent"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_g3st.returncode == 0 and p_g3st.stdout.strip() == "hash-timer-400", (p_g3st.stdout, p_g3st.stderr)
+
+            # C8: pageshow with persisted=true clears __sctlLeaving for bfcache restoration
+            p_c8 = subprocess.run(
+                cbase + ["eval", "active", "(()=>{window.__sctlLeaving=true;window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));return window.__sctlLeaving===false;})()"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_c8.returncode == 0 and p_c8.stdout.strip() == "true", (p_c8.stdout, p_c8.stderr)
+
+            # C7: A long-lived stream reader opened during an earlier action MUST NOT stall a later unrelated click
+            # even when its next rd.read() fires while the later action's settle is armed!
+            subprocess.run(
+                cbase + ["eval", "active", "(()=>{const s1={armed:true,net:0,wn:new Map(),t:0};const s=new ReadableStream({start(c){window.__llCtrl=c;}});s.__sctlS=s1;s.__sctlC=null;s.__sctlP='';s.__sctlPol=false;const rd=s.getReader();s1.armed=false;window.__llRd=rd;window.__llOnClick=()=>{window.__llRd.read();};document.getElementById('unch').addEventListener('click',window.__llOnClick);return 1;})()"],
+                check=True, capture_output=True, env=TEST_ENV, timeout=15,
+            )
+            p_c7 = subprocess.run(
+                cbase + ["click", "active", "#unch", "--css", "--snapshot"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            c7_obj = json.loads(p_c7.stdout)
+            assert p_c7.returncode == 0 and c7_obj.get("settled") is True, c7_obj
+            if "asan" not in os.path.basename(cbin).lower():
+                assert c7_obj.get("settleMs", 9999) < 250, c7_obj
+            subprocess.run(cbase + ["eval", "active", "(()=>{document.getElementById('unch').removeEventListener('click',window.__llOnClick);try{window.__llCtrl.close();}catch(x){}return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            # C9: Removing an iframe with a pending 450ms tracked timer purges its entry and settles well below 450ms
+            p_rif = subprocess.run(
+                cbase + ["click", "active", "#remifrbtn", "--css", "--snapshot"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            rif_obj = json.loads(p_rif.stdout)
+            assert p_rif.returncode == 0 and rif_obj.get("settled") is True and "ifr-removed" in json.dumps(rif_obj.get("snapshot", {})), rif_obj
+            if "asan" not in os.path.basename(cbin).lower():
+                assert rif_obj.get("settleMs", 9999) < 250, rif_obj
+
+            # React 19 regression A: queueMicrotask DOM update on button click must settle fast (<85ms, NOT 100ms lazy-btn fallback)
+            p_r19m = subprocess.run(
+                cbase + ["click", "active", "#r19microbtn", "--css", "--snapshot"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            r19m_obj = json.loads(p_r19m.stdout)
+            assert p_r19m.returncode == 0 and r19m_obj.get("settled") is True and "r19-micro-ok" in json.dumps(r19m_obj.get("snapshot", {})), r19m_obj
+            if "asan" not in os.path.basename(cbin).lower():
+                assert r19m_obj.get("settleMs", 9999) < 85, f"React 19 microtask button falsely bumped quiet=100ms: {r19m_obj}"
+
+            # React 19 regression B: 45ms polling loop performing React 19's no-op attr bounce (name='' -> 'name') + no-op characterData
+            # must NOT reset s.mt or stall a subsequent click to 2000ms!
+            p_r19p1 = subprocess.run(
+                cbase + ["click", "active", "#r19nooppollbtn", "--css", "--snapshot"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            r19p1 = json.loads(p_r19p1.stdout)
+            assert p_r19p1.returncode == 0 and r19p1.get("settled") is True, r19p1
+            for _ in range(3):
+                p_r19p2 = subprocess.run(
+                    cbase + ["click", "active", "#unch", "--css", "--snapshot"],
+                    capture_output=True, text=True, env=TEST_ENV, timeout=15,
+                )
+                r19p2 = json.loads(p_r19p2.stdout)
+                assert p_r19p2.returncode == 0 and r19p2.get("settled") is True, r19p2
+                if "asan" not in os.path.basename(cbin).lower():
+                    assert r19p2.get("settleMs", 9999) < 1200, f"React 19 no-op attr bounce stalled settle: {r19p2}"
+            subprocess.run(cbase + ["eval", "active", "window.__pollRun=false;clearTimeout(window.__pollTid)"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+
+            # G3: Constant performance.now() clock must NOT falsely bump quiet=100 when a real DOM mutation happens (uses s.mc counter).
+            # Read quiet after 5 microtask hops (ZERO tracked timers so s.tids.size===0, proving s.mc===mc0 is what prevented quiet=100).
+            p_g3mc = subprocess.run(
+                cbase + ["eval", "active", f"new Promise(res=>{{const origNow=performance.now.bind(performance);performance.now=()=>12345;try{{{arm_js}document.getElementById('r19microbtn').click();Promise.resolve().then(()=>Promise.resolve()).then(()=>Promise.resolve()).then(()=>Promise.resolve()).then(()=>Promise.resolve()).then(()=>{{const s=window.__sctlSettle;const out={{q:s?.quiet,mc:s?.mc,tids:s?.tids?.size}};performance.now=origNow;res(JSON.stringify(out));}});}}catch(e){{performance.now=origNow;throw e;}}}})"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            g3mc_obj = json.loads(p_g3mc.stdout.strip())
+            assert p_g3mc.returncode == 0 and g3mc_obj["tids"] == 0 and g3mc_obj["q"] == 20 and g3mc_obj["mc"] >= 2, g3mc_obj
+
+            # C10: Timer chain carried over from an earlier settle joins new s.cc so a real DOM change resets its poll count
+            p_c10 = subprocess.run(
+                cbase + ["eval", "active", f"new Promise(res=>{{let step=0;const fn=()=>{{step++;if(step===1){{{arm_js}setTimeout(fn,30);const s2=window.__sctlSettle;const ch=[...s2.tids.values()][0];const inCC=s2.cc.has(ch);document.getElementById('st').textContent='c10-reset';setTimeout(()=>{{res(JSON.stringify({{inCC,w:ch.w}}));}},10);}}}};{arm_js}setTimeout(fn,25);}})"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            c10_obj = json.loads(p_c10.stdout.strip())
+            assert p_c10.returncode == 0 and c10_obj["inCC"] is True and c10_obj["w"] == 0, c10_obj
+
+            # G1: concurrent 47ms polling loop + 400ms+47ms/100ms finite chain (both async/await AND same-callsite forEach!) -> finite chain STILL completes!
+            p_conc = subprocess.run(
+                cbase + ["click", "active", "#concbtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_conc.returncode == 0 and "conc-chain-done" in p_conc.stdout, p_conc.stdout
+            subprocess.run(cbase + ["eval", "active", "window.__pollRun=false;clearTimeout(window.__pollTid)"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_cfe = subprocess.run(
+                cbase + ["click", "active", "#concforeachbtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_cfe.returncode == 0 and "foreach-chain-done" in p_cfe.stdout, p_cfe.stdout
+            subprocess.run(cbase + ["eval", "active", "window.__pollRun=false;clearTimeout(window.__pollTid)"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+
+            # C9: SVG <a href> triggers navigation settle wait (250ms) and returns destination page
+            p_svg = subprocess.run(
+                cbase + ["click", "active", "#svglnk", "--css", "--snapshot", "--compact"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_svg.returncode == 0 and "# Next Page |" in p_svg.stdout and "Arrived Next" in p_svg.stdout, p_svg.stdout
+            subprocess.run(cbase + ["navigate", "active", url, "--wait", "--snapshot", "--compact"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+
+            # C1/C2/G6/G12: SPA link with preventDefault()+stopPropagation() AND button with distinct uncached ?button 60ms dynamic import() both capture result!
+            p_lazy = subprocess.run(
+                cbase + ["click", "active", "#lazylink", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_lazy.returncode == 0 and "lazy-import-done" in p_lazy.stdout, p_lazy.stdout
+            p_lazyb = subprocess.run(
+                cbase + ["click", "active", "#lazybtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_lazyb.returncode == 0 and "btn:lazy-import-done" in p_lazyb.stdout, p_lazyb.stdout
+            p_hspa = subprocess.run(
+                cbase + ["click", "active", "#hashspalink", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_hspa.returncode == 0 and "hashspa:lazy-import-done" in p_hspa.stdout, p_hspa.stdout
+
+            # C3: same-document #hash navigation re-arms before Page.navigate and waits for 45ms hashchange render
+            p_hr = subprocess.run(
+                cbase + ["navigate", "active", f"{url}#spa-route", "--snapshot", "--compact"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_hr.returncode == 0 and "hash-rendered" in p_hr.stdout, p_hr.stdout
+
+            p_fetch = subprocess.run(
+                cbase + ["click", "active", "#fetchbtn", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_fetch.returncode == 0 and "fetched:slow-ok" in p_fetch.stdout, p_fetch.stdout
+
+            # G2: navigating click installs addSettleOnNewDoc so destination page's 200ms post-load timer is captured
+            p_sspa = subprocess.run(
+                cbase + ["click", "active", "#slowspa", "--css", "--snapshot", "--compact"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_sspa.returncode == 0 and "SlowSpaDone" in p_sspa.stdout, p_sspa.stdout
+            subprocess.run(cbase + ["navigate", "active", url, "--wait", "--snapshot", "--compact"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+
+            p_slowl = subprocess.run(
+                cbase + ["click", "active", "#slowlink", "--css", "--snapshot", "--compact"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_slowl.returncode == 0 and "# Next Page |" in p_slowl.stdout and "Arrived Next" in p_slowl.stdout, p_slowl.stdout
+            subprocess.run(cbase + ["navigate", "active", url, "--wait", "--snapshot", "--compact"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+
+            # C2/G3: fill --click --snapshot --compact --diff waits for 50ms setTimeout async DOM mutation!
+            p_fc = subprocess.run(
+                cbase + ["fill", "active", '{"name":"Joel"}', "--click", "#go", "--css", "--snapshot", "--compact", "--diff"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_fc.returncode == 0 and "async:Joel" in p_fc.stdout and "# DIFF " in p_fc.stdout, p_fc.stdout
+
+            # C2/G3: click --snapshot --compact on a navigation link waits and returns the NEW page!
+            p_lnk = subprocess.run(
+                cbase + ["click", "active", "#next", "--css", "--snapshot", "--compact"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_lnk.returncode == 0 and "# Next Page |" in p_lnk.stdout and "Arrived Next" in p_lnk.stdout, p_lnk.stdout
+
+            # Navigate back to main page for remaining checks
+            subprocess.run(cbase + ["navigate", "active", url, "--wait"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+
+            # G12: Stale runtime (old build tag) is automatically hot-upgraded instead of returning JSON for --compact
+            subprocess.run(cbase + ["eval", "active", "window.__sctl={v:7,build:'v7-old',snapshot:()=>JSON.stringify({ok:true,stale:true})}"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+            p_upg = subprocess.run(cbase + ["snapshot", "active", "--compact"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_upg.returncode == 0 and p_upg.stdout.startswith("# Speed Test |"), p_upg.stdout[:200]
+
+            # SUBMIT_GUARD enforced on fill --click without --allow-submit
+            p_sg = subprocess.run(
+                cbase + ["fill", "active", '{"name":"Joel"}', "--click", "#pay", "--css"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_sg.returncode != 0 and "SUBMIT_GUARD" in (p_sg.stdout + p_sg.stderr), (p_sg.returncode, p_sg.stdout, p_sg.stderr)
+
+            # chrome-ctl pipe: G14 hostile NDJSON fuzz, C4/G5 --fast reset, C14/G2 warm-cache active tab shift on snapshot & read, G4 multi-tab arena, C13/G24 real eval latency
+            chrome_hostile = make_hostile_ndjson(["eval", "active", "document.title"])
+            p_cp = subprocess.Popen(cbase + ["pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, env=TEST_ENV)
+            try:
+                for bad in chrome_hostile:
+                    p_cp.stdin.write(bad + "\n")
+                p_cp.stdin.write('["eval","active","document.title"]\n')
+                p_cp.stdin.flush()
+                for idx_b, bad in enumerate(chrome_hostile):
+                    br = json.loads(p_cp.stdout.readline())
+                    assert br["exit"] != 0, (bad, br)
+                good = json.loads(p_cp.stdout.readline())
+                assert good["exit"] == 0 and good["stdout"].strip() == "Speed Test", good
+
+                # C4/G5: navigate --fast blocks assets, then plain navigate on SAME pooled tab MUST load assets!
+                asset_hits.clear()
+                p_cp.stdin.write(json.dumps(["navigate", "active", url, "--fast"]) + "\n")
+                p_cp.stdin.flush()
+                r_fast = json.loads(p_cp.stdout.readline())
+                assert r_fast["exit"] == 0 and len(asset_hits) == 0, (r_fast, asset_hits)
+
+                asset_hits.clear()
+                p_cp.stdin.write(json.dumps(["navigate", "active", url, "--wait"]) + "\n")
+                p_cp.stdin.flush()
+                r_norm = json.loads(p_cp.stdout.readline())
+                assert r_norm["exit"] == 0 and len(asset_hits) > 0, (r_norm, asset_hits)
+
+                # C14/G2: Warm the read cache on tab A ("Speed Test"), then open external tab B ("Next Page");
+                # read-only `snapshot active` and `read active` in pipe MUST immediately see tab B, NOT stale tab A!
+                p_cp.stdin.write(json.dumps(["snapshot", "active", "--compact"]) + "\n")
+                p_cp.stdin.flush()
+                r_warm = json.loads(p_cp.stdout.readline())
+                assert r_warm["exit"] == 0 and "# Speed Test |" in r_warm["stdout"], r_warm
+
+                p_ext = subprocess.run(cbase + ["open", f"http://127.0.0.1:{http_port}/next", "--wait"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+                assert p_ext.returncode == 0, p_ext.stderr
+                p_cp.stdin.write(json.dumps(["snapshot", "active", "--compact"]) + "\n")
+                p_cp.stdin.write(json.dumps(["read", "active", "--compact"]) + "\n")
+                p_cp.stdin.flush()
+                r_snap_b = json.loads(p_cp.stdout.readline())
+                r_read_b = json.loads(p_cp.stdout.readline())
+                assert r_snap_b["exit"] == 0 and "# Next Page |" in r_snap_b["stdout"], r_snap_b
+                assert r_read_b["exit"] == 0 and "# Next Page |" in r_read_b["stdout"], r_read_b
+
+                # G4: Repeated multi-tab snapshot-all in pipe (exercises worker arena transfer without leaking)
+                for _ in range(3):
+                    p_cp.stdin.write(json.dumps(["snapshot-all", "--compact", "--interactive"]) + "\n")
+                    p_cp.stdin.flush()
+                    r_sa = json.loads(p_cp.stdout.readline())
+                    assert r_sa["exit"] == 0 and "=== 1:1" in r_sa["stdout"], r_sa
+
+                # C18/G9/G22: unsettled 2s settle leaves tiny socket timeout; poolAttach MUST reset SO_RCVTIMEO so next 150ms eval on SAME pooled socket succeeds!
+                p_cp.stdin.write(json.dumps(["navigate", "active", f"http://127.0.0.1:{http_port}/unsettled", "--snapshot", "--compact"]) + "\n")
+                p_cp.stdin.write(json.dumps(["eval", "active", "(()=>{const t=performance.now();while(performance.now()-t<150){}return document.title;})()"]) + "\n")
+                p_cp.stdin.write(json.dumps(["navigate", "active", f"http://127.0.0.1:{http_port}/next", "--wait"]) + "\n")
+                p_cp.stdin.flush()
+                r_uns_p = json.loads(p_cp.stdout.readline())
+                r_after_uns = json.loads(p_cp.stdout.readline())
+                r_back_n = json.loads(p_cp.stdout.readline())
+                assert r_uns_p["exit"] == 0 and "[unsettled]" in r_uns_p["stdout"], r_uns_p
+                assert r_after_uns["exit"] == 0 and r_after_uns["stdout"].strip() == "Unsettled Page", r_after_uns
+                assert r_back_n["exit"] == 0, r_back_n
+
+                cp_ts = []
+                for _ in range(15):
+                    t0 = time.perf_counter()
+                    p_cp.stdin.write('["eval","active","document.title"]\n')
+                    p_cp.stdin.flush()
+                    r = json.loads(p_cp.stdout.readline())
+                    cp_ts.append((time.perf_counter() - t0) * 1000.0)
+                    assert r["exit"] == 0 and r["stdout"].strip() == "Next Page", r
+                cp_med = statistics.median(cp_ts[1:])
+                if "asan" not in os.path.basename(cbin).lower():
+                    assert cp_med < 2.0, f"chrome-ctl pipe eval too slow: {cp_med:.2f}ms"
+            finally:
+                p_cp.stdin.close()
+                assert p_cp.wait(timeout=10) == 0
+
+            # snapshot-all --compact CLI check
+            p_csa = subprocess.run(cbase + ["snapshot-all", "--compact", "--interactive"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            assert p_csa.returncode == 0 and "=== 1:1" in p_csa.stdout, p_csa.stdout
+
+            # chrome-ctl parallel: 4-tab concurrent open, 4-tab concurrent fill+click+diff, same-tab ordering, SUBMIT_GUARD, upfront validation
+            par_open_spec = [
+                {"op": "open", "url": f"{url}?p={i}", "fast": True, "snapshot": True, "compact": True, "interactive": True}
+                for i in range(4)
+            ]
+            p_cpo = subprocess.run(cbase + ["parallel", json.dumps(par_open_spec)], capture_output=True, text=True, env=TEST_ENV, timeout=20)
+            assert p_cpo.returncode == 0, (p_cpo.returncode, p_cpo.stdout, p_cpo.stderr)
+            cpo = json.loads(p_cpo.stdout)
+            assert cpo.get("ok") is True and cpo.get("failed") == 0 and len(cpo.get("results", [])) == 4, cpo
+            opened_ids = [r["id"] for r in cpo["results"]]
+            assert len(set(opened_ids)) == 4, opened_ids
+
+            par_act_spec = [
+                {"op": "fill", "target": tid, "values": {"name": f"User{i}"}, "click": "#unch", "css": True, "snapshot": True, "compact": True, "diff": True, "interactive": True}
+                for i, tid in enumerate(opened_ids)
+            ]
+            # Append a second op on opened_ids[0] to prove same-tab sequential ordering
+            par_act_spec.append({"op": "eval", "target": opened_ids[0], "js": "document.getElementById('name').value + '|' + document.getElementById('st').textContent"})
+            p_cpa = subprocess.run(cbase + ["parallel", json.dumps(par_act_spec)], capture_output=True, text=True, env=TEST_ENV, timeout=20)
+            assert p_cpa.returncode == 0, (p_cpa.returncode, p_cpa.stdout, p_cpa.stderr)
+            cpa = json.loads(p_cpa.stdout)
+            assert cpa.get("ok") is True and cpa.get("failed") == 0 and len(cpa.get("results", [])) == 5, cpa
+            assert cpa["results"][4]["value"] == "User0|unch-clicked", cpa["results"][4]
+
+            # SUBMIT_GUARD enforced in chrome-ctl parallel (exit 3)
+            p_cpsg = subprocess.run(
+                cbase + ["parallel", json.dumps([{"op": "click", "target": opened_ids[0], "selector": "#pay", "css": True}])],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_cpsg.returncode == 3 and "SUBMIT_GUARD" in (p_cpsg.stdout + p_cpsg.stderr), (p_cpsg.returncode, p_cpsg.stdout, p_cpsg.stderr)
+
+            # C1: open --snapshot on constantly mutating unsettled page resets timeout after settle and still returns a valid snapshot (not snapshot:null)!
+            p_open_uns = subprocess.run(
+                cbase + ["open", f"http://127.0.0.1:{http_port}/unsettled", "--snapshot"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            assert p_open_uns.returncode == 0, (p_open_uns.returncode, p_open_uns.stdout, p_open_uns.stderr)
+            ou_obj = json.loads(p_open_uns.stdout)
+            assert ou_obj.get("ok") is True and ou_obj.get("settled") is False and isinstance(ou_obj.get("snapshot"), dict) and ou_obj["snapshot"].get("ok") is True, ou_obj
+            subprocess.run(cbase + ["close", ou_obj["id"]], capture_output=True, env=TEST_ENV, timeout=10)
+
+            # Upfront validation error (exit 2 in chrome-ctl) including C4/C5/G5/G7 non-string target, click, press.ref, scroll.px & bad max
+            for bad_cp in (
+                '[{"op":"bogus","target":"active"}]',
+                '[{"op":"read","target":123}]',
+                '[{"op":"read","max":null}]',
+                '[{"op":"fill","target":"active","values":{"name":"x"},"click":123}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"bogus_step"}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"click","selector":"#unch","css":true},{"op":"select","selector":"#plan","value":"a"}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"fill","checks":null}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"fill","checks":[""]}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"fill","values":{"name":"a"},"files":{"f":"/etc/hosts"}}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"press","key":"Enter","selector":42}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"press","key":"Enter","ref":42}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"press","key":"Enter","modifiers":"ctrl"}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"press","key":"Enter","modifiers":{"ctrl":"false"}}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"scroll","px":"oops"}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"scroll","px":999999}]}]',
+                '[{"op":"batch","target":"active","steps":[{"op":"scroll","dir":123}]}]',
+                '[{"op":"wait","target":"active","expr":"true","timeout":-1}]',
+                '[{"op":"wait","target":"active","expr":"true","timeout":"fast"}]',
+            ):
+                p_cpbad = subprocess.run(cbase + ["parallel", bad_cp], capture_output=True, text=True, env=TEST_ENV, timeout=15)
+                assert p_cpbad.returncode == 2, (bad_cp, p_cpbad.returncode, p_cpbad.stdout, p_cpbad.stderr)
+
+            # G10: parallel wait with timeout:0 performs one immediate check (true succeeds, false fails after 1 poll)
+            p_pw0 = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "wait", "target": opened_ids[0], "expr": "true", "timeout": 0},
+                    {"op": "wait", "target": opened_ids[1], "expr": "false", "timeout": 0},
+                ])],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            pw0_obj = json.loads(p_pw0.stdout)
+            assert p_pw0.returncode == 3 and pw0_obj["results"][0]["ok"] is True and pw0_obj["results"][1]["ok"] is False and "1 polls" in pw0_obj["results"][1].get("error", ""), pw0_obj
+
+            # G10: failed --fast navigate cleans up / reconnects cleanly so next navigate on SAME tab in ONE parallel call loads assets
+            asset_hits.clear()
+            p_g10 = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "navigate", "target": opened_ids[1], "url": "http://127.0.0.1:1/unreachable", "fast": True, "wait": True},
+                    {"op": "navigate", "target": opened_ids[1], "url": url, "wait": True},
+                ])],
+                capture_output=True, text=True, env=TEST_ENV, timeout=15,
+            )
+            g10_obj = json.loads(p_g10.stdout)
+            assert p_g10.returncode == 3 and g10_obj["results"][0]["ok"] is False and g10_obj["results"][1]["ok"] is True and len(asset_hits) > 0, (g10_obj, asset_hits)
+
+            # C13/G13: waitLoaded uses absolute deadline (450ms first byte > half of 900ms timeout MUST SUCCEED, not double-subtract!)
+            p_sfb = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "navigate", "target": opened_ids[2], "url": f"http://127.0.0.1:{http_port}/slow-first-byte", "wait": True}
+                ]), "--timeout", "0.9"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            assert p_sfb.returncode == 0 and json.loads(p_sfb.stdout).get("ok") is True, (p_sfb.returncode, p_sfb.stdout, p_sfb.stderr)
+
+            # G13: parallel --timeout bounds hanging fast-navigate promptly
+            t_hang0 = time.perf_counter()
+            p_hang = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "navigate", "target": opened_ids[1], "url": f"http://127.0.0.1:{http_port}/hang", "fast": True, "wait": True}
+                ]), "--timeout", "0.5"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            hang_s = time.perf_counter() - t_hang0
+            assert p_hang.returncode == 3 and hang_s < 2.2, (p_hang.returncode, hang_s, p_hang.stdout, p_hang.stderr)
+
+            # C17/G20: two sequential 300ms blocking evals on same tab under --timeout 0.5 MUST NOT both succeed!
+            t_seq0 = time.perf_counter()
+            p_seq = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "eval", "target": opened_ids[3], "js": "(()=>{const t=performance.now();while(performance.now()-t<300){}return 'first';})()"},
+                    {"op": "eval", "target": opened_ids[3], "js": "(()=>{const t=performance.now();while(performance.now()-t<300){}return 'second';})()"},
+                ]), "--timeout", "0.5"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            seq_s = time.perf_counter() - t_seq0
+            seq_obj = json.loads(p_seq.stdout)
+            assert p_seq.returncode == 3 and seq_obj["results"][0]["ok"] is True and seq_obj["results"][1]["ok"] is False and seq_s < 1.2, (seq_s, seq_obj)
+
+            # G13: parallel wait respects --timeout per poll and rejects replies past deadline
+            t_wt0 = time.perf_counter()
+            p_wt = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "wait", "target": opened_ids[3], "expr": "(()=>{const t=performance.now();while(performance.now()-t<160){}return window.__wtStep=(window.__wtStep||0)+1,window.__wtStep>=2;})()"}
+                ]), "--timeout", "0.2"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            wt_s = time.perf_counter() - t_wt0
+            wt_obj = json.loads(p_wt.stdout)
+            assert p_wt.returncode == 3 and wt_obj["results"][0]["ok"] is False and wt_s < 0.8, (wt_s, wt_obj)
+
+            # C7: eval with snapshot:true ignores snapshot flag cleanly (does NOT fail with "Snapshot failed")
+            p_ev_sn = subprocess.run(
+                cbase + ["parallel", json.dumps([{"op": "eval", "target": opened_ids[0], "js": "1+1", "snapshot": True}])],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            assert p_ev_sn.returncode == 0 and json.loads(p_ev_sn.stdout)["results"][0]["value"] == 2, (p_ev_sn.returncode, p_ev_sn.stdout, p_ev_sn.stderr)
+
+            # C1/G9: wait --timeout 0 runs 1 immediate check (succeeds if already true, fails if false)
+            p_w0_ok = subprocess.run(cbase + ["wait", opened_ids[3], "true", "--timeout", "0"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+            p_w0_no = subprocess.run(cbase + ["wait", opened_ids[3], "false", "--timeout", "0"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+            assert p_w0_ok.returncode == 0 and p_w0_no.returncode == 2, (p_w0_ok.returncode, p_w0_no.returncode)
+
+            # C7/G10: standalone waitFor enforces --timeout on slow Promises (must time out promptly, NOT return ok:true at 400ms!)
+            t_wsa0 = time.perf_counter()
+            p_wsa = subprocess.run(
+                cbase + ["wait", opened_ids[3], "new Promise(r=>setTimeout(()=>r(true),400))", "--timeout", "0.15"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            wsa_s = time.perf_counter() - t_wsa0
+            assert p_wsa.returncode == 2 and wsa_s < 0.6 and "wait timed out" in p_wsa.stderr, (p_wsa.returncode, wsa_s, p_wsa.stdout, p_wsa.stderr)
+
+            # G7: parallel wait awaits Promise.resolve(false) (must NOT treat pending/false Promise as truthy!)
+            p_wprom = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "wait", "target": opened_ids[3], "expr": "Promise.resolve(false)", "timeout": 0.15}
+                ])],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            assert p_wprom.returncode == 3 and json.loads(p_wprom.stdout)["results"][0]["ok"] is False, (p_wprom.returncode, p_wprom.stdout)
+
+            # C9/G1: per-task wait timeout (0.15s) shorter than job --timeout (2.0s) clamps Conn.deadline and restores it for next task on same tab!
+            t_wsub0 = time.perf_counter()
+            p_wsub = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "wait", "target": opened_ids[3], "timeout": 0.15, "expr": "(()=>{const t=performance.now();while(performance.now()-t<350){}return true;})()"},
+                    {"op": "eval", "target": opened_ids[3], "js": "'after-wait-ok'"},
+                ]), "--timeout", "2.0"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            wsub_s = time.perf_counter() - t_wsub0
+            wsub_obj = json.loads(p_wsub.stdout)
+            assert p_wsub.returncode == 3 and wsub_obj["results"][0]["ok"] is False and wsub_obj["results"][0].get("ms", 999) < 300 and wsub_obj["results"][1]["ok"] is True and wsub_obj["results"][1]["value"] == "after-wait-ok" and wsub_s < 1.2, (wsub_s, wsub_obj)
+
+            # C8: parallel open --snapshot timing out on /hang preserves "(opened tab id=... url=...)" in error!
+            p_open_to = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "open", "url": f"http://127.0.0.1:{http_port}/hang", "snapshot": True}
+                ]), "--timeout", "0.5"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            oto_obj = json.loads(p_open_to.stdout)
+            assert p_open_to.returncode == 3 and "opened tab id=" in str(oto_obj["results"][0].get("error", "")), oto_obj
+
+            # C3/G1/G3: parallel click --snapshot with tight --timeout 0.06 on 80ms fetch MUST NOT succeed with missing snapshot or overshoot deadline!
+            p_par_to = subprocess.run(
+                cbase + ["parallel", json.dumps([
+                    {"op": "click", "target": opened_ids[0], "selector": "#fetchbtn", "css": True, "snapshot": True}
+                ]), "--timeout", "0.06"],
+                capture_output=True, text=True, env=TEST_ENV, timeout=10,
+            )
+            pto_obj = json.loads(p_par_to.stdout)
+            assert p_par_to.returncode == 3 and pto_obj["ok"] is False and pto_obj["results"][0]["ok"] is False and pto_obj.get("wallMs", 999) < 200, (p_par_to.returncode, pto_obj)
+
+            # C14/G18/G19: delayed /json/new past deadline never closes uninitialized Conn (SIGABRT) and rejects queued >17 opens with PARALLEL_TIMEOUT
+            slow_new_hits = []
+            class SlowNewH(http.server.BaseHTTPRequestHandler):
+                def do_PUT(self):
+                    slow_new_hits.append(self.path)
+                    time.sleep(0.04)
+                    body = json.dumps({"id": "FAKEID", "url": "about:blank", "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.server.server_address[1]}/ws"}).encode()
+                    try:
+                        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                def log_message(self, *a): pass
+            slow_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowNewH)
+            threading.Thread(target=slow_srv.serve_forever, daemon=True).start()
+            try:
+                p_to = subprocess.run(
+                    [cbin, "--port", str(slow_srv.server_address[1]), "parallel", json.dumps([{"op": "open", "url": "https://example.com", "wait": True} for _ in range(22)]), "--timeout", "0.025"],
+                    capture_output=True, text=True, env=TEST_ENV, timeout=10,
+                )
+                assert p_to.returncode == 3, (p_to.returncode, p_to.stdout, p_to.stderr)
+                to_obj = json.loads(p_to.stdout)
+                assert to_obj["failed"] == 22 and any("PARALLEL_TIMEOUT" in str(r.get("error", "")) for r in to_obj["results"]), to_obj
+                assert len(slow_new_hits) < 22, f"G19: queued opens after deadline still hit /json/new: {len(slow_new_hits)}"
+            finally:
+                slow_srv.shutdown()
+
+            return f"ax-pipe {ax_pipe_med:.2f}ms, safari-pipe {sp_pipe_med:.2f}ms, chrome-pipe {cp_med:.2f}ms, adaptive+parallel+C1-C12+G1-G14+17x-fuzz ok"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            srv.shutdown()
+
+
+def test_chrome_pipe_push_cache_and_pool() -> str:
+    """Verify chrome-ctl pipe Target.setDiscoverTargets push cache (0 extra /json/list),
+    authoritative tab numbering on non-compact JSON replies, 35-tab pool non-aliasing + reuse,
+    and live headless-Chrome external open/navigate/close Target.* sync."""
+    import base64 as _b64, hashlib as _hl, http.server, struct as _st
+
+    cbin = os.environ.get("CHROME_CTL_BIN", str(REPO_ROOT / "build" / "chrome-ctl"))
+    TEST_ENV = dict(os.environ)
+
+    def _ws_send(conn, text: str) -> None:
+        payload = text.encode("utf-8")
+        n = len(payload)
+        if n < 126:
+            hdr = bytes([0x81, n])
+        elif n <= 0xFFFF:
+            hdr = bytes([0x81, 126]) + _st.pack("!H", n)
+        else:
+            hdr = bytes([0x81, 127]) + _st.pack("!Q", n)
+        conn.sendall(hdr + payload)
+
+    def _ws_recv(conn) -> str | None:
+        def exact(k):
+            buf = bytearray()
+            while len(buf) < k:
+                ch = conn.recv(k - len(buf))
+                if not ch:
+                    return None
+                buf.extend(ch)
+            return bytes(buf)
+        h = exact(2)
+        if not h:
+            return None
+        op = h[0] & 0x0F
+        masked = bool(h[1] & 0x80)
+        n = h[1] & 0x7F
+        if n == 126:
+            n = _st.unpack("!H", exact(2))[0]
+        elif n == 127:
+            n = _st.unpack("!Q", exact(8))[0]
+        mask = exact(4) if masked else b""
+        data = exact(n)
+        if data is None or op == 8:
+            return None
+        if masked:
+            data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        return data.decode("utf-8", "replace")
+
+    f_lock = threading.Lock()
+    f_tabs: list[dict[str, str]] = [
+        {"id": "T_A", "url": "http://fake.local/tab-a", "title": "Tab A"},
+    ]
+    f_stats = {"list_hits": 0, "ws_opens": 0}
+    f_bws: list[socket.socket] = []
+    f_stop = threading.Event()
+    f_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    f_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    f_sock.bind(("127.0.0.1", 0))
+    f_port = f_sock.getsockname()[1]
+    f_sock.listen(64)
+    f_sock.settimeout(0.2)
+
+    def _fake_handle(conn):
+        try:
+            conn.settimeout(5.0)
+            raw = b""
+            while b"\r\n\r\n" not in raw:
+                ch = conn.recv(4096)
+                if not ch:
+                    return
+                raw += ch
+            head = raw.split(b"\r\n\r\n", 1)[0].decode("latin1")
+            req_line = head.splitlines()[0]
+            path = req_line.split(" ")[1]
+            hdrs = {}
+            for ln in head.splitlines()[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            if hdrs.get("upgrade", "").lower() == "websocket":
+                key = hdrs.get("sec-websocket-key", "")
+                acc = _b64.b64encode(_hl.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                conn.sendall(
+                    f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
+                )
+                conn.settimeout(None)
+                if path == "/devtools/browser/fake":
+                    with f_lock:
+                        f_bws.append(conn)
+                    while not f_stop.is_set():
+                        msg = _ws_recv(conn)
+                        if msg is None:
+                            break
+                        obj = json.loads(msg)
+                        if obj.get("method") == "Target.setDiscoverTargets":
+                            with f_lock:
+                                snap = list(f_tabs)
+                            for t in snap:
+                                _ws_send(conn, json.dumps({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": t["id"], "type": "page", "title": t["title"], "url": t["url"]}}}))
+                            _ws_send(conn, json.dumps({"id": obj["id"], "result": {}}))
+                elif path.startswith("/devtools/page/"):
+                    tid = path.rsplit("/", 1)[-1]
+                    with f_lock:
+                        f_stats["ws_opens"] += 1
+                    while not f_stop.is_set():
+                        msg = _ws_recv(conn)
+                        if msg is None:
+                            break
+                        obj = json.loads(msg)
+                        expr = str(obj.get("params", {}).get("expression", ""))
+                        with f_lock:
+                            cur = next((t for t in f_tabs if t["id"] == tid), {"id": tid, "url": f"http://fake.local/{tid}", "title": tid})
+                        if "innerText" in expr or "window.__sctl" in expr:
+                            val = json.dumps({"ok": True, "url": cur["url"], "title": cur["title"], "readyState": "complete", "textLength": len(tid), "text": f"body:{tid}", "truncated": False})
+                        else:
+                            val = f"tab:{tid}"
+                        _ws_send(conn, json.dumps({"id": obj["id"], "result": {"result": {"type": "string", "value": val}}}))
+                return
+            if path == "/json/version":
+                body = json.dumps({"Browser": "FakeChrome", "webSocketDebuggerUrl": f"ws://127.0.0.1:{f_port}/devtools/browser/fake"}).encode()
+            elif path == "/json/list":
+                with f_lock:
+                    f_stats["list_hits"] += 1
+                    body = json.dumps([
+                        {"id": t["id"], "type": "page", "url": t["url"], "title": t["title"], "webSocketDebuggerUrl": f"ws://127.0.0.1:{f_port}/devtools/page/{t['id']}"}
+                        for t in f_tabs
+                    ]).encode()
+            else:
+                body = b"{}"
+            conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _fake_accept():
+        while not f_stop.is_set():
+            try:
+                c_s, _ = f_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_fake_handle, args=(c_s,), daemon=True).start()
+
+    f_thr = threading.Thread(target=_fake_accept, daemon=True)
+    f_thr.start()
+    p_fake = subprocess.Popen(
+        [cbin, "--port", str(f_port), "pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1, env=TEST_ENV,
+    )
+    try:
+        def fcall(cmd_args):
+            p_fake.stdin.write(json.dumps(cmd_args) + "\n")
+            p_fake.stdin.flush()
+            return json.loads(p_fake.stdout.readline())
+
+        # 1. Warm calls reuse pooled socket and issue ZERO extra /json/list requests (C3/G3)
+        r0 = fcall(["eval", "tab-a", "1"])
+        assert r0["exit"] == 0 and r0["stdout"].strip() == "tab:T_A", r0
+        hits_after_seed = f_stats["list_hits"]
+        ws_after_seed = f_stats["ws_opens"]
+        assert hits_after_seed == 1 and ws_after_seed == 1, f_stats
+        for _ in range(5):
+            rw = fcall(["eval", "tab-a", "1"])
+            assert rw["exit"] == 0 and rw["stdout"].strip() == "tab:T_A", rw
+        assert f_stats["list_hits"] == hits_after_seed and f_stats["ws_opens"] == ws_after_seed, f_stats
+
+        # 2. Target.targetCreated push -> eval and read --compact resolve with ZERO /json/list calls!
+        with f_lock:
+            f_tabs.insert(0, {"id": "T_PUSH", "url": "http://fake.local/push=alpha", "title": "Push"})
+            bws = f_bws[-1]
+        _ws_send(bws, json.dumps({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "T_PUSH", "type": "page", "title": "Push", "url": "http://fake.local/push=alpha"}}}))
+        time.sleep(0.03)
+        ra = fcall(["eval", "push=alpha", "1"])
+        assert ra["exit"] == 0 and ra["stdout"].strip() == "tab:T_PUSH", ra
+        assert f_stats["list_hits"] == hits_after_seed, f"targetCreated eval should not call /json/list: {f_stats}"
+        rc_fast = fcall(["read", "push=alpha", "--compact"])
+        assert rc_fast["exit"] == 0 and "body:T_PUSH" in rc_fast["stdout"], rc_fast
+        assert f_stats["list_hits"] == hits_after_seed, f"read --compact should not call /json/list: {f_stats}"
+
+        # 2b. C9/G1/C13: BEFORE read-all resyncs order, non-compact read and snapshot MUST report authoritative tab=1!
+        rj_ord = fcall(["read", "push=alpha"])
+        assert rj_ord["exit"] == 0, rj_ord
+        rj_obj = json.loads(rj_ord["stdout"])
+        assert rj_obj["window"] == 1 and rj_obj["tab"] == 1 and rj_obj["text"] == "body:T_PUSH", rj_obj
+
+        with f_lock:
+            f_tabs.insert(0, {"id": "T_SNAP", "url": "http://fake.local/push=snap", "title": "Snap"})
+        _ws_send(bws, json.dumps({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "T_SNAP", "type": "page", "title": "Snap", "url": "http://fake.local/push=snap"}}}))
+        time.sleep(0.03)
+        rs_ord = fcall(["snapshot", "push=snap"])
+        assert rs_ord["exit"] == 0, rs_ord
+        rs_obj = json.loads(rs_ord["stdout"])
+        assert rs_obj["window"] == 1 and rs_obj["tab"] == 1 and rs_obj["text"] == "body:T_SNAP", rs_obj
+        with f_lock:
+            f_tabs[:] = [t for t in f_tabs if t["id"] != "T_SNAP"]
+        _ws_send(bws, json.dumps({"method": "Target.targetDestroyed", "params": {"targetId": "T_SNAP"}}))
+        time.sleep(0.03)
+
+        # 3. G1/C2/G14: Reorder server list without pushing events -> read-all must follow fresh /json/list order!
+        with f_lock:
+            f_tabs.reverse()
+            want_first_id = f_tabs[0]["id"]
+        r_all_ord = fcall(["read-all"])
+        assert r_all_ord["exit"] == 0, r_all_ord
+        ord_obj = json.loads(r_all_ord["stdout"])
+        assert ord_obj["tabs"][0]["tab"] == 1 and ord_obj["tabs"][0]["active"] is True and ord_obj["tabs"][0]["text"] == f"body:{want_first_id}", ord_obj["tabs"]
+        r_pos1 = fcall(["eval", "1:1", "1"])
+        assert r_pos1["exit"] == 0 and r_pos1["stdout"].strip() == f"tab:{want_first_id}", r_pos1
+        hits_before_chg = f_stats["list_hits"]
+
+        # 4. Target.targetInfoChanged push: new URL resolves with 0 /json/list calls and old URL fails
+        with f_lock:
+            for t in f_tabs:
+                if t["id"] == "T_PUSH":
+                    t["url"] = "http://fake.local/push=beta"
+        _ws_send(bws, json.dumps({"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "T_PUSH", "type": "page", "title": "Push", "url": "http://fake.local/push=beta"}}}))
+        time.sleep(0.03)
+        rb = fcall(["eval", "push=beta", "1"])
+        assert rb["exit"] == 0 and rb["stdout"].strip() == "tab:T_PUSH", rb
+        assert f_stats["list_hits"] == hits_before_chg, f"targetInfoChanged should not call /json/list: {f_stats}"
+        r_old_miss = fcall(["eval", "push=alpha", "1"])
+        assert r_old_miss["exit"] != 0, f"stale URL matched after targetInfoChanged: {r_old_miss}"
+
+        # 5. Target.targetDestroyed push evicts from cache & pool
+        with f_lock:
+            f_tabs[:] = [t for t in f_tabs if t["id"] != "T_PUSH"]
+        _ws_send(bws, json.dumps({"method": "Target.targetDestroyed", "params": {"targetId": "T_PUSH"}}))
+        time.sleep(0.03)
+        r_gone = fcall(["eval", "push=beta", "1"])
+        assert r_gone["exit"] != 0, f"destroyed tab still matched: {r_gone}"
+
+        # 6. C1/G2/G3: 35 tabs (> PIPE_POOL_MAX=32) in read-all twice -> zero cross-tab aliasing,
+        #    and pass 2 must reuse all 32 pooled sockets (exactly 3 new WS handshakes + 1 /json/list)!
+        with f_lock:
+            f_tabs[:] = [{"id": f"M{idx:02d}", "url": f"http://fake.local/m/{idx:02d}", "title": f"M{idx:02d}"} for idx in range(35)]
+        for _pass in range(2):
+            ws_before = f_stats["ws_opens"]
+            lh_before = f_stats["list_hits"]
+            r35 = fcall(["read-all"])
+            assert r35["exit"] == 0, r35
+            o35 = json.loads(r35["stdout"])
+            assert o35["count"] == 35 and len(o35["tabs"]) == 35, o35.get("count")
+            for idx, item in enumerate(o35["tabs"]):
+                want_id = f"M{idx:02d}"
+                assert item["text"] == f"body:{want_id}" and item["url"].endswith(f"/m/{idx:02d}"), (idx, item)
+            if _pass == 1:
+                assert f_stats["list_hits"] - lh_before == 1, f"pass 2 expected 1 /json/list, got {f_stats['list_hits'] - lh_before}"
+                assert f_stats["ws_opens"] - ws_before == 3, f"pass 2 expected 3 overflow WS opens (32 pooled reused), got {f_stats['ws_opens'] - ws_before}"
+    finally:
+        p_fake.stdin.close()
+        assert p_fake.wait(timeout=10) == 0
+        f_stop.set()
+        try:
+            f_sock.close()
+        except OSError:
+            pass
+        f_thr.join(timeout=2)
+
+    # 7. C11/G12: Live headless-Chrome external open/navigate/close verifying real Chrome Target.* push events
+    chrome_app = _resolve_chrome_bin()
+    if not chrome_app:
+        return "fake-CDP 0-list+35-tab-pool+order ok (Chrome absent)"
+
+    class PushH(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = f"<!doctype html><html><head><title>{self.path}</title></head><body><p>{self.path}</p></body></html>".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a): pass
+
+    hsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PushH)
+    hport = hsrv.server_address[1]
+    threading.Thread(target=hsrv.serve_forever, daemon=True).start()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        cport = s.getsockname()[1]
+    with tempfile.TemporaryDirectory(prefix="cctl-push-") as td:
+        ch = subprocess.Popen(
+            [chrome_app, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+             f"--remote-debugging-port={cport}", f"--user-data-dir={td}/prof", f"http://127.0.0.1:{hport}/home"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            cbase = [cbin, "--port", str(cport)]
+            dl = time.time() + 15.0
+            while time.time() < dl:
+                p_st = subprocess.run(cbase + ["tabs"], capture_output=True, text=True, env=TEST_ENV, timeout=5)
+                if p_st.returncode == 0 and "/home" in p_st.stdout:
+                    break
+                time.sleep(0.08)
+            subprocess.run(cbase + ["wait", "/home", "location.pathname === '/home' && document.readyState === 'complete'", "--timeout", "10"], check=True, capture_output=True, text=True, env=TEST_ENV, timeout=15)
+            p_live = subprocess.Popen(
+                cbase + ["pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1, env=TEST_ENV,
+            )
+            try:
+                def live_call(cmd_args):
+                    p_live.stdin.write(json.dumps(cmd_args) + "\n")
+                    p_live.stdin.flush()
+                    return json.loads(p_live.stdout.readline())
+
+                r_warm = live_call(["eval", "/home", "location.pathname"])
+                assert r_warm["exit"] == 0 and "/home" in r_warm["stdout"], r_warm
+
+                u_ext1 = f"http://127.0.0.1:{hport}/next?push=alpha"
+                p_eo = subprocess.run(cbase + ["open", u_ext1, "--wait"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+                assert p_eo.returncode == 0, p_eo.stderr
+                r_f1 = live_call(["eval", "push=alpha", "location.search"])
+                assert r_f1["exit"] == 0 and "push=alpha" in r_f1["stdout"], r_f1
+
+                u_ext2 = f"http://127.0.0.1:{hport}/next?push=beta"
+                p_en = subprocess.run(cbase + ["navigate", "push=alpha", u_ext2, "--wait"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+                assert p_en.returncode == 0, p_en.stderr
+                r_old = live_call(["eval", "push=alpha", "1"])
+                assert r_old["exit"] != 0, f"stale URL matched after real Chrome navigate: {r_old}"
+                r_f2 = live_call(["eval", "push=beta", "location.search"])
+                assert r_f2["exit"] == 0 and "push=beta" in r_f2["stdout"], r_f2
+
+                p_ec = subprocess.run(cbase + ["close", "push=beta", "--force"], capture_output=True, text=True, env=TEST_ENV, timeout=10)
+                assert p_ec.returncode == 0, p_ec.stderr
+                r_gone = live_call(["eval", "push=beta", "1"])
+                assert r_gone["exit"] != 0, f"stale tab matched after real Chrome close: {r_gone}"
+            finally:
+                p_live.stdin.close()
+                assert p_live.wait(timeout=10) == 0
+        finally:
+            ch.terminate()
+            try:
+                ch.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ch.kill()
+            hsrv.shutdown()
+    return "fake-CDP (0-list, 32-pool reuse / 3 overflow on 35 tabs, tab=1 parity) + live Chrome open/nav/close ok"
+
+
+def test_chrome_settle_modes_and_wait_until() -> str:
+    """Verify --settle immediate|adaptive and --wait-until <text> across click/fill/batch/open/navigate/parallel, strict deadlines, SUBMIT_GUARD, 1-RTT count, and safari-ctl flag guards."""
+    import base64
+    import hashlib
+    import http.server
+    import socket
+    import struct
+    import threading
+
+    cbin = os.environ.get("CHROME_CTL_BIN") or str(REPO_ROOT / "build" / "chrome-ctl")
+    chrome_app = _resolve_chrome_bin()
+    if not chrome_app:
+        raise RuntimeError("Google Chrome not found")
+
+    TEST_ENV = dict(os.environ)
+    TEST_ENV["SAFARI_CTL_RUNTIME"] = RUNTIME_JS
+    TEST_ENV["SAFARI_CTL_SOCK_DIR"] = TEST_SAFARI_SOCK_DIR
+
+    # 1. safari-ctl CLI validation guards (no live Safari tab touched)
+    for bad in (
+        [SAFARI_BIN, "click", "__nonexistent__", "x", "--settle", "bogus"],
+        [SAFARI_BIN, "click", "__nonexistent__", "x", "--settle", ""],
+        [SAFARI_BIN, "click", "__nonexistent__", "x", "--wait-until", ""],
+        [SAFARI_BIN, "click", "__nonexistent__", "x", "--wait-text", "a", "--wait-until", "b"],
+        [SAFARI_BIN, "fill", "__nonexistent__", "a", "b", "--settle", "bogus"],
+        [SAFARI_BIN, "batch", "__nonexistent__", "[]", "--settle", "bogus"],
+        [SAFARI_BIN, "open", "https://example.invalid", "--settle", "bogus"],
+        [SAFARI_BIN, "navigate", "__nonexistent__", "https://example.invalid", "--settle", "bogus"],
+    ):
+        p = subprocess.run(bad, capture_output=True, text=True, env=TEST_ENV, timeout=10)
+        assert p.returncode == 1, (bad, p.returncode, p.stdout, p.stderr)
+
+    # 2. Local fake CDP server proving 1-RTT immediate click+diff AND strict deadlines (G2/G3/G13)
+    def ws_send_text(sock, txt: str) -> None:
+        raw = txt.encode("utf-8")
+        n = len(raw)
+        if n < 126:
+            hdr = bytes([0x81, n])
+        elif n < 65536:
+            hdr = struct.pack("!BBH", 0x81, 126, n)
+        else:
+            hdr = struct.pack("!BBQ", 0x81, 127, n)
+        sock.sendall(hdr + raw)
+
+    def ws_recv_text(sock):
+        def rx(k):
+            buf = bytearray()
+            while len(buf) < k:
+                chunk = sock.recv(k - len(buf))
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            return bytes(buf)
+
+        h = rx(2)
+        if not h:
+            return None
+        b0, b1 = h[0], h[1]
+        if (b0 & 0x0F) == 8:
+            return None
+        masked = bool(b1 & 0x80)
+        n = b1 & 0x7F
+        if n == 126:
+            n = struct.unpack("!H", rx(2))[0]
+        elif n == 127:
+            n = struct.unpack("!Q", rx(8))[0]
+        mask = rx(4) if masked else b""
+        data = rx(n)
+        if data is None:
+            return None
+        if masked:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        return data.decode("utf-8", "replace")
+
+    cdp_stats = {"cdp_calls": 0, "http_calls": 0, "slow_wait": False, "slow_nav": False, "slow_list": 0.0, "slow_ws": 0.0, "no_ws_new": False}
+    cdp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    cdp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    cdp_srv.bind(("127.0.0.1", 0))
+    cdp_srv.listen(16)
+    cdp_port = cdp_srv.getsockname()[1]
+    cdp_stop = threading.Event()
+
+    def cdp_client(conn):
+        try:
+            req = bytearray()
+            while b"\r\n\r\n" not in req:
+                ch = conn.recv(4096)
+                if not ch:
+                    return
+                req.extend(ch)
+            head = req.decode("latin1")
+            first = head.splitlines()[0]
+            path = first.split()[1]
+            if "Upgrade: websocket" in head or "upgrade: websocket" in head:
+                if cdp_stats["slow_ws"] > 0:
+                    time.sleep(cdp_stats["slow_ws"])
+                key = ""
+                for line in head.splitlines():
+                    if line.lower().startswith("sec-websocket-key:"):
+                        key = line.split(":", 1)[1].strip()
+                acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+                while not cdp_stop.is_set():
+                    msg = ws_recv_text(conn)
+                    if msg is None:
+                        break
+                    obj = json.loads(msg)
+                    mid = obj.get("id")
+                    meth = obj.get("method", "")
+                    cdp_stats["cdp_calls"] += 1
+                    if meth == "Page.enable":
+                        ws_send_text(conn, json.dumps({"id": mid, "result": {}}))
+                    elif meth == "Page.navigate":
+                        if cdp_stats["slow_nav"]:
+                            time.sleep(0.55 if os.environ.get("CI") else 0.22)
+                        ws_send_text(conn, json.dumps({"id": mid, "result": {"frameId": "f1", "loaderId": "l1"}}))
+                    elif meth == "Runtime.evaluate":
+                        expr = obj.get("params", {}).get("expression", "")
+                        if "new Promise((resolve) => { const needle =" in expr:
+                            if cdp_stats["slow_wait"]:
+                                time.sleep(0.42 if os.environ.get("CI") else 0.14)
+                            ws_send_text(conn, json.dumps({"id": mid, "result": {"result": {"value": {"matched": True, "waitedMs": 140}}}}))
+                        else:
+                            payload = json.dumps({"ok": True, "clicked": "#sw", "settled": True, "settleMs": 0, "snapshot": {"ok": True, "compact": "+ #sw [x]"}})
+                            ws_send_text(conn, json.dumps({"id": mid, "result": {"result": {"type": "string", "value": payload}}}))
+                    else:
+                        ws_send_text(conn, json.dumps({"id": mid, "result": {}}))
+            else:
+                cdp_stats["http_calls"] += 1
+                if path.startswith("/json/version"):
+                    body = json.dumps({"Browser": "FakeChrome", "webSocketDebuggerUrl": f"ws://127.0.0.1:{cdp_port}/devtools/browser/1"}).encode()
+                elif path.startswith("/json/new"):
+                    info = {"id": "NEW1", "type": "page", "title": "New", "url": "http://fake.local/new"}
+                    if not cdp_stats["no_ws_new"]:
+                        info["webSocketDebuggerUrl"] = f"ws://127.0.0.1:{cdp_port}/devtools/page/NEW1"
+                    body = json.dumps(info).encode()
+                else:
+                    if cdp_stats["slow_list"] > 0:
+                        time.sleep(cdp_stats["slow_list"])
+                    body = json.dumps([{"id": "T1", "type": "page", "title": "Fake", "url": "http://fake.local/p1", "webSocketDebuggerUrl": f"ws://127.0.0.1:{cdp_port}/devtools/page/T1"}]).encode()
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def cdp_accept_loop():
+        cdp_srv.settimeout(0.2)
+        while not cdp_stop.is_set():
+            try:
+                c, _ = cdp_srv.accept()
+                threading.Thread(target=cdp_client, args=(c,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    threading.Thread(target=cdp_accept_loop, daemon=True).start()
+    try:
+        fp = subprocess.Popen(
+            [cbin, "--port", str(cdp_port), "pipe"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1, env=TEST_ENV,
+        )
+        try:
+            def fcall(args):
+                fp.stdin.write(json.dumps(args) + "\n")
+                fp.stdin.flush()
+                return json.loads(fp.stdout.readline())
+
+            # Warm connection, then prove --settle immediate --snapshot takes strictly 1 CDP call and 0 HTTP calls (G13)
+            assert fcall(["click", "1:1", "#sw", "--css", "--settle", "immediate", "--snapshot", "--compact", "--diff"])["exit"] == 0
+            cdp_stats["cdp_calls"] = 0
+            cdp_stats["http_calls"] = 0
+            r_1rtt = fcall(["click", "1:1", "#sw", "--css", "--settle", "immediate", "--snapshot", "--compact", "--diff"])
+            assert r_1rtt["exit"] == 0 and "+ #sw [x]" in r_1rtt["stdout"], r_1rtt
+            assert cdp_stats["cdp_calls"] == 1 and cdp_stats["http_calls"] == 0, f"expected strictly 1 CDP + 0 HTTP, got {cdp_stats}"
+
+            # G2: waitChromeUntilText must NEVER extend deadline by 250ms or accept late replies
+            is_ci = bool(os.environ.get("CI"))
+            cdp_stats["slow_wait"] = True
+            t0 = time.monotonic()
+            r_late = fcall(["parallel", json.dumps([{"op": "click", "target": "1:1", "selector": "#sw", "css": True, "waitUntil": "LATE"}]), "--timeout", "0.08" if is_ci else "0.05"])
+            el_late = (time.monotonic() - t0) * 1000.0
+            late_budget_ms = 320.0 if is_ci else 120.0
+            assert r_late["exit"] != 0 and el_late < late_budget_ms, (el_late, late_budget_ms, r_late)
+            obj_late = json.loads(r_late["stdout"])
+            assert obj_late["results"][0].get("verified") is not True, obj_late
+
+            # G3: navigate --wait-until must bound Page.navigate by --timeout
+            cdp_stats["slow_wait"] = False
+            cdp_stats["slow_nav"] = True
+            t0 = time.monotonic()
+            r_snav = fcall(["navigate", "1:1", "http://fake.local/p2", "--wait-until", "DONE", "--timeout", "0.08" if is_ci else "0.05"])
+            el_nav = (time.monotonic() - t0) * 1000.0
+            nav_budget_ms = 420.0 if is_ci else 150.0
+            assert r_snav["exit"] != 0 and el_nav < nav_budget_ms, (el_nav, nav_budget_ms, r_snav)
+
+            # G14: open --wait-until must fail if /json/new lacks webSocketDebuggerUrl
+            cdp_stats["slow_nav"] = False
+            cdp_stats["no_ws_new"] = True
+            r_nows = fcall(["open", "http://fake.local/new", "--wait-until", "DONE", "--timeout", "0.5"])
+            assert r_nows["exit"] != 0 and "NEW1" in r_nows["stderr"], r_nows
+            cdp_stats["no_ws_new"] = False
+        finally:
+            fp.stdin.close()
+            fp.wait(timeout=5)
+        # G3 + C15: oneshot click --wait-until must bound slow /json/list within --timeout (generous margin for loaded hosts)
+        cdp_stats["slow_list"] = 0.70
+        t0 = time.monotonic()
+        p_sl = subprocess.run([cbin, "--port", str(cdp_port), "click", "1:1", "#sw", "--css", "--wait-until", "DONE", "--timeout", "0.08"], capture_output=True, text=True, env=TEST_ENV, timeout=5)
+        el_sl = (time.monotonic() - t0) * 1000.0
+        assert p_sl.returncode != 0 and el_sl < 450.0, (p_sl.returncode, el_sl, p_sl.stdout, p_sl.stderr)
+
+        # G3 + C17 + G17: cumulative deadline across TWO delayed steps (/json/list 450ms + WS handshake 1200ms) with --timeout 0.60
+        # A per-step reset implementation would take 450 + 600 = 1050ms (> 900ms ceiling); cumulative stops near 600ms.
+        cdp_stats["slow_list"] = 0.45
+        cdp_stats["slow_ws"] = 1.20
+        t0 = time.monotonic()
+        p_cum = subprocess.run([cbin, "--port", str(cdp_port), "click", "1:1", "#sw", "--css", "--wait-until", "DONE", "--timeout", "0.60"], capture_output=True, text=True, env=TEST_ENV, timeout=5)
+        el_cum = (time.monotonic() - t0) * 1000.0
+        assert p_cum.returncode != 0 and el_cum < 900.0, (p_cum.returncode, el_cum, p_cum.stdout, p_cum.stderr)
+        cdp_stats["slow_list"] = 0.0
+        cdp_stats["slow_ws"] = 0.0
+    finally:
+        cdp_stop.set()
+        cdp_srv.close()
+
+    # 3. Real headless Chrome end-to-end tests
+    page1 = (
+        "<!doctype html><html><head><title>Settle Test 1</title></head><body>"
+        "<p id='st'>init</p>"
+        "<input id='q' name='q' type='text' value=''/>"
+        "<button id='sw' role='switch' aria-checked='false' onclick='"
+        "const on=this.getAttribute(\"aria-checked\")!==\"true\";"
+        "this.setAttribute(\"aria-checked\",String(on));"
+        "document.getElementById(\"st\").textContent=on?\"sw:on\":\"sw:off\";"
+        "'>Toggle</button>"
+        "<button id='mt-btn' onclick='queueMicrotask(()=>{document.getElementById(\"st\").textContent=\"microtask:ok\";})'>Microtask</button>"
+        "<button id='sub-btn' type='submit' onclick='event.preventDefault();document.getElementById(\"st\").textContent=\"SUBMITTED\";'>Pay Now</button>"
+        "<button id='delayed' onclick='setTimeout(()=>{document.getElementById(\"st\").textContent=\"async:ready\";},35)'>Delayed</button>"
+        "<button id='shadow-btn' onclick='setTimeout(()=>{const h=document.getElementById(\"sh\");"
+        "const sr=h.shadowRoot||h.attachShadow({mode:\"open\"});sr.innerHTML=\"<span>shadow:done</span>\";},25)'>Shadow</button>"
+        "<button id='shadow-text-btn' onclick='setTimeout(()=>{const h=document.getElementById(\"sh2\");"
+        "const sr=h.shadowRoot||h.attachShadow({mode:\"open\"});sr.appendChild(document.createTextNode(\"direct:shadow:text\"));},20)'>ShadowText</button>"
+        "<button id='unhide-shadow-btn' onclick='setTimeout(()=>{document.getElementById(\"sh3\").shadowRoot.getElementById(\"hs\").hidden=false;},25)'>UnhideShadow</button>"
+        "<button id='iframe-btn' onclick='setTimeout(()=>{document.getElementById(\"scr-frame\").contentDocument.body.innerHTML=\"<p>iframe:visible:ok</p>\";},20)'>Iframe</button>"
+        "<div id='sh'></div><div id='sh2'></div><div id='sh3'></div>"
+        "<div style='display:none'><div id='sh-anc'></div></div>"
+        "<div id='sh-vis' style='visibility:hidden'></div>"
+        "<iframe id='hid-body-frame' srcdoc='<html><body style=\"display:none\">BODY_HIDDEN_999</body></html>'></iframe>"
+        "<iframe id='vis-body-frame' srcdoc='<html><body style=\"visibility:hidden\"><span style=\"visibility:visible\">BODY_VIS_CHILD_OK</span></body></html>'></iframe>"
+        "<script>"
+        "const s3=document.getElementById('sh3').attachShadow({mode:'open'});s3.innerHTML='<div id=\"hs\" hidden>HIDDEN_SHADOW_999</div><dialog>CLOSED_DLG_999</dialog>';"
+        "const sa=document.getElementById('sh-anc').attachShadow({mode:'open'});sa.textContent='ANCESTOR_HIDDEN_999';"
+        "const sv=document.getElementById('sh-vis').attachShadow({mode:'open'});sv.innerHTML='<div style=\"visibility:hidden\"><span style=\"visibility:visible\">VIS_OVERRIDE_OK</span></div>';"
+        "</script>"
+        "<iframe id='scr-frame' srcdoc='<html><body><script>const secret=\"SCRIPT_ONLY_999\";</script></body></html>'></iframe>"
+        "<a id='nav-link' href='/page2'>Go Page 2</a>"
+        "</body></html>"
+    ).encode("utf-8")
+    page2 = (
+        "<!doctype html><html><head><title>Settle Test 2</title></head><body>"
+        "<p id='p2'>loading</p>"
+        "<script>setTimeout(()=>{document.getElementById('p2').textContent='arrived:page2';},30);</script>"
+        "</body></html>"
+    ).encode("utf-8")
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = page2 if self.path.startswith("/page2") else page1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    hport = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        cport = s.getsockname()[1]
+
+    u1 = f"http://127.0.0.1:{hport}/page1"
+    u2 = f"http://127.0.0.1:{hport}/page2"
+
+    with tempfile.TemporaryDirectory(prefix="cctl-settle-") as td:
+        ch = subprocess.Popen(
+            [chrome_app, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+             f"--remote-debugging-port={cport}", f"--user-data-dir={td}/prof", u1],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            cbase = [cbin, "--port", str(cport)]
+            dl = time.time() + 15.0
+            while time.time() < dl:
+                p_st = subprocess.run(cbase + ["tabs"], capture_output=True, text=True, env=TEST_ENV, timeout=5)
+                if p_st.returncode == 0 and "/page1" in p_st.stdout:
+                    break
+                time.sleep(0.08)
+            subprocess.run(cbase + ["wait", "/page1", "Boolean(document.getElementById('sw'))", "--timeout", "10"], check=True, capture_output=True, text=True, env=TEST_ENV, timeout=15)
+
+            p_pipe = subprocess.Popen(
+                cbase + ["pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1, env=TEST_ENV,
+            )
+            try:
+                def call(args):
+                    p_pipe.stdin.write(json.dumps(args) + "\n")
+                    p_pipe.stdin.flush()
+                    return json.loads(p_pipe.stdout.readline())
+
+                # Validation guards including G5 (empty --settle and trailing --wait-until without value)
+                r_bad = call(["click", "/page1", "#sw", "--css", "--settle", "bogus"])
+                assert r_bad["exit"] != 0 and "immediate" in r_bad["stderr"], r_bad
+                r_emp_s = call(["click", "/page1", "#sw", "--css", "--settle", ""])
+                assert r_emp_s["exit"] != 0 and "immediate" in r_emp_s["stderr"], r_emp_s
+                r_emp = call(["click", "/page1", "#sw", "--css", "--wait-until", ""])
+                assert r_emp["exit"] != 0 and "non-empty" in r_emp["stderr"], r_emp
+                r_trail = call(["click", "/page1", "#sw", "--css", "--wait-until"])
+                assert r_trail["exit"] != 0 and "requires a value" in r_trail["stderr"], r_trail
+                # Confirm trailing --wait-until rejected BEFORE executing the click
+                assert call(["eval", "/page1", "document.getElementById('st').textContent"])["stdout"].strip() == "init"
+                r_pbad = call(["parallel", json.dumps([{"op": "click", "target": "/page1", "selector": "#sw", "css": True, "settle": "bogus"}])])
+                assert r_pbad["exit"] != 0, r_pbad
+                r_punsup = call(["parallel", json.dumps([{"op": "read", "target": "/page1", "settle": "immediate"}])])
+                assert r_punsup["exit"] != 0, r_punsup
+
+                # G1: --wait-until "--allow-submit" MUST NOT bypass SUBMIT_GUARD
+                r_sg = call(["click", "/page1", "#sub-btn", "--css", "--wait-until", "--allow-submit", "--timeout", "0.2"])
+                assert r_sg["exit"] == 3, r_sg
+                obj_sg = json.loads(r_sg["stdout"])
+                assert obj_sg["ok"] is False and obj_sg.get("blocked") is True, obj_sg
+                assert call(["eval", "/page1", "document.getElementById('st').textContent"])["stdout"].strip() == "init"
+
+                # C1: --settle immediate --snapshot captures queueMicrotask updates
+                r_mt = call(["click", "/page1", "#mt-btn", "--css", "--settle", "immediate", "--snapshot", "--compact"])
+                assert r_mt["exit"] == 0 and "microtask:ok" in r_mt["stdout"], r_mt
+
+                # Baseline snapshot, then --settle immediate (1-RTT JSON + compact diff)
+                call(["snapshot", "/page1", "--compact", "--interactive"])
+                r_imm_j = call(["click", "/page1", "#sw", "--css", "--settle", "immediate", "--snapshot", "--interactive"])
+                assert r_imm_j["exit"] == 0, r_imm_j
+                obj_imm = json.loads(r_imm_j["stdout"])
+                assert obj_imm["ok"] is True and obj_imm["settled"] is True and obj_imm["settleMs"] == 0, obj_imm
+                r_imm_c = call(["click", "/page1", "#sw", "--css", "--settle", "immediate", "--snapshot", "--compact", "--interactive", "--diff"])
+                assert r_imm_c["exit"] == 0 and "#sw" in r_imm_c["stdout"] and "[ ]" in r_imm_c["stdout"], r_imm_c
+
+                # C6: fill --click ... --settle immediate --snapshot
+                r_fill = call(["fill", "/page1", json.dumps({"#q": "hello-imm"}), "--click", "#sw", "--css", "--settle", "immediate", "--snapshot", "--compact"])
+                assert r_fill["exit"] == 0 and "hello-imm" in r_fill["stdout"] and "sw:on" in r_fill["stdout"], r_fill
+
+                # --settle adaptive catches 35ms delayed timer mutation
+                r_ad = call(["click", "/page1", "#delayed", "--css", "--settle", "adaptive", "--snapshot", "--compact"])
+                assert r_ad["exit"] == 0 and "async:ready" in r_ad["stdout"], r_ad
+
+                # C6: batch --wait-until --snapshot (exact T4 path)
+                batch_steps = [
+                    {"op": "fill", "values": {"#q": "order42"}},
+                    {"op": "click", "selector": "#delayed", "css": True},
+                ]
+                call(["eval", "/page1", "document.getElementById('st').textContent='reset'"])
+                r_bat = call(["batch", "/page1", json.dumps(batch_steps), "--wait-until", "async:ready", "--timeout", "3", "--snapshot", "--compact"])
+                assert r_bat["exit"] == 0 and "async:ready" in r_bat["stdout"] and "order42" in r_bat["stdout"], r_bat
+
+                # G4 + C9 + C13: empty iframe <script>, hidden ShadowRoot child, closed <dialog>, display:none-ancestor shadow host, and display:none iframe body MUST NOT match; visibility:visible override + unhidden MUST match
+                for hidden_needle in ("SCRIPT_ONLY_999", "HIDDEN_SHADOW_999", "CLOSED_DLG_999", "ANCESTOR_HIDDEN_999", "BODY_HIDDEN_999"):
+                    r_hid = call(["click", "/page1", "#sw", "--css", "--wait-until", hidden_needle, "--timeout", "0.10"])
+                    assert r_hid["exit"] == 3 and json.loads(r_hid["stdout"]).get("timeout") is True, (hidden_needle, r_hid)
+                r_vo = call(["click", "/page1", "#sw", "--css", "--wait-until", "VIS_OVERRIDE_OK", "--timeout", "1"])
+                assert r_vo["exit"] == 0 and json.loads(r_vo["stdout"])["verified"] is True, r_vo
+                r_bvo = call(["click", "/page1", "#sw", "--css", "--wait-until", "BODY_VIS_CHILD_OK", "--timeout", "1"])
+                assert r_bvo["exit"] == 0 and json.loads(r_bvo["stdout"])["verified"] is True, r_bvo
+                r_unhid = call(["click", "/page1", "#unhide-shadow-btn", "--css", "--wait-until", "HIDDEN_SHADOW_999", "--timeout", "3"])
+                assert r_unhid["exit"] == 0 and json.loads(r_unhid["stdout"])["verified"] is True, r_unhid
+                r_sh = call(["click", "/page1", "#shadow-btn", "--css", "--wait-until", "shadow:done", "--timeout", "3"])
+                assert r_sh["exit"] == 0 and json.loads(r_sh["stdout"])["verified"] is True, r_sh
+                r_sht = call(["click", "/page1", "#shadow-text-btn", "--css", "--wait-until", "direct:shadow:text", "--timeout", "3"])
+                assert r_sht["exit"] == 0 and json.loads(r_sht["stdout"])["verified"] is True, r_sht
+                r_ifr = call(["click", "/page1", "#iframe-btn", "--css", "--wait-until", "iframe:visible:ok", "--timeout", "3"])
+                assert r_ifr["exit"] == 0 and json.loads(r_ifr["stdout"])["verified"] is True, r_ifr
+
+                # --wait-until timeout fails cleanly with exit 3 and timeout: true
+                r_to = call(["click", "/page1", "#sw", "--css", "--wait-until", "NEVER_PRESENT_999", "--timeout", "0.15", "--snapshot", "--compact"])
+                assert r_to["exit"] == 3, r_to
+                obj_to = json.loads(r_to["stdout"])
+                assert obj_to["ok"] is False and obj_to["timeout"] is True, obj_to
+
+                # Cross-document navigation during click --wait-until survives execution context destruction
+                r_nav = call(["click", "/page1", "#nav-link", "--css", "--wait-until", "arrived:page2", "--timeout", "5", "--snapshot", "--compact"])
+                assert r_nav["exit"] == 0 and "arrived:page2" in r_nav["stdout"], r_nav
+
+                # navigate --settle immediate and open --wait-until
+                r_back = call(["navigate", "/page2", u1, "--settle", "immediate", "--snapshot", "--compact"])
+                assert r_back["exit"] == 0 and "Settle Test 1" in r_back["stdout"], r_back
+                r_open = call(["open", u2, "--wait-until", "arrived:page2", "--timeout", "5", "--snapshot", "--compact"])
+                assert r_open["exit"] == 0 and "arrived:page2" in r_open["stdout"], r_open
+
+                # parallel with settle:"immediate" and waitUntil
+                ptasks = [
+                    {"op": "click", "target": "/page1", "selector": "#delayed", "css": True, "waitUntil": "async:ready", "snapshot": True, "compact": True},
+                    {"op": "click", "target": "/page1", "selector": "#sw", "css": True, "settle": "immediate", "snapshot": True, "compact": True},
+                ]
+                r_par = call(["parallel", json.dumps(ptasks)])
+                assert r_par["exit"] == 0, r_par
+                obj_par = json.loads(r_par["stdout"])
+                assert obj_par["ok"] is True and obj_par["succeeded"] == 2, obj_par
+                assert obj_par["results"][0]["verified"] is True and obj_par["results"][1]["settleMs"] == 0, obj_par
+            finally:
+                p_pipe.stdin.close()
+                assert p_pipe.wait(timeout=10) == 0
+        finally:
+            ch.terminate()
+            try:
+                ch.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ch.kill()
+            srv.shutdown()
+    return "1-RTT count + strict deadlines + SUBMIT_GUARD + queueMicrotask + fill/batch + iframe/ShadowRoot + open/nav/parallel + safari guards ok"
+
+
+def test_cli_hygiene_and_version_contract():
+    """Verify uniform --version, side-effect-free subcommand --help, unknown-flag exit 1, and English hook copy across all 6 CLIs."""
+    tools = [
+        ("safari-ctl", SAFARI_BIN),
+        ("chrome-ctl", CHROME_CTL_BIN),
+        ("mac-ax-ctl", AX_BIN),
+        ("clip-ctl", CLIP_BIN),
+        ("mac-files-ctl", FILES_BIN),
+        ("mac-notify", NOTIFY_BIN),
+    ]
+    for name, bin_path in tools:
+        p_ver, _ = run([bin_path, "--version"])
+        assert p_ver.returncode == 0, (name, p_ver.returncode, p_ver.stdout, p_ver.stderr)
+        v = json.loads(p_ver.stdout)
+        assert v.get("ok") is True and v.get("tool") == name and v.get("version") == "0.1.0", (name, v)
+
+        p_help, _ = run([bin_path, "--help"])
+        assert p_help.returncode == 0 and name in p_help.stdout.lower(), (name, p_help.returncode, p_help.stdout)
+
+    # chrome-ctl launch --help and pipe --help must NOT spawn Chrome, create files, or execute piped stdin
+    with tempfile.TemporaryDirectory(prefix="chrome-help-noop-") as state_dir:
+        p_lh, _ = run(
+            [CHROME_CTL_BIN, "--port", str(free_port()), "launch", "--help"],
+            env={"MAC_USE_STATE_DIR": state_dir},
+        )
+        assert p_lh.returncode == 0 and "Usage: chrome-ctl" in p_lh.stdout, (p_lh.returncode, p_lh.stdout, p_lh.stderr)
+        assert os.listdir(state_dir) == [], f"launch --help created side effects: {os.listdir(state_dir)}"
+
+        # G14: launch --profile --help must NOT consume --help as a profile directory or spawn Chrome
+        p_lph, _ = run(
+            [CHROME_CTL_BIN, "--port", str(free_port()), "launch", "--profile", "--help"],
+            env={"MAC_USE_STATE_DIR": state_dir, "CHROME_BIN": "/nonexistent/chrome"},
+        )
+        assert p_lph.returncode == 0 and "Usage: chrome-ctl" in p_lph.stdout, (p_lph.returncode, p_lph.stdout, p_lph.stderr)
+        assert os.listdir(state_dir) == [], f"launch --profile --help created side effects: {os.listdir(state_dir)}"
+
+        p_ph, _ = run(
+            [CHROME_CTL_BIN, "--port", str(free_port()), "pipe", "--help"],
+            input_text='["status"]\n',
+            env={"MAC_USE_STATE_DIR": state_dir},
+        )
+        assert p_ph.returncode == 0 and "Usage: chrome-ctl" in p_ph.stdout and '"running"' not in p_ph.stdout, (p_ph.returncode, p_ph.stdout, p_ph.stderr)
+
+    # daemon stop/restart --help must NOT start, stop, or restart a daemon or create a new socket dir (CLI + pipe, G5/C9/C12)
+    with tempfile.TemporaryDirectory(prefix="sctl-help-nosock-") as empty_sock:
+        for tool_bin, sock_env in ((SAFARI_BIN, "SAFARI_CTL_SOCK_DIR"), (AX_BIN, "MAC_AX_CTL_SOCK_DIR")):
+            for sub in (["daemon", "stop", "--help"], ["daemon", "restart", "--help"], ["click", "App", "Save", "--help"]):
+                p_dh, _ = run([tool_bin, *sub], env={sock_env: empty_sock})
+                assert p_dh.returncode == 0 and ("Commands:" in p_dh.stdout or "Usage:" in p_dh.stdout), (tool_bin, sub, p_dh.returncode, p_dh.stdout, p_dh.stderr)
+                assert os.listdir(empty_sock) == [], f"{tool_bin} {sub} created socket files: {os.listdir(empty_sock)}"
+            p_ph_empty, _ = run(
+                [tool_bin, "pipe"],
+                input_text='["daemon","restart","--help"]\n["daemon","stop","--help"]\n["daemon","status","--help"]\n',
+                env={sock_env: empty_sock},
+            )
+            assert p_ph_empty.returncode == 0, (tool_bin, p_ph_empty.stderr)
+            empty_lines = [json.loads(ln) for ln in p_ph_empty.stdout.splitlines() if ln.strip()]
+            assert len(empty_lines) == 3, (tool_bin, empty_lines)
+            for item in empty_lines:
+                assert item["exit"] == 0 and ("Commands:" in item["stdout"] or "Usage:" in item["stdout"]), (tool_bin, item)
+            assert os.listdir(empty_sock) == [], f"{tool_bin} pipe help started a daemon: {os.listdir(empty_sock)}"
+
+    # G5/G15/C13: start daemon explicitly, verify pipe daemon restart --help preserves PID (never skipped!) and --bogus exits 1
+    for tool_bin in (SAFARI_BIN, AX_BIN):
+        assert run([tool_bin, "--version"])[0].returncode == 0
+        st0 = json.loads(run([tool_bin, "daemon", "status"])[0].stdout)
+        pid0 = st0.get("pid")
+        assert isinstance(pid0, int) and pid0 > 0, (tool_bin, st0)
+        p_pp, _ = run([tool_bin, "pipe"], input_text='["daemon","restart","--help"]\n["daemon","restart","--bogus"]\n')
+        assert p_pp.returncode == 0, (tool_bin, p_pp.stderr)
+        lines_pp = [json.loads(ln) for ln in p_pp.stdout.splitlines() if ln.strip()]
+        assert len(lines_pp) == 2 and lines_pp[0]["exit"] == 0 and lines_pp[1]["exit"] == 1, (tool_bin, lines_pp)
+        assert "Commands:" in lines_pp[0]["stdout"] or "Usage:" in lines_pp[0]["stdout"], (tool_bin, lines_pp[0])
+        st1 = json.loads(run([tool_bin, "daemon", "status"])[0].stdout)
+        assert st1.get("pid") == pid0, f"{tool_bin} pipe daemon restart --help changed pid {pid0} -> {st1}"
+
+    # Unknown flags and unknown commands return exit 1 across ALL 6 CLIs (including per-command flags, short flags & --version extras!)
+    for bad_cmd in (
+        [CHROME_CTL_BIN, "snapshot", "active", "--compcat"],
+        [CHROME_CTL_BIN, "launch", "--force"],
+        [CHROME_CTL_BIN, "status", "-x"],
+        [CHROME_CTL_BIN, "pipe", "--bogus"],
+        [CHROME_CTL_BIN, "--version", "--bogus"],
+        [CHROME_CTL_BIN, "unknown-cmd"],
+        [SAFARI_BIN, "close", "active", "-x"],
+        [SAFARI_BIN, "daemon", "status", "--bogus"],
+        [SAFARI_BIN, "daemon", "restart", "--bogus"],
+        [SAFARI_BIN, "--version", "--bogus"],
+        [AX_BIN, "doctor", "--bogus"],
+        [AX_BIN, "apps", "--bogus"],
+        [AX_BIN, "inspect", "NoApp", "--bogus"],
+        [AX_BIN, "click", "NoApp", "Save", "--no-activte"],
+        [AX_BIN, "get", "NoApp", "Save", "--bogus"],
+        [AX_BIN, "set", "NoApp", "--id", "x", "--visble", "v"],
+        [AX_BIN, "set", "pid:999999", "Name", "-x"],
+        [AX_BIN, "tile", "NoAppA", "NoAppB", "--bogus"],
+        [AX_BIN, "daemon", "status", "--bogus"],
+        [AX_BIN, "daemon", "restart", "--bogus"],
+        [AX_BIN, "--version", "--bogus"],
+        [NOTIFY_BIN, "--bogus-flag"],
+        [NOTIFY_BIN, "--title"],
+        [CLIP_BIN, "info", "--bogus"],
+        [CLIP_BIN, "get", "--bogus-flag"],
+        [CLIP_BIN, "set-image", "/nonexistent.png", "--bogus"],
+        [CLIP_BIN, "save-image", "--bogus"],
+        [CLIP_BIN, "set-html", "--bogus"],
+        [CLIP_BIN, "unknown-cmd"],
+        [FILES_BIN, "tags-add", "--bogus", "/tmp"],
+        [FILES_BIN, "tags-rm", "--bogus", "/tmp"],
+        [FILES_BIN, "tags-find", "Red", "/tmp", "--bogus-flag"],
+        [FILES_BIN, "export", "/tmp/a.pages", "/tmp/b.pdf", "--bogus"],
+        [FILES_BIN, "unknown-cmd"],
+    ):
+        p_bad, _ = run(bad_cmd)
+        assert p_bad.returncode == 1, (bad_cmd, p_bad.returncode, p_bad.stdout, p_bad.stderr)
+        err = json.loads(p_bad.stderr)
+        assert err.get("ok") is False, (bad_cmd, err)
+        if bad_cmd[0] == AX_BIN and len(bad_cmd) >= 2 and bad_cmd[1] == "tile":
+            assert "Unknown flag" in err.get("error", ""), err
+
+    # Late --help on clip-ctl and mac-files-ctl has zero side effects (C2)
+    for noop_help in (
+        [CLIP_BIN, "set-image", "/nonexistent.png", "--help"],
+        [FILES_BIN, "export", "/nonexistent.pages", "/tmp/out.pdf", "--help"],
+    ):
+        p_nh2, _ = run(noop_help)
+        assert p_nh2.returncode == 0 and "Commands:" in p_nh2.stdout, (noop_help, p_nh2.returncode, p_nh2.stdout, p_nh2.stderr)
+
+    # mac-notify help and --hook --dry-run (English default messages, zero notifications fired)
+    p_nh, _ = run([NOTIFY_BIN, "help"])
+    assert p_nh.returncode == 0 and "mac-notify:" in p_nh.stdout, (p_nh.returncode, p_nh.stdout)
+    p_hk1, _ = run([NOTIFY_BIN, "--hook", "--dry-run"], input_text='{"hook_event_name":"Stop","cwd":"/tmp/demo"}')
+    assert p_hk1.returncode == 0, p_hk1.stderr
+    hk1 = json.loads(p_hk1.stdout)
+    assert hk1["message"] == "Done, waiting for you" and hk1["subtitle"] == "demo", hk1
+    p_hk2, _ = run([NOTIFY_BIN, "--hook", "--dry-run"], input_text='{"hook_event_name":"Notification"}')
+    assert p_hk2.returncode == 0, p_hk2.stderr
+    assert json.loads(p_hk2.stdout)["message"] == "Needs your attention", p_hk2.stdout
+    return "6/6 --version=0.1.0 + side-effect-free --help + unknown-flag rc=1 + English hook copy ok"
+
+
+if __name__ == "__main__":
+    print(f"Testing AX_BIN={AX_BIN}")
+    print(f"Testing SAFARI_BIN={SAFARI_BIN}")
+    print(f"Testing RUNTIME_JS={RUNTIME_JS}")
+    print(f"Isolated sockets: {TEST_SAFARI_SOCK_DIR} | {TEST_AX_SOCK_DIR}\n")
+
+    test("mac-ax-ctl daemon lifecycle + doctor (isolated socket)", test_ax_daemon_and_doctor)
+    test("mac-ax-ctl apps", test_ax_apps)
+    test("mac-ax-ctl inspect Safari", test_ax_inspect_safari)
+    test("mac-ax-ctl error codes + CGEvent validation", test_ax_errors, ci=True)
+    test("mac-ax-ctl self-contained AppKit fixture + --no-verify", test_ax_live_fixture)
+    test("mac-ax-ctl on-screen rows + single-pass scan + click --inspect", test_ax_onscreen_rows_and_click_inspect)
+    test("mac-ax-ctl state-bound mutations (stateId/epoch/race/ttl/window/eviction)", test_ax_state_bound_mutations)
+    test("mac-ax-ctl input cleanup (timeout/SIGKILL-disconnect/SIGTERM/hotkey/fuzz)", test_ax_input_cleanup_and_hotkeys)
+
+    test("safari-ctl daemon lifecycle + 1-AE tab cache + 'use strict' + tabs --urls", test_safari_daemon_lifecycle_and_caches)
+    test("safari-ctl cooperative non-blocking wait vs 4x fast eval", test_safari_cooperative_nonblocking)
+    test("safari-ctl isolated daemon SIGKILL auto-recovery", test_safari_daemon_crash_recovery)
+    test("ctl-client H1 lost-reply non-replay + 8x malformed frame fuzz", test_client_no_replay_and_protocol_fuzz, ci=True)
+    test("safari-ctl stdin + Unicode/emoji + oneshot stdin + @relfile", test_safari_unicode_stdin_and_relfile)
+    test("safari-ctl snapshot + read + read-all", test_safari_snapshot_read_and_read_all)
+    test("safari-ctl read-only batch + guards ([null]/allowSubmit/timeout/close'')", test_safari_readonly_batch_guards_and_validation)
+    test("safari-ctl provisional about:blank->URL wait + open --wait", test_safari_wait_provisional_nav)
+    test("safari-ctl wait-download (.download sibling) + synthetic RGB stitcher", test_wait_download_and_synthetic_stitcher, ci=True)
+    test("safari-ctl native single-frame screenshot (--no-activate, zero-scroll)", test_safari_screenshot_readonly)
+    test("safari-ctl background defaults + focus-invariance + tab restore", test_safari_background_defaults_and_focus_invariant)
+    test("safari-ctl --no-daemon + empty-target + --help + error codes", test_safari_no_daemon_and_errors)
+    test("safari-ctl 8x parallel read-only concurrency", test_safari_concurrency)
+    test("safari-ctl live latency ratchet (120Hz single-frame budgets)", test_safari_latency_ratchet)
+    test("safari-ctl v7 runtime raw-CDP strict-CSP + H5/H9/M8/M9/M11/L3 + 30x fuzz", test_safari_runtime_dom_and_fuzz, ci=True)
+    test("safari-ctl zero-inject cold read + persistent keep-alive Python client", test_zero_inject_cold_read_and_persistent_client)
+    test("chrome-ctl hostile replies + stop spares reused pid", test_chrome_hostile_replies, ci=True)
+    test("chrome-ctl live CDP, whole CLI calls", test_chrome_cdp_live, ci=True)
+    test("speed primitives: pipe + --compact/--diff + --fast + compound + 15x NDJSON fuzz", test_speed_primitives_pipe_compact_diff_and_fuzz)
+    test("chrome-ctl pipe Target.setDiscoverTargets push cache + 35-tab pool", test_chrome_pipe_push_cache_and_pool, ci=True)
+    test("chrome-ctl --settle immediate|adaptive + --wait-until + safari guards", test_chrome_settle_modes_and_wait_until, ci=True)
+    test("CLI hygiene: 6x --version, side-effect-free --help, unknown flags, English notify", test_cli_hygiene_and_version_contract, ci=True)
+    test("harness-retro regressions (flags/fill-css/js/wait/TSV-parity/H1-py)", test_harness_retro_regressions)
+
+    test("native CLIs + custom SHARE_DIR isolated install", test_standalone_native_clis_and_custom_install)
+
+    for name in set(SELECTED_TESTS) - known:
+        failed += 1
+        print(f"FAIL  no such test: {name}")
+    if passed + failed == 0:
+        failed += 1
+        print("FAIL  no tests matched selection")
+    print(f"\nSummary: {passed}/{passed + failed} passed")
+    sys.exit(0 if failed == 0 else 1)

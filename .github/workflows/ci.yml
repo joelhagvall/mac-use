@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: macOS CI
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Build native binaries
+        run: ./build.sh
+
+      - name: Setup, packaging, Homebrew syntax, and README parity tests
+        run: |
+          python3 -W error::ResourceWarning -m unittest tests/test_setup_build.py
+          /usr/bin/python3 -W error::ResourceWarning -m unittest tests/test_setup_build.py
+
+      - name: Headless Chrome CDP, runtime v7, protocol fuzz, and wait-mode tests
+        env:
+          CI: "1"
+        run: python3 tests/test_all.py --ci
+
+      - name: ASan and UBSan chrome-ctl suite
+        env:
+          CI: "1"
+        run: |
+          clang -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+            -DDEFAULT_SHARE_DIR="\"$PWD/src\"" \
+            src/chrome-ctl.c -o build/chrome-ctl-asan
+          CHROME_CTL_BIN="$PWD/build/chrome-ctl-asan" python3 tests/test_all.py \
+            test_chrome_hostile_replies \
+            test_chrome_pipe_push_cache_and_pool \
+            test_chrome_settle_modes_and_wait_until

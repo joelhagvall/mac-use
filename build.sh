@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BUILD_DIR="${BUILD_DIR:-$DIR/build}"
+BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+SHARE_DIR="${SHARE_DIR:-$HOME/.local/share/mac-use}"
+MAC_USE_VERSION="${MAC_USE_VERSION:-0.1.0}"
+
+mkdir -p "$BUILD_DIR"
+
+printf '#define MAC_USE_VERSION "%s"\n' "$MAC_USE_VERSION" > "$BUILD_DIR/mac-use-version.h"
+
+pids=()
+
+# Compile all 8 native targets in parallel (~7 s on Apple Silicon, dominated by swiftc)
+clang -O3 -Wall -Wextra \
+  -DCTL_NAME=\"safari-ctl\" \
+  -DDAEMON_NAME=\"safari-ctld\" \
+  -DNO_DAEMON_ENV=\"SAFARI_CTL_NO_DAEMON\" \
+  -DSOCK_DIR_ENV=\"SAFARI_CTL_SOCK_DIR\" \
+  "-DDEFAULT_SHARE_DIR=\"$SHARE_DIR\"" \
+  -DEXTRA_STAMP_ENV=\"SAFARI_CTL_RUNTIME\" \
+  -DEXTRA_STAMP_FILE=\"safari-runtime.js\" \
+  "$DIR/src/ctl-client.c" -o "$BUILD_DIR/safari-ctl" &
+pids+=($!)
+
+clang -O3 -fobjc-arc -Wall -Wextra \
+  "-DDEFAULT_SHARE_DIR=\"$SHARE_DIR\"" \
+  "-DMAC_USE_VERSION=\"$MAC_USE_VERSION\"" \
+  -framework Foundation -framework CoreServices -framework CoreGraphics -framework ImageIO -framework ApplicationServices -framework AppKit -framework ScreenCaptureKit \
+  "$DIR/src/safari-ctld.m" -o "$BUILD_DIR/safari-ctld" &
+pids+=($!)
+
+clang -O3 -Wall -Wextra \
+  -DCTL_NAME=\"mac-ax-ctl\" \
+  -DDAEMON_NAME=\"mac-ax-ctld\" \
+  -DNO_DAEMON_ENV=\"MAC_AX_CTL_NO_DAEMON\" \
+  -DSOCK_DIR_ENV=\"MAC_AX_CTL_SOCK_DIR\" \
+  "-DDEFAULT_SHARE_DIR=\"$SHARE_DIR\"" \
+  "$DIR/src/ctl-client.c" -o "$BUILD_DIR/mac-ax-ctl" &
+pids+=($!)
+
+swiftc -O -framework AppKit -framework ApplicationServices \
+  -import-objc-header "$BUILD_DIR/mac-use-version.h" \
+  "$DIR/src/mac-ax-ctl.swift" -o "$BUILD_DIR/mac-ax-ctld" &
+pids+=($!)
+
+clang -O3 -Wall -Wextra \
+  "-DDEFAULT_SHARE_DIR=\"$SHARE_DIR\"" \
+  "-DMAC_USE_VERSION=\"$MAC_USE_VERSION\"" \
+  "$DIR/src/chrome-ctl.c" -o "$BUILD_DIR/chrome-ctl" &
+pids+=($!)
+
+clang -O3 -fobjc-arc -Wall -Wextra -framework Foundation -framework AppKit \
+  "-DMAC_USE_VERSION=\"$MAC_USE_VERSION\"" \
+  "$DIR/src/clip-ctl.m" -o "$BUILD_DIR/clip-ctl" &
+pids+=($!)
+
+clang -O3 -fobjc-arc -Wall -Wextra -framework Foundation \
+  "-DMAC_USE_VERSION=\"$MAC_USE_VERSION\"" \
+  "$DIR/src/mac-files-ctl.m" -o "$BUILD_DIR/mac-files-ctl" &
+pids+=($!)
+
+clang -O3 -fobjc-arc -Wall -Wextra -framework Foundation -framework AppKit \
+  "-DMAC_USE_VERSION=\"$MAC_USE_VERSION\"" \
+  "$DIR/src/mac-notify.m" -o "$BUILD_DIR/mac-notify" &
+pids+=($!)
+
+rc=0
+for pid in "${pids[@]}"; do
+  if ! wait "$pid"; then
+    rc=1
+  fi
+done
+if [[ "$rc" -ne 0 ]]; then
+  exit "$rc"
+fi
+
+cp "$DIR/src/safari-runtime.js" "$BUILD_DIR/safari-runtime.js"
+chmod +x "$BUILD_DIR/safari-ctl" "$BUILD_DIR/safari-ctld" "$BUILD_DIR/mac-ax-ctl" "$BUILD_DIR/mac-ax-ctld" \
+         "$BUILD_DIR/clip-ctl" "$BUILD_DIR/mac-files-ctl" "$BUILD_DIR/mac-notify" \
+         "$BUILD_DIR/chrome-ctl"
+
+if [[ "${INSTALL:-0}" == "1" ]]; then
+  mkdir -p "$BIN_DIR" "$SHARE_DIR"
+  "$BIN_DIR/safari-ctl" daemon stop >/dev/null 2>&1 || true
+  "$BIN_DIR/mac-ax-ctl" daemon stop >/dev/null 2>&1 || true
+
+  cp "$DIR/src/safari-runtime.js" "$SHARE_DIR/safari-runtime.js.tmp"
+  mv -f "$SHARE_DIR/safari-runtime.js.tmp" "$SHARE_DIR/safari-runtime.js"
+
+  cp "$DIR/lib/safari_ctl_client.py" "$SHARE_DIR/safari_ctl_client.py.tmp"
+  mv -f "$SHARE_DIR/safari_ctl_client.py.tmp" "$SHARE_DIR/safari_ctl_client.py"
+
+  for d in safari-ctld mac-ax-ctld; do
+    cp "$BUILD_DIR/$d" "$SHARE_DIR/$d.tmp"
+    chmod +x "$SHARE_DIR/$d.tmp"
+    mv -f "$SHARE_DIR/$d.tmp" "$SHARE_DIR/$d"
+  done
+
+  for bin in safari-ctl mac-ax-ctl chrome-ctl clip-ctl mac-files-ctl mac-notify; do
+    cp "$BUILD_DIR/$bin" "$BIN_DIR/$bin.tmp"
+    chmod +x "$BIN_DIR/$bin.tmp"
+    mv -f "$BIN_DIR/$bin.tmp" "$BIN_DIR/$bin"
+  done
+
+  echo "Installed mac-use (safari-ctl+safari-ctld, safari_ctl_client.py, chrome-ctl, mac-ax-ctl+mac-ax-ctld, clip-ctl, mac-files-ctl, mac-notify) to $BIN_DIR"
+else
+  echo "Built mac-use staging binaries in $BUILD_DIR (pass INSTALL=1 to install to $BIN_DIR)"
+fi

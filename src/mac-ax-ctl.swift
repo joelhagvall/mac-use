@@ -1,0 +1,3918 @@
+import AppKit
+import ApplicationServices
+import Darwin
+import Foundation
+import MachO
+
+// mac-ax-ctld - Native Swift macOS Accessibility daemon & oneshot engine
+// Uses pre-bridged CFArray AXUIElementCopyMultipleAttributeValues + O(1) role set + warm
+// Unix socket daemon (background accept queue + live RunLoop.main) behind a 2 ms pure-C client.
+
+let interactiveRoles: Set<String> = [
+    "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSlider",
+    "AXTextField", "AXTextArea", "AXMenuButton", "AXTab", "AXTabGroup",
+    "AXComboBox", "AXSwitch", "AXToggle", "AXDisclosureTriangle", "AXIncrementor"
+]
+
+let kMaxFrameBytes = 32 * 1024 * 1024
+
+struct AxReturn: Error {
+    let code: Int32
+    let stdout: String
+    let stderr: String
+}
+
+func nowMs() -> Double {
+    ProcessInfo.processInfo.systemUptime * 1000.0
+}
+
+func jsonString(_ object: Any, pretty: Bool = true) -> String {
+    var opts: JSONSerialization.WritingOptions = [.withoutEscapingSlashes, .sortedKeys]
+    if pretty { opts.insert(.prettyPrinted) }
+    guard let data = try? JSONSerialization.data(withJSONObject: object, options: opts),
+          let str = String(data: data, encoding: .utf8) else {
+        return "{\"ok\":false,\"error\":\"JSON serialization failed\"}"
+    }
+    return str
+}
+
+func fail(_ message: String, code: Int32 = 1, errorCode: String? = nil, extra: [String: Any]? = nil) throws -> Never {
+    var payload: [String: Any] = ["ok": false, "error": message]
+    if let ec = errorCode { payload["errorCode"] = ec }
+    if let extra = extra {
+        for (k, v) in extra { payload[k] = v }
+    }
+    throw AxReturn(code: code, stdout: "", stderr: jsonString(payload, pretty: false) + "\n")
+}
+
+func printJSON(_ object: Any) throws -> Never {
+    throw AxReturn(code: 0, stdout: jsonString(object, pretty: true) + "\n", stderr: "")
+}
+
+func stringValue(of raw: Any?) -> String {
+    guard let raw = raw else { return "" }
+    if let s = raw as? String { return s }
+    if let n = raw as? NSNumber {
+        if CFGetTypeID(n) == CFBooleanGetTypeID() {
+            return n.boolValue ? "true" : "false"
+        }
+        return n.stringValue
+    }
+    return ""
+}
+
+func boolValue(of raw: Any?) -> Bool? {
+    guard let n = raw as? NSNumber else { return nil }
+    return n.boolValue
+}
+
+func fetchAttributesCF(_ element: AXUIElement, _ cfNames: CFArray, count: Int) -> [Any]? {
+    var cfValues: CFArray?
+    let err = AXUIElementCopyMultipleAttributeValues(element, cfNames, [], &cfValues)
+    guard err == .success, let list = cfValues as? [Any], list.count == count else {
+        return nil
+    }
+    return list
+}
+
+func fetchAttributes(_ element: AXUIElement, _ names: [String]) -> [Any]? {
+    return fetchAttributesCF(element, names as CFArray, count: names.count)
+}
+
+func fetchSingleAttributeChecked(_ element: AXUIElement, _ name: String) -> (Any?, AXError) {
+    var value: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+    if err != .success { return (nil, err) }
+    return (value, .success)
+}
+
+func fetchSingleAttribute(_ element: AXUIElement, _ name: String) -> Any? {
+    return fetchSingleAttributeChecked(element, name).0
+}
+
+@_silgen_name("proc_name")
+func c_proc_name(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buffersize: UInt32) -> Int32
+
+struct ResolvedApp {
+    let pid: pid_t
+    let name: String
+    let runningApp: NSRunningApplication?
+}
+
+func processNameForPid(_ pid: pid_t) -> String {
+    var buf = [CChar](repeating: 0, count: 256)
+    let n = buf.withUnsafeMutableBytes { raw -> Int32 in
+        guard let base = raw.baseAddress else { return 0 }
+        return c_proc_name(pid, base, UInt32(raw.count))
+    }
+    if n > 0 {
+        let s = String(cString: buf)
+        if !s.isEmpty { return s }
+    }
+    return "pid:\(pid)"
+}
+
+struct LiveProcEntry {
+    let pid: pid_t
+    let startSec: Int
+    let startUsec: Int32
+}
+
+func liveUserProcs() -> [LiveProcEntry] {
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(getuid())]
+    var size = 0
+    guard mib.withUnsafeMutableBufferPointer({ sysctl($0.baseAddress, UInt32($0.count), nil, &size, nil, 0) }) == 0,
+          size > 0 else {
+        return []
+    }
+    let count = size / MemoryLayout<kinfo_proc>.stride + 16
+    var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+    size = count * MemoryLayout<kinfo_proc>.stride
+    let rc = mib.withUnsafeMutableBufferPointer { mibBuf in
+        procs.withUnsafeMutableBytes { raw in
+            sysctl(mibBuf.baseAddress, UInt32(mibBuf.count), raw.baseAddress, &size, nil, 0)
+        }
+    }
+    guard rc == 0, size > 0 else { return [] }
+    let actual = min(count, size / MemoryLayout<kinfo_proc>.stride)
+    var out: [LiveProcEntry] = []
+    out.reserveCapacity(actual)
+    for i in 0..<actual {
+        let p = procs[i].kp_proc.p_pid
+        if p > 0 {
+            out.append(LiveProcEntry(
+                pid: p,
+                startSec: procs[i].kp_proc.p_starttime.tv_sec,
+                startUsec: procs[i].kp_proc.p_starttime.tv_usec
+            ))
+        }
+    }
+    return out
+}
+
+// Cache processes that are confirmed non-AppKit (NSRunningApplication(pid) == nil)
+// keyed by (pid, startSec, startUsec) so we never pay 330+ LaunchServices IPCs per call.
+// Only caches processes started >2s ago so newly launching GUI apps are never mis-cached.
+final class RunningAppCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nonAppIdentities: [pid_t: (ident: ProcessIdentity, cachedAt: Double)] = [:]
+    private var extraApps: [pid_t: (ident: ProcessIdentity, app: NSRunningApplication)] = [:]
+    private let negativeTtlSec: Double = 10.0
+
+    func liveApplications(bypassNegativeCache: Bool = false) -> [NSRunningApplication] {
+        let procs = liveUserProcs()
+        var procMap: [pid_t: ProcessIdentity] = [:]
+        procMap.reserveCapacity(procs.count)
+        for e in procs {
+            procMap[e.pid] = ProcessIdentity(pid: e.pid, startSec: e.startSec, startUsec: e.startUsec)
+        }
+        var seen = Set<pid_t>()
+        seen.reserveCapacity(64)
+        var out: [NSRunningApplication] = []
+        out.reserveCapacity(64)
+
+        for app in NSWorkspace.shared.runningApplications {
+            let pid = app.processIdentifier
+            if pid <= 0 { continue }
+            if !procMap.isEmpty && procMap[pid] == nil { continue }
+            if seen.insert(pid).inserted { out.append(app) }
+        }
+
+        let nowEpoch = Int(Date().timeIntervalSince1970)
+        let nowUp = ProcessInfo.processInfo.systemUptime
+        var needProbe: [LiveProcEntry] = []
+
+        lock.lock()
+        // Prune exited or expired entries from caches
+        if !nonAppIdentities.isEmpty {
+            nonAppIdentities = nonAppIdentities.filter {
+                procMap[$0.key] == $0.value.ident && (nowUp - $0.value.cachedAt) < negativeTtlSec
+            }
+        }
+        if !extraApps.isEmpty {
+            extraApps = extraApps.filter { procMap[$0.key] == $0.value.ident }
+        }
+        for e in procs where !seen.contains(e.pid) {
+            let ident = ProcessIdentity(pid: e.pid, startSec: e.startSec, startUsec: e.startUsec)
+            if let cached = extraApps[e.pid], cached.ident == ident {
+                if seen.insert(e.pid).inserted { out.append(cached.app) }
+                continue
+            }
+            if !bypassNegativeCache, let nonApp = nonAppIdentities[e.pid], nonApp.ident == ident {
+                continue
+            }
+            needProbe.append(e)
+        }
+        lock.unlock()
+
+        if !needProbe.isEmpty {
+            var newNonApps: [(pid_t, ProcessIdentity)] = []
+            var newExtras: [(pid_t, ProcessIdentity, NSRunningApplication)] = []
+            for e in needProbe {
+                let ident = ProcessIdentity(pid: e.pid, startSec: e.startSec, startUsec: e.startUsec)
+                if let app = NSRunningApplication(processIdentifier: e.pid) {
+                    if seen.insert(e.pid).inserted { out.append(app) }
+                    newExtras.append((e.pid, ident, app))
+                } else if nowEpoch - e.startSec >= 2 {
+                    newNonApps.append((e.pid, ident))
+                }
+            }
+            if !newNonApps.isEmpty || !newExtras.isEmpty {
+                lock.lock()
+                for (p, id) in newNonApps { nonAppIdentities[p] = (id, nowUp) }
+                for (p, id, a) in newExtras { extraApps[p] = (id, a); nonAppIdentities.removeValue(forKey: p) }
+                lock.unlock()
+            }
+        }
+        return out
+    }
+}
+
+let gAppCache = RunningAppCache()
+
+// NSWorkspace.shared.runningApplications stays stale in a RunLoop-only background daemon
+// without NSApplication; merge it with live kernel UID processes via cached NSRunningApplication(pid).
+func liveRunningApplications(bypassNegativeCache: Bool = false) -> [NSRunningApplication] {
+    return gAppCache.liveApplications(bypassNegativeCache: bypassNegativeCache)
+}
+
+func matchAppInList(_ spec: String, _ list: [NSRunningApplication], verifyAlive: Bool) -> ResolvedApp? {
+    func alive(_ app: NSRunningApplication) -> Bool {
+        if !verifyAlive { return true }
+        let p = app.processIdentifier
+        return p > 0 && (kill(p, 0) == 0 || errno == EPERM)
+    }
+    if let match = list.first(where: { $0.activationPolicy == .regular && $0.localizedName == spec && alive($0) }) {
+        return ResolvedApp(pid: match.processIdentifier, name: match.localizedName ?? spec, runningApp: match)
+    }
+    if let match = list.first(where: { $0.localizedName == spec && alive($0) }) {
+        return ResolvedApp(pid: match.processIdentifier, name: match.localizedName ?? spec, runningApp: match)
+    }
+    let lower = spec.lowercased()
+    if let match = list.first(where: { $0.activationPolicy == .regular && $0.localizedName?.lowercased() == lower && alive($0) }) {
+        return ResolvedApp(pid: match.processIdentifier, name: match.localizedName ?? spec, runningApp: match)
+    }
+    if let match = list.first(where: { $0.localizedName?.lowercased() == lower && alive($0) }) {
+        return ResolvedApp(pid: match.processIdentifier, name: match.localizedName ?? spec, runningApp: match)
+    }
+    if let match = list.first(where: { $0.bundleIdentifier?.lowercased() == lower && alive($0) }) {
+        return ResolvedApp(pid: match.processIdentifier, name: match.localizedName ?? spec, runningApp: match)
+    }
+    return nil
+}
+
+func resolveApp(_ spec: String) throws -> ResolvedApp {
+    let pidVal: Int32?
+    if spec.hasPrefix("pid:"), let pid = Int32(spec.dropFirst(4)), pid > 0 {
+        pidVal = pid
+    } else if let pid = Int32(spec), pid > 0 {
+        pidVal = pid
+    } else {
+        pidVal = nil
+    }
+    if let pid = pidVal {
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            return ResolvedApp(pid: pid, name: app.localizedName ?? processNameForPid(pid), runningApp: app)
+        }
+        // Fallback when LaunchServices has not yet pushed a newly-launched .accessory or non-AppKit process
+        if kill(pid, 0) == 0 || errno == EPERM {
+            return ResolvedApp(pid: pid, name: processNameForPid(pid), runningApp: nil)
+        }
+        try fail("Process not running for pid: \(pid)", code: 2)
+    }
+    // O(1) fast path: check NSWorkspace's already-loaded .regular apps (verified live via kill(pid,0))
+    // before touching sysctl(KERN_PROC_UID). Handles Finder/Safari/Terminal/etc. in ~10 microseconds.
+    let wsApps = NSWorkspace.shared.runningApplications
+    if let fast = matchAppInList(spec, wsApps, verifyAlive: true),
+       fast.runningApp?.activationPolicy == .regular {
+        return fast
+    }
+    let running = liveRunningApplications()
+    if let hit = matchAppInList(spec, running, verifyAlive: false) {
+        return hit
+    }
+    // Re-probe cached non-app PIDs once before failing (handles late-starting Python/Tk/Qt GUI apps)
+    let fresh = liveRunningApplications(bypassNegativeCache: true)
+    if let hit = matchAppInList(spec, fresh, verifyAlive: false) {
+        return hit
+    }
+    try fail("Process not running: \(spec)", code: 2)
+}
+
+func pickWindow(appElement: AXUIElement, appName: String, windowFilter: String?) throws -> (AXUIElement, String) {
+    let (raw, err) = fetchSingleAttributeChecked(appElement, kAXWindowsAttribute)
+    if err != .success && err != .noValue {
+        try fail("Failed to query windows in \(appName) (AXError \(err.rawValue))", code: 2)
+    }
+    guard let rawWindows = raw as? [AXUIElement], !rawWindows.isEmpty else {
+        try fail("No open window in \(appName)", code: 2)
+    }
+    if let filter = windowFilter, !filter.isEmpty {
+        let lower = filter.lowercased()
+        for win in rawWindows {
+            let title = stringValue(of: fetchSingleAttribute(win, kAXTitleAttribute))
+            if title.lowercased().contains(lower) {
+                return (win, title)
+            }
+        }
+        try fail("No open window matching '\(filter)' in \(appName)", code: 2)
+    }
+    let first = rawWindows[0]
+    let title = stringValue(of: fetchSingleAttribute(first, kAXTitleAttribute))
+    return (first, title)
+}
+
+nonisolated(unsafe) let splitAttrCFArray: CFArray = ["AXRole", "AXChildren"] as CFArray
+nonisolated(unsafe) let rowAttrCFArray: CFArray = ["AXRows", "AXVisibleRows"] as CFArray
+nonisolated(unsafe) let winTitleSubroleCFArray: CFArray = ["AXTitle", "AXSubrole"] as CFArray
+
+// Single-pass top-2-level split group finder: avoids fetching AXChildren twice per child
+// and stops as soon as a direct child is an AXSplitGroup (skipping grandchild IPCs).
+func findNonSidebarRoots(window: AXUIElement) -> [AXUIElement]? {
+    guard let kids = fetchSingleAttribute(window, kAXChildrenAttribute) as? [AXUIElement], !kids.isEmpty else {
+        return nil
+    }
+    var grandkids: [AXUIElement] = []
+    for child in kids {
+        guard let attrs = fetchAttributesCF(child, splitAttrCFArray, count: 2) else { continue }
+        let role = isAXValueError(attrs[0]) ? "" : stringValue(of: attrs[0])
+        if role == "AXSplitGroup", let parts = attrs[1] as? [AXUIElement], parts.count >= 2 {
+            return Array(parts.dropFirst())
+        }
+        if let sub = attrs[1] as? [AXUIElement], !sub.isEmpty {
+            grandkids.append(contentsOf: sub)
+        }
+    }
+    for node in grandkids {
+        guard let attrs = fetchAttributesCF(node, splitAttrCFArray, count: 2) else { continue }
+        let role = isAXValueError(attrs[0]) ? "" : stringValue(of: attrs[0])
+        if role == "AXSplitGroup", let parts = attrs[1] as? [AXUIElement], parts.count >= 2 {
+            return Array(parts.dropFirst())
+        }
+    }
+    return nil
+}
+
+struct ControlInfo {
+    let element: AXUIElement
+    let index: Int
+    let role: String
+    let subrole: String
+    let id: String
+    let name: String
+    let title: String
+    let desc: String
+    let val: String
+    let enabled: Bool?
+
+    var haystack: String {
+        var seen = Set<String>()
+        var parts: [String] = []
+        for s in [name, title, desc, id] where !s.isEmpty {
+            if seen.insert(s).inserted { parts.append(s) }
+        }
+        return parts.joined(separator: " | ")
+    }
+
+    func toDict() -> [String: Any] {
+        var d: [String: Any] = [
+            "index": index,
+            "role": role,
+            "subrole": subrole,
+            "id": id,
+            "name": name,
+            "title": title,
+            "desc": desc,
+            "val": val
+        ]
+        if let en = enabled {
+            d["enabled"] = en
+        } else {
+            d["enabled"] = NSNull()
+        }
+        return d
+    }
+}
+
+func isInteractive(role: String) -> Bool {
+    if interactiveRoles.contains(role) { return true }
+    return role.contains("Button") || role.contains("Field") || role.contains("ComboBox") || role.contains("CheckBox")
+}
+
+struct ScanResult {
+    let controls: [ControlInfo]
+    let scannedNodes: Int
+    let truncated: Bool // stopped early or unreadable; rows skipped on purpose are counted in offscreenRows
+    let hitLimit: Bool
+    let readErrors: Int
+    let offscreenRows: Int
+}
+
+// Tables below this size are walked whole; larger ones cost ~1 ms per off-screen row.
+let kInspectPruneAbove = 50
+
+// Returns the children worth walking when only on-screen rows matter, plus the number of rows skipped.
+// Falls back to every child when the app does not expose its visible rows. An empty list may be an app error, so inspect
+// (pruneAbove > 0) falls back then too; an explicit --visible (0) takes it at its word.
+func onscreenChildren(of el: AXUIElement, role: String, children: [AXUIElement], pruneAbove: Int) -> ([AXUIElement], Int) {
+    guard children.count > pruneAbove else { return (children, 0) }
+    switch role {
+    case "AXOutline", "AXTable":
+        guard let attrs = fetchAttributesCF(el, rowAttrCFArray, count: 2),
+              let rows = attrs[0] as? [AXUIElement],
+              let visible = attrs[1] as? [AXUIElement], !visible.isEmpty || pruneAbove == 0 else { return (children, 0) }
+        let rowSet = Set(rows)
+        let kept = visible + children.filter { !rowSet.contains($0) }
+        return (kept, max(0, children.count - kept.count))
+    case "AXList":
+        guard let visible = fetchSingleAttribute(el, "AXVisibleChildren") as? [AXUIElement],
+              !visible.isEmpty || pruneAbove == 0, visible.count < children.count else { return (children, 0) }
+        return (visible, children.count - visible.count)
+    default:
+        return (children, 0)
+    }
+}
+
+let scanAttrNames = [
+    "AXRole",
+    "AXSubrole",
+    "AXIdentifier",
+    "AXTitle",
+    "AXDescription",
+    "AXValue",
+    "AXEnabled",
+    "AXChildren"
+]
+nonisolated(unsafe) let scanAttrCFArray: CFArray = scanAttrNames as CFArray
+let scanAttrCount = scanAttrNames.count
+
+func isAXValueError(_ raw: Any?) -> Bool {
+    guard let raw = raw else { return false }
+    let ref = raw as AnyObject
+    if CFGetTypeID(ref) == AXValueGetTypeID() {
+        let axv = ref as! AXValue
+        return AXValueGetType(axv) == .axError
+    }
+    return false
+}
+
+// M6: Distinguish benign "attribute unsupported / no value" from real AX read errors (timeouts, IPC failure, etc.)
+func isFatalAXValueError(_ raw: Any?) -> Bool {
+    guard let raw = raw else { return false }
+    let ref = raw as AnyObject
+    guard CFGetTypeID(ref) == AXValueGetTypeID() else { return false }
+    let axv = ref as! AXValue
+    guard AXValueGetType(axv) == .axError else { return false }
+    var axErr = AXError.success
+    if !AXValueGetValue(axv, .axError, &axErr) { return true }
+    return axErr != .success && axErr != .attributeUnsupported && axErr != .noValue && axErr != .illegalArgument
+}
+
+func scanTree(
+    roots: [AXUIElement],
+    maxNodes: Int,
+    limit: Int,
+    allRoles: Bool,
+    pruneAbove: Int?,
+    seen: inout Set<AXUIElement>,
+    filter: ((ControlInfo) -> Bool)? = nil
+) -> ScanResult {
+    var queue: [AXUIElement] = roots
+    var offscreenRows = 0
+    var controls: [ControlInfo] = []
+    var cursor = 0
+    var scanned = 0
+    var truncated = false
+    var hitLimit = false
+    var readErrors = 0
+
+    while cursor < queue.count {
+        if scanned >= maxNodes {
+            truncated = true
+            break
+        }
+        let el = queue[cursor]
+        cursor += 1
+        if !seen.insert(el).inserted { continue }
+        scanned += 1
+
+        guard let attrs = fetchAttributesCF(el, scanAttrCFArray, count: scanAttrCount) else {
+            readErrors += 1
+            truncated = true
+            continue
+        }
+        // M6: Count fatal AX read errors on traversal and matcher-critical attributes
+        // (AXRole=0, AXIdentifier=2, AXTitle=3, AXDescription=4, AXChildren=7).
+        // Optional display metadata (AXSubrole=1, AXValue=5, AXEnabled=6) can return -25200 on
+        // SwiftUI toolbar buttons without affecting completeness or --id uniqueness.
+        for idx in [0, 2, 3, 4, 7] {
+            if isFatalAXValueError(attrs[idx]) {
+                readErrors += 1
+                truncated = true
+            }
+        }
+        let role = isAXValueError(attrs[0]) ? "" : stringValue(of: attrs[0])
+        let subrole = isAXValueError(attrs[1]) ? "" : stringValue(of: attrs[1])
+        let id = isAXValueError(attrs[2]) ? "" : stringValue(of: attrs[2])
+        let title = isAXValueError(attrs[3]) ? "" : stringValue(of: attrs[3])
+        let desc = isAXValueError(attrs[4]) ? "" : stringValue(of: attrs[4])
+        let rawVal = isAXValueError(attrs[5]) ? "" : stringValue(of: attrs[5])
+        let val = rawVal.count > 120 ? String(rawVal.prefix(120)) : rawVal
+        let enabled: Bool? = isAXValueError(attrs[6]) ? nil : boolValue(of: attrs[6])
+        let name = !title.isEmpty ? title : (!desc.isEmpty ? desc : id)
+
+        if allRoles || isInteractive(role: role) {
+            if allRoles || !name.isEmpty || !title.isEmpty || !desc.isEmpty || !val.isEmpty || !id.isEmpty {
+                let info = ControlInfo(
+                    element: el,
+                    index: scanned - 1,
+                    role: role,
+                    subrole: subrole,
+                    id: id,
+                    name: name,
+                    title: title,
+                    desc: desc,
+                    val: val,
+                    enabled: enabled
+                )
+                if filter == nil || filter!(info) {
+                    controls.append(info)
+                    if controls.count >= limit {
+                        hitLimit = true
+                        break
+                    }
+                }
+            }
+        }
+
+        if let allChildren = attrs[7] as? [AXUIElement], !allChildren.isEmpty {
+            let (children, skipped) = pruneAbove.map {
+                onscreenChildren(of: el, role: role, children: allChildren, pruneAbove: $0)
+            } ?? (allChildren, 0)
+            offscreenRows += skipped
+            let remainingBudget = maxNodes - queue.count
+            if remainingBudget > 0 {
+                if children.count <= remainingBudget {
+                    queue.append(contentsOf: children)
+                } else {
+                    queue.append(contentsOf: children.prefix(remainingBudget))
+                    truncated = true
+                }
+            } else {
+                truncated = true
+            }
+        }
+    }
+
+    return ScanResult(controls: controls, scannedNodes: scanned, truncated: truncated, hitLimit: hitLimit, readErrors: readErrors, offscreenRows: offscreenRows)
+}
+
+func scanWindow(
+    window: AXUIElement,
+    allPanes: Bool,
+    maxNodes: Int,
+    limit: Int,
+    allRoles: Bool,
+    pruneAbove: Int? = nil, // skip off-screen rows in lists longer than this; nil walks every row
+    filter: ((ControlInfo) -> Bool)? = nil
+) -> ScanResult {
+    // `seen` spans both passes so the fallback walks only what the content-pane pass did not already rule out.
+    var seen = Set<AXUIElement>()
+    var first: ScanResult? = nil
+    if !allPanes, let roots = findNonSidebarRoots(window: window) {
+        let res = scanTree(roots: roots, maxNodes: maxNodes, limit: limit, allRoles: allRoles, pruneAbove: pruneAbove, seen: &seen, filter: filter)
+        if !res.controls.isEmpty { return res }
+        first = res
+    }
+    let res = scanTree(roots: [window], maxNodes: maxNodes, limit: limit, allRoles: allRoles, pruneAbove: pruneAbove, seen: &seen, filter: filter)
+    guard let f = first else { return res }
+    return ScanResult(
+        controls: res.controls,
+        scannedNodes: f.scannedNodes + res.scannedNodes,
+        truncated: f.truncated || res.truncated,
+        hitLimit: res.hitLimit,
+        readErrors: f.readErrors + res.readErrors,
+        offscreenRows: f.offscreenRows + res.offscreenRows
+    )
+}
+
+func usage() -> String {
+    """
+    mac-ax-ctl: native macOS Accessibility inspector and driver
+
+    Commands:
+      mac-ax-ctl doctor
+      mac-ax-ctl apps
+      mac-ax-ctl inspect <AppName|pid:N> [--all-panes] [--limit 80] [--max-nodes 4000] [--window <substr>] [--all-roles] [--all-rows] [--enable-ax] [--compact] [--diff] [--state-ttl 60]
+      mac-ax-ctl click <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--strict] [--visible] [--no-activate] [--inspect [--compact]] [--state-id <id>]
+      mac-ax-ctl click-xy <x> <y> [--double] [--right] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
+      mac-ax-ctl move-xy <x> <y> [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
+      mac-ax-ctl drag-xy <x1> <y1> <x2> <y2> [--steps 12] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
+      mac-ax-ctl type [--timeout <sec>] [--state-id <id>] [--dry-run] [--] <text>   (pass --timeout for >10k chars)
+      mac-ax-ctl hotkey <combo> [--hold-ms <ms>] [--timeout <sec>] [--state-id <id>] [--dry-run]
+      mac-ax-ctl get <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--field AXValue|AXTitle|AXDescription|AXEnabled] [--all-panes] [--window <substr>] [--strict] [--visible]
+      mac-ax-ctl set <AppName|pid:N> [<regex>] <value> [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--visible] [--no-verify] [--state-id <id>]
+      mac-ax-ctl tile <LeftApp> <RightApp>
+      mac-ax-ctl pipe
+      mac-ax-ctl daemon <status|stop|restart>
+    """
+}
+
+func requireTrust() throws {
+    guard AXIsProcessTrusted() else {
+        try fail("Accessibility permission not granted for this process (AXIsProcessTrusted == false).", code: 2)
+    }
+}
+
+func verifyPrivateDir(_ dir: String) -> Int32 {
+    let uid = getuid()
+    var st = stat()
+    if lstat(dir, &st) != 0 {
+        if mkdir(dir, 0o700) != 0 && errno != EEXIST { return -1 }
+    }
+    let dfd = Darwin.open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    if dfd < 0 { return -1 }
+    var fst = stat()
+    if fstat(dfd, &fst) != 0 || (fst.st_mode & S_IFMT) != S_IFDIR || fst.st_uid != uid {
+        Darwin.close(dfd)
+        return -1
+    }
+    if (fst.st_mode & 0o77) != 0 {
+        if fchmod(dfd, 0o700) != 0 {
+            Darwin.close(dfd)
+            return -1
+        }
+    }
+    return dfd
+}
+
+// Cross-daemon OS input serialization lock (shared with safari-ctld)
+func withOsInputLock<T>(
+    deadlineMs: Double? = nil,
+    cancelCheck: (() -> String?)? = nil,
+    _ body: () throws -> T
+) throws -> T {
+    let dir = "/tmp/mac-use-input-\(getuid())"
+    let dfd = verifyPrivateDir(dir)
+    guard dfd >= 0 else {
+        try fail("Failed to verify private OS input lock directory: \(dir)", code: 2)
+    }
+    defer { Darwin.close(dfd) }
+    let lfd = openat(dfd, "input.lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+    guard lfd >= 0 else {
+        try fail("Failed to open OS input lock file", code: 2)
+    }
+    defer {
+        _ = flock(lfd, LOCK_UN)
+        Darwin.close(lfd)
+    }
+    var st = stat()
+    if fstat(lfd, &st) != 0 || st.st_uid != getuid() {
+        try fail("OS input lock file ownership check failed", code: 2)
+    }
+    if deadlineMs == nil && cancelCheck == nil {
+        if flock(lfd, LOCK_EX) != 0 {
+            try fail("Failed to acquire OS input lock", code: 2)
+        }
+    } else {
+        while true {
+            if let reason = cancelCheck?() {
+                let code: Int32 = (reason == "signal") ? 130 : 2
+                throw InputAbortError(
+                    reason: reason,
+                    errorCode: "input_\(reason)",
+                    exitCode: code,
+                    message: "Physical input aborted while waiting for OS lock (\(reason))"
+                )
+            }
+            if let dl = deadlineMs, nowMs() >= dl {
+                throw InputAbortError(
+                    reason: "timeout",
+                    errorCode: "input_timeout",
+                    exitCode: 2,
+                    message: "Physical input timed out waiting for OS lock"
+                )
+            }
+            if flock(lfd, LOCK_EX | LOCK_NB) == 0 { break }
+            if errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR {
+                try fail("Failed to acquire OS input lock", code: 2)
+            }
+            usleep(5_000)
+        }
+    }
+    return try body()
+}
+
+func makeMatcher(pattern: String?, idFilter: String?, roleFilter: String?) throws -> (ControlInfo) -> Bool {
+    var regex: NSRegularExpression? = nil
+    if let p = pattern, !p.isEmpty {
+        do {
+            regex = try NSRegularExpression(pattern: p, options: [.caseInsensitive])
+        } catch {
+            try fail("Invalid regex /\(p)/: \(error.localizedDescription)", code: 1)
+        }
+    }
+    return { info in
+        if let idF = idFilter, info.id != idF { return false }
+        if let rF = roleFilter, info.role.caseInsensitiveCompare(rF) != .orderedSame { return false }
+        if let re = regex {
+            let candidates = [info.haystack, info.title, info.desc, info.id, info.name]
+            let matched = candidates.contains { s in
+                guard !s.isEmpty else { return false }
+                let range = NSRange(location: 0, length: s.utf16.count)
+                return re.firstMatch(in: s, options: [], range: range) != nil
+            }
+            if !matched { return false }
+        }
+        return true
+    }
+}
+
+// --- State-bound Observation Store (stateId + focus/window/epoch validation) ---
+
+struct ProcessIdentity: Equatable {
+    let pid: pid_t
+    let startSec: Int
+    let startUsec: Int32
+}
+
+func processIdentity(for pid: pid_t) -> ProcessIdentity? {
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    let rc = mib.withUnsafeMutableBufferPointer { buf in
+        sysctl(buf.baseAddress, UInt32(buf.count), &info, &size, nil, 0)
+    }
+    guard rc == 0, size == MemoryLayout<kinfo_proc>.stride, info.kp_proc.p_pid == pid else {
+        return nil
+    }
+    return ProcessIdentity(
+        pid: pid,
+        startSec: info.kp_proc.p_starttime.tv_sec,
+        startUsec: info.kp_proc.p_starttime.tv_usec
+    )
+}
+
+func extractCGPoint(_ raw: Any?) -> CGPoint? {
+    guard let raw = raw else { return nil }
+    let ref = raw as AnyObject
+    guard CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+    var pt = CGPoint.zero
+    return AXValueGetValue(ref as! AXValue, .cgPoint, &pt) ? pt : nil
+}
+
+func extractCGSize(_ raw: Any?) -> CGSize? {
+    guard let raw = raw else { return nil }
+    let ref = raw as AnyObject
+    guard CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+    var sz = CGSize.zero
+    return AXValueGetValue(ref as! AXValue, .cgSize, &sz) ? sz : nil
+}
+
+struct WindowSnapshot: Equatable {
+    let title: String
+    let bounds: CGRect
+    let minimized: Bool
+}
+
+let windowStateAttrNames = ["AXTitle", "AXPosition", "AXSize", "AXMinimized"]
+nonisolated(unsafe) let windowStateAttrCFArray: CFArray = windowStateAttrNames as CFArray
+
+func readWindowSnapshot(_ window: AXUIElement) -> WindowSnapshot? {
+    guard let attrs = fetchAttributesCF(window, windowStateAttrCFArray, count: 4) else {
+        return nil
+    }
+    if isFatalAXValueError(attrs[0]) || isFatalAXValueError(attrs[3]) { return nil }
+    guard !isAXValueError(attrs[1]), let pos = extractCGPoint(attrs[1]),
+          !isAXValueError(attrs[2]), let size = extractCGSize(attrs[2]) else {
+        return nil
+    }
+    let title = isAXValueError(attrs[0]) ? "" : stringValue(of: attrs[0])
+    let minimized = isAXValueError(attrs[3]) ? false : (boolValue(of: attrs[3]) ?? false)
+    return WindowSnapshot(title: title, bounds: CGRect(origin: pos, size: size), minimized: minimized)
+}
+
+func axElementsEqual(_ a: AXUIElement?, _ b: AXUIElement?) -> Bool {
+    switch (a, b) {
+    case (nil, nil): return true
+    case (let x?, let y?): return CFEqual(x, y)
+    default: return false
+    }
+}
+
+func currentFocusedPid() -> pid_t {
+    // Never call AXUIElementSetMessagingTimeout on the system-wide element:
+    // Apple documents that doing so changes the process-global default AX timeout.
+    let sys = AXUIElementCreateSystemWide()
+    if let raw = fetchSingleAttribute(sys, kAXFocusedApplicationAttribute) {
+        let ref = raw as AnyObject
+        if CFGetTypeID(ref) == AXUIElementGetTypeID() {
+            var pid: pid_t = -1
+            if AXUIElementGetPid(ref as! AXUIElement, &pid) == .success, pid > 0 {
+                return pid
+            }
+        }
+    }
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+}
+
+func focusedWindowForPid(_ pid: pid_t) -> AXUIElement? {
+    guard pid > 0 else { return nil }
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.3)
+    guard let raw = fetchSingleAttribute(axApp, kAXFocusedWindowAttribute) else { return nil }
+    let ref = raw as AnyObject
+    guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+    return (ref as! AXUIElement)
+}
+
+struct AxStateRecord {
+    let id: String
+    let expiresAt: Double
+    let ttlSec: Double
+    let pid: pid_t
+    let processIdentity: ProcessIdentity
+    let appName: String
+    let window: AXUIElement
+    let windowTitle: String
+    let windowBounds: CGRect
+    let windowMinimized: Bool
+    let frontmostPid: pid_t
+    let frontmostWindow: AXUIElement?
+    let appEpoch: UInt64
+}
+
+final class AxStateStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxRecords = 128
+    private let daemonNonce: String
+    private var seq: UInt64 = 0
+    private var records: [String: AxStateRecord] = [:]
+    private var order: [String] = []
+    private var appEpochs: [pid_t: UInt64] = [:]
+    private var activeMutations: [pid_t: Int] = [:]
+    private var pidLocks: [pid_t: NSLock] = [:]
+
+    init() {
+        var bytes = [UInt8](repeating: 0, count: 8)
+        arc4random_buf(&bytes, bytes.count)
+        self.daemonNonce = bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func withPidMutationLock<T>(
+        _ pid: pid_t,
+        deadlineMs: Double? = nil,
+        cancelCheck: (() -> String?)? = nil,
+        _ body: () throws -> T
+    ) throws -> T {
+        lock.lock()
+        let pLock: NSLock
+        if let existing = pidLocks[pid] {
+            pLock = existing
+        } else {
+            let created = NSLock()
+            pidLocks[pid] = created
+            if pidLocks.count > 256 {
+                pidLocks = pidLocks.filter { $0.key == pid || kill($0.key, 0) == 0 || errno == EPERM }
+            }
+            pLock = created
+        }
+        lock.unlock()
+
+        if deadlineMs == nil && cancelCheck == nil {
+            pLock.lock()
+        } else {
+            while true {
+                if let reason = cancelCheck?() {
+                    let code: Int32 = (reason == "signal") ? 130 : 2
+                    throw InputAbortError(
+                        reason: reason,
+                        errorCode: "input_\(reason)",
+                        exitCode: code,
+                        message: "Physical input aborted while waiting for target lock (\(reason))"
+                    )
+                }
+                if let dl = deadlineMs, nowMs() >= dl {
+                    throw InputAbortError(
+                        reason: "timeout",
+                        errorCode: "input_timeout",
+                        exitCode: 2,
+                        message: "Physical input timed out waiting for target lock"
+                    )
+                }
+                if pLock.try() { break }
+                usleep(5_000)
+            }
+        }
+        lock.lock()
+        activeMutations[pid] = (activeMutations[pid] ?? 0) + 1
+        lock.unlock()
+        defer {
+            lock.lock()
+            let left = (activeMutations[pid] ?? 1) - 1
+            if left <= 0 {
+                activeMutations.removeValue(forKey: pid)
+            } else {
+                activeMutations[pid] = left
+            }
+            lock.unlock()
+            pLock.unlock()
+        }
+        return try body()
+    }
+
+    // Acquire multiple PID locks in strictly ascending PID order (deadlock-free).
+    func withPidMutationLocks<T>(
+        _ pids: [pid_t],
+        deadlineMs: Double? = nil,
+        cancelCheck: (() -> String?)? = nil,
+        _ body: () throws -> T
+    ) throws -> T {
+        let uniqueSorted = Array(Set(pids.filter { $0 > 0 })).sorted()
+        func acquireAt(_ idx: Int) throws -> T {
+            if idx >= uniqueSorted.count { return try body() }
+            return try withPidMutationLock(uniqueSorted[idx], deadlineMs: deadlineMs, cancelCheck: cancelCheck) {
+                try acquireAt(idx + 1)
+            }
+        }
+        return try acquireAt(0)
+    }
+
+    // Returns current epoch only when no mutation is currently active on this PID.
+    func beginObservation(for pid: pid_t) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        if (activeMutations[pid] ?? 0) > 0 { return nil }
+        return appEpochs[pid] ?? 0
+    }
+
+    func peekPid(for stateId: String) -> pid_t? {
+        lock.lock()
+        defer { lock.unlock() }
+        return records[stateId]?.pid
+    }
+
+    func epoch(for pid: pid_t) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return appEpochs[pid] ?? 0
+    }
+
+    @discardableResult
+    func bumpEpoch(for pid: pid_t) -> UInt64 {
+        guard pid > 0 else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        let next = (appEpochs[pid] ?? 0) &+ 1
+        appEpochs[pid] = next
+        if appEpochs.count > 512 {
+            appEpochs = appEpochs.filter { kill($0.key, 0) == 0 || errno == EPERM }
+        }
+        return next
+    }
+
+    func store(
+        pid: pid_t,
+        processIdentity: ProcessIdentity,
+        appName: String,
+        window: AXUIElement,
+        snapshot: WindowSnapshot,
+        frontmostPid: pid_t,
+        frontmostWindow: AXUIElement?,
+        expectedEpoch: UInt64,
+        requireIdle: Bool = false,
+        ttlSec: Double
+    ) -> AxStateRecord? {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+
+        // Refuse to mint a stateId if another mutation is active or advanced this PID's epoch.
+        if requireIdle && (activeMutations[pid] ?? 0) > 0 { return nil }
+        let curEpoch = appEpochs[pid] ?? 0
+        guard curEpoch == expectedEpoch else { return nil }
+
+        // Prune expired records first
+        if !order.isEmpty {
+            var kept: [String] = []
+            kept.reserveCapacity(order.count)
+            for key in order {
+                if let r = records[key], r.expiresAt > now {
+                    kept.append(key)
+                } else {
+                    records.removeValue(forKey: key)
+                }
+            }
+            order = kept
+        }
+        while order.count >= maxRecords {
+            let oldest = order.removeFirst()
+            records.removeValue(forKey: oldest)
+        }
+
+        seq &+= 1
+        let id = "st_\(daemonNonce)_\(seq)"
+        let rec = AxStateRecord(
+            id: id,
+            expiresAt: now + ttlSec,
+            ttlSec: ttlSec,
+            pid: pid,
+            processIdentity: processIdentity,
+            appName: appName,
+            window: window,
+            windowTitle: snapshot.title,
+            windowBounds: snapshot.bounds,
+            windowMinimized: snapshot.minimized,
+            frontmostPid: frontmostPid,
+            frontmostWindow: frontmostWindow,
+            appEpoch: curEpoch
+        )
+        records[id] = rec
+        order.append(id)
+        return rec
+    }
+
+    enum LookupResult {
+        case found(AxStateRecord)
+        case notFound
+        case expired
+    }
+
+    func lookup(_ id: String) -> LookupResult {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        guard let rec = records[id] else { return .notFound }
+        if now > rec.expiresAt {
+            records.removeValue(forKey: id)
+            order.removeAll { $0 == id }
+            return .expired
+        }
+        return .found(rec)
+    }
+
+    func count() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return records.count
+    }
+}
+
+let gStateStore = AxStateStore()
+
+enum StateBoundTarget {
+    case semantic(expectedPid: pid_t, windowFilter: String?)
+    case keyboardFocus
+    case pointer(points: [CGPoint])
+}
+
+func hitElementBelongsToWindow(at point: CGPoint, expectedWindow: AXUIElement) -> Bool {
+    let sys = AXUIElementCreateSystemWide()
+    var hitEl: AXUIElement?
+    let hitErr = AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &hitEl)
+    guard hitErr == .success, let el = hitEl else { return false }
+    if CFEqual(el, expectedWindow) { return true }
+    if let rawWin = fetchSingleAttribute(el, kAXWindowAttribute) {
+        let ref = rawWin as AnyObject
+        if CFGetTypeID(ref) == AXUIElementGetTypeID() {
+            return CFEqual(ref as! AXUIElement, expectedWindow)
+        }
+    }
+    var cur: AXUIElement = el
+    for _ in 0..<8 {
+        guard let rawParent = fetchSingleAttribute(cur, kAXParentAttribute) else { break }
+        let ref = rawParent as AnyObject
+        guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { break }
+        let parent = ref as! AXUIElement
+        if CFEqual(parent, expectedWindow) { return true }
+        cur = parent
+    }
+    return false
+}
+
+// Non-blocking WindowServer lookup (never messages a hung target app via AX IPC).
+// Fetches the window list once for all points and collects every owning PID whose
+// on-screen window (normal through popup-menu layers) contains any point, so
+// click-through or system overlays can never mask the real target app's epoch bump.
+func windowOwnerPidsAtPoints(_ points: [CGPoint]) -> [pid_t] {
+    guard !points.isEmpty,
+          let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return []
+    }
+    var seen = Set<pid_t>()
+    var pids: [pid_t] = []
+    for info in list {
+        if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.0 { continue }
+        if let layer = info[kCGWindowLayer as String] as? Int, (layer < 0 || layer > 101) { continue }
+        guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: boundsDict),
+              let ownerPid = info[kCGWindowOwnerPID as String] as? Int32,
+              ownerPid > 0 else {
+            continue
+        }
+        let pid = pid_t(ownerPid)
+        if seen.contains(pid) { continue }
+        if points.contains(where: { rect.contains($0) }) {
+            seen.insert(pid)
+            pids.append(pid)
+        }
+    }
+    return pids
+}
+
+func captureObservationState(
+    pid: pid_t,
+    appName: String,
+    window: AXUIElement,
+    expectedEpoch: UInt64,
+    requireIdle: Bool = false,
+    ttlSec: Double
+) -> AxStateRecord? {
+    guard let ident = processIdentity(for: pid),
+          let snap = readWindowSnapshot(window) else {
+        return nil
+    }
+    let frontPid = currentFocusedPid()
+    let frontWin = focusedWindowForPid(frontPid)
+    return gStateStore.store(
+        pid: pid,
+        processIdentity: ident,
+        appName: appName,
+        window: window,
+        snapshot: snap,
+        frontmostPid: frontPid,
+        frontmostWindow: frontWin,
+        expectedEpoch: expectedEpoch,
+        requireIdle: requireIdle,
+        ttlSec: ttlSec
+    )
+}
+
+func boundsMatch(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 2.0) -> Bool {
+    return abs(a.origin.x - b.origin.x) <= tolerance &&
+        abs(a.origin.y - b.origin.y) <= tolerance &&
+        abs(a.size.width - b.size.width) <= tolerance &&
+        abs(a.size.height - b.size.height) <= tolerance
+}
+
+func validateStateBound(
+    _ stateId: String,
+    target: StateBoundTarget,
+    isDaemon: Bool
+) throws -> AxStateRecord {
+    guard isDaemon else {
+        try fail(
+            "State-bound mutations require daemon mode (cannot verify --state-id in --no-daemon/--oneshot)",
+            code: 5,
+            errorCode: "state_unavailable"
+        )
+    }
+    let rec: AxStateRecord
+    switch gStateStore.lookup(stateId) {
+    case .found(let r):
+        rec = r
+    case .notFound:
+        try fail("Unknown or invalidated stateId '\(stateId)'", code: 5, errorCode: "state_not_found")
+    case .expired:
+        try fail("Observation stateId '\(stateId)' has expired; re-run inspect", code: 5, errorCode: "state_expired")
+    }
+
+    if case .semantic(let expPid, let wf) = target {
+        if expPid != rec.pid {
+            try fail(
+                "Target pid \(expPid) does not match stateId '\(stateId)' pid \(rec.pid) (\(rec.appName))",
+                code: 5,
+                errorCode: "state_target_mismatch"
+            )
+        }
+        if let wf = wf, !wf.isEmpty, !rec.windowTitle.lowercased().contains(wf.lowercased()) {
+            try fail(
+                "Window filter '\(wf)' does not match stateId '\(stateId)' window '\(rec.windowTitle)'",
+                code: 5,
+                errorCode: "state_target_mismatch"
+            )
+        }
+    }
+    guard let curIdent = processIdentity(for: rec.pid), curIdent == rec.processIdentity else {
+        try fail(
+            "Observed process \(rec.appName) (pid \(rec.pid)) exited or was replaced",
+            code: 5,
+            errorCode: "state_stale_process"
+        )
+    }
+    let currentEpoch = gStateStore.epoch(for: rec.pid)
+    if currentEpoch != rec.appEpoch {
+        try fail(
+            "Observed stateId '\(stateId)' is stale (epoch \(rec.appEpoch) != current \(currentEpoch)); re-run inspect",
+            code: 5,
+            errorCode: "state_stale_epoch"
+        )
+    }
+
+    let axApp = AXUIElementCreateApplication(rec.pid)
+    AXUIElementSetMessagingTimeout(axApp, 1.0)
+    let (rawWins, winErr) = fetchSingleAttributeChecked(axApp, kAXWindowsAttribute)
+    guard winErr == .success, let windows = rawWins as? [AXUIElement], windows.contains(rec.window) else {
+        try fail(
+            "Observed window '\(rec.windowTitle)' in \(rec.appName) is no longer open",
+            code: 5,
+            errorCode: "state_window_gone"
+        )
+    }
+    guard let liveSnap = readWindowSnapshot(rec.window) else {
+        try fail(
+            "Observed window '\(rec.windowTitle)' in \(rec.appName) is no longer readable",
+            code: 5,
+            errorCode: "state_window_gone"
+        )
+    }
+    if liveSnap.title != rec.windowTitle {
+        try fail(
+            "Observed window title changed from '\(rec.windowTitle)' to '\(liveSnap.title)'",
+            code: 5,
+            errorCode: "state_window_changed"
+        )
+    }
+    if liveSnap.minimized != rec.windowMinimized {
+        try fail(
+            "Observed window minimized state changed in \(rec.appName)",
+            code: 5,
+            errorCode: "state_window_changed"
+        )
+    }
+    if !boundsMatch(rec.windowBounds, liveSnap.bounds) {
+        try fail(
+            "Observed window bounds changed since inspect in \(rec.appName)",
+            code: 5,
+            errorCode: "state_window_moved"
+        )
+    }
+
+    let currentFrontPid = currentFocusedPid()
+    if currentFrontPid != rec.frontmostPid {
+        try fail(
+            "Frontmost app changed since inspect (expected pid \(rec.frontmostPid), now \(currentFrontPid))",
+            code: 5,
+            errorCode: "state_focus_changed"
+        )
+    }
+    let curFrontWin = focusedWindowForPid(currentFrontPid)
+    if !axElementsEqual(rec.frontmostWindow, curFrontWin) {
+        try fail(
+            "Focused window changed since inspect in frontmost app (pid \(currentFrontPid))",
+            code: 5,
+            errorCode: "state_focus_changed"
+        )
+    }
+
+    switch target {
+    case .semantic:
+        break
+    case .keyboardFocus:
+        if currentFrontPid != rec.pid || !axElementsEqual(curFrontWin, rec.window) {
+            try fail(
+                "Observed window '\(rec.windowTitle)' in \(rec.appName) (pid \(rec.pid)) does not hold keyboard focus (focused pid \(currentFrontPid))",
+                code: 5,
+                errorCode: "state_target_mismatch"
+            )
+        }
+    case .pointer(let points):
+        for point in points {
+            if !liveSnap.bounds.contains(point) {
+                try fail(
+                    "Pointer target (\(Int(point.x.rounded())),\(Int(point.y.rounded()))) is outside observed window bounds in \(rec.appName)",
+                    code: 5,
+                    errorCode: "state_target_mismatch"
+                )
+            }
+            if !hitElementBelongsToWindow(at: point, expectedWindow: rec.window) {
+                try fail(
+                    "Pointer target (\(Int(point.x.rounded())),\(Int(point.y.rounded()))) does not hit observed window '\(rec.windowTitle)' in \(rec.appName)",
+                    code: 5,
+                    errorCode: "state_target_mismatch"
+                )
+            }
+        }
+    }
+    return rec
+}
+
+func captureSuccessorStateId(
+    from rec: AxStateRecord,
+    expectedEpoch: UInt64,
+    expectFocusedPid: pid_t? = nil,
+    waitForSettle: Bool = false
+) -> Any {
+    let axApp = AXUIElementCreateApplication(rec.pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.5)
+    if expectFocusedPid != nil || waitForSettle {
+        let settleStart = nowMs()
+        var prevSnap = readWindowSnapshot(rec.window)
+        while nowMs() - settleStart < 120.0 {
+            usleep(15_000)
+            let focusReady = (expectFocusedPid == nil) || (currentFocusedPid() == expectFocusedPid!)
+            let curSnap = readWindowSnapshot(rec.window)
+            if focusReady, let a = prevSnap, let b = curSnap, a == b {
+                break
+            }
+            prevSnap = curSnap
+        }
+    }
+    guard let wins = fetchSingleAttribute(axApp, kAXWindowsAttribute) as? [AXUIElement],
+          wins.contains(rec.window),
+          let nextRec = captureObservationState(
+              pid: rec.pid,
+              appName: rec.appName,
+              window: rec.window,
+              expectedEpoch: expectedEpoch,
+              ttlSec: rec.ttlSec
+          ) else {
+        return NSNull()
+    }
+    return nextRec.id
+}
+
+struct ControlSnap: Equatable {
+    let key: String
+    let index: Int
+    let role: String
+    let id: String
+    let name: String
+    let desc: String
+    let val: String
+    let enabled: Bool?
+
+    func toCompactLine() -> String {
+        let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+        var s = "[\(index)] \(shortRole)"
+        if !id.isEmpty { s += "#\(id)" }
+        if !name.isEmpty { s += " \"\(name.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: " "))\"" }
+        if !desc.isEmpty && desc != name { s += " desc=\"\(desc.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: " "))\"" }
+        if !val.isEmpty { s += " val=\"\(val.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: " "))\"" }
+        if enabled == false { s += " disabled" }
+        return s
+    }
+
+    func toDict() -> [String: Any] {
+        var d: [String: Any] = ["index": index, "role": role, "name": name]
+        if !id.isEmpty { d["id"] = id }
+        if !desc.isEmpty && desc != name { d["desc"] = desc }
+        if !val.isEmpty { d["val"] = val }
+        if let en = enabled { d["enabled"] = en }
+        return d
+    }
+}
+
+func makeControlSnaps(_ controls: [ControlInfo]) -> [ControlSnap] {
+    var counts: [String: Int] = [:]
+    var out: [ControlSnap] = []
+    out.reserveCapacity(controls.count)
+    for c in controls {
+        let base = "\(c.role)|\(c.id.isEmpty ? c.name : c.id)"
+        let occ = counts[base] ?? 0
+        counts[base] = occ + 1
+        out.append(ControlSnap(
+            key: "\(base)#\(occ)",
+            index: c.index,
+            role: c.role,
+            id: c.id,
+            name: c.name,
+            desc: c.desc,
+            val: c.val,
+            enabled: c.enabled
+        ))
+    }
+    return out
+}
+
+struct InspectDiffKey: Hashable {
+    let pid: pid_t
+    let startSec: Int
+    let startUsec: Int32
+    let window: AXUIElement
+    let allPanes: Bool
+    let allRoles: Bool
+    let allRows: Bool
+    let limit: Int
+    let maxNodes: Int
+}
+
+final class InspectDiffCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastByWin: [InspectDiffKey: [ControlSnap]] = [:]
+    private var order: [InspectDiffKey] = []
+    private let maxEntries = 64
+
+    func storeBaseline(key: InspectDiffKey, current: [ControlSnap]) {
+        lock.lock()
+        lastByWin[key] = current
+        order.removeAll { $0 == key }
+        order.append(key)
+        while order.count > maxEntries {
+            let old = order.removeFirst()
+            lastByWin.removeValue(forKey: old)
+        }
+        lock.unlock()
+    }
+
+    func updateAndDiff(key: InspectDiffKey, current: [ControlSnap]) -> (hasBase: Bool, added: [ControlSnap], changed: [(ControlSnap, ControlSnap)], removed: [ControlSnap]) {
+        lock.lock()
+        let prev = lastByWin[key]
+        lastByWin[key] = current
+        order.removeAll { $0 == key }
+        order.append(key)
+        while order.count > maxEntries {
+            let old = order.removeFirst()
+            lastByWin.removeValue(forKey: old)
+        }
+        lock.unlock()
+
+        guard let prev = prev else {
+            return (false, current, [], [])
+        }
+        var prevMap: [String: ControlSnap] = [:]
+        prevMap.reserveCapacity(prev.count)
+        for p in prev { prevMap[p.key] = p }
+        var curMap: [String: ControlSnap] = [:]
+        curMap.reserveCapacity(current.count)
+        for c in current { curMap[c.key] = c }
+
+        var added: [ControlSnap] = []
+        var changed: [(ControlSnap, ControlSnap)] = []
+        var removed: [ControlSnap] = []
+        for c in current {
+            if let old = prevMap[c.key] {
+                if old.val != c.val || old.enabled != c.enabled || old.name != c.name || old.desc != c.desc {
+                    changed.append((old, c))
+                }
+            } else {
+                added.append(c)
+            }
+        }
+        for p in prev {
+            if curMap[p.key] == nil {
+                removed.append(p)
+            }
+        }
+        return (true, added, changed, removed)
+    }
+}
+
+let gInspectDiffCache = InspectDiffCache()
+
+func formatCompactInspect(_ out: [String: Any], controls: [ControlSnap], diff: (hasBase: Bool, added: [ControlSnap], changed: [(ControlSnap, ControlSnap)], removed: [ControlSnap])?) -> String {
+    let app = out["app"] as? String ?? ""
+    let pid = out["pid"] as? Int ?? 0
+    let win = (out["window"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
+    let statePart = (out["stateId"] as? String).map { " state:\($0)" } ?? ""
+    let truncPart = (out["truncated"] as? Bool == true) ? " truncated" : ""
+    if let d = diff, d.hasBase {
+        if d.added.isEmpty && d.changed.isEmpty && d.removed.isEmpty {
+            return "# DIFF \(app) pid:\(pid) \"\(win)\"\(statePart)\(truncPart) unchanged\n"
+        }
+        var lines: [String] = ["# DIFF \(app) pid:\(pid) \"\(win)\"\(statePart) +\(d.added.count) ~\(d.changed.count) -\(d.removed.count)\(truncPart)"]
+        for c in d.added { lines.append("+ \(c.toCompactLine())") }
+        for (old, cur) in d.changed {
+            var delta = "~ \(cur.toCompactLine())"
+            if old.val != cur.val { delta += " (was val=\"\(old.val)\")" }
+            else if old.desc != cur.desc { delta += " (was desc=\"\(old.desc)\")" }
+            else if old.enabled != cur.enabled { delta += " (was enabled=\(String(describing: old.enabled)))" }
+            lines.append(delta)
+        }
+        for r in d.removed { lines.append("- \(r.toCompactLine())") }
+        return lines.joined(separator: "\n") + "\n"
+    }
+    let scanned = out["scannedNodes"] as? Int ?? 0
+    var lines: [String] = ["# \(app) pid:\(pid) \"\(win)\"\(statePart) controls:\(controls.count) scanned:\(scanned)\(truncPart)"]
+    lines.reserveCapacity(controls.count + 1)
+    for c in controls {
+        lines.append(c.toCompactLine())
+    }
+    return lines.joined(separator: "\n") + "\n"
+}
+
+func isChromiumOrElectronBundle(_ bidRaw: String) -> Bool {
+    let bid = bidRaw.lowercased()
+    let exact: Set<String> = [
+        "com.google.chrome", "com.google.chrome.canary", "com.google.chrome.beta",
+        "com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.todesktop.230313mzl4w4u92",
+        "com.tinyspeck.slackmacgap", "com.hnc.discord", "com.brave.browser",
+        "com.microsoft.edgemac", "company.thebrowser.browser", "com.spotify.client",
+        "com.linear", "md.obsidian", "com.figma.desktop"
+    ]
+    if exact.contains(bid) { return true }
+    let prefixes = ["org.chromium.", "com.electron.", "com.github.electron", "com.google.chrome."]
+    return prefixes.contains { bid.hasPrefix($0) }
+}
+
+enum WebAreaState { case missing, empty, populated }
+
+func webAreaState(in window: AXUIElement) -> WebAreaState {
+    var queue: [AXUIElement] = [window]
+    var cursor = 0
+    var seen = Set<AXUIElement>()
+    var sawEmpty = false
+    while cursor < queue.count && cursor < 80 {
+        let el = queue[cursor]
+        cursor += 1
+        if !seen.insert(el).inserted { continue }
+        guard let attrs = fetchAttributesCF(el, splitAttrCFArray, count: 2) else { continue }
+        let role = isAXValueError(attrs[0]) ? "" : stringValue(of: attrs[0])
+        let kids = attrs[1] as? [AXUIElement] ?? []
+        if role == "AXWebArea" {
+            if !kids.isEmpty { return .populated }
+            sawEmpty = true
+            continue
+        }
+        if !kids.isEmpty && queue.count < 80 {
+            queue.append(contentsOf: kids.prefix(80 - queue.count))
+        }
+    }
+    return sawEmpty ? .empty : .missing
+}
+
+func maybeEnableEnhancedAX(_ axApp: AXUIElement, resolved: ResolvedApp, force: Bool) -> Bool {
+    if !force {
+        let bid = resolved.runningApp?.bundleIdentifier ?? ""
+        if !isChromiumOrElectronBundle(bid) { return false }
+    }
+    let e1 = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    let e2 = AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    return e1 == .success || e2 == .success
+}
+
+struct InspectOptions {
+    var allPanes = false
+    var allRoles = false
+    var allRows = false
+    var enableAx = false
+    var compact = false
+    var diff = false
+    var limit = 80
+    var maxNodes = 4000
+    var stateTtlSec = 60.0
+}
+
+// Shared by `inspect` and `click --inspect`. With settleMs > 0 it rescans until two consecutive scans agree.
+// `window` pins the observation to one window; otherwise the app's front window (or the filter's match) is picked per scan.
+func observeWindow(
+    resolved: ResolvedApp,
+    window pinned: AXUIElement? = nil,
+    windowFilter: String?,
+    options: InspectOptions,
+    isDaemon: Bool,
+    settleMs: Double = 0
+) throws -> (dict: [String: Any], compactText: String?) {
+    let t0 = nowMs()
+    let axApp = AXUIElementCreateApplication(resolved.pid)
+    AXUIElementSetMessagingTimeout(axApp, 1.0)
+    let explicitAxEnabled = options.enableAx ? maybeEnableEnhancedAX(axApp, resolved: resolved, force: true) : false
+
+    func scanOnce() throws -> (epoch: UInt64?, window: AXUIElement, title: String, result: ScanResult) {
+        let epoch = gStateStore.beginObservation(for: resolved.pid)
+        let win: AXUIElement, title: String
+        if let p = pinned {
+            let (raw, err) = fetchSingleAttributeChecked(p, kAXTitleAttribute)
+            if ![.success, .noValue, .attributeUnsupported].contains(err) { try fail("The clicked window is no longer readable (AXError \(err.rawValue))", code: 2) }
+            (win, title) = (p, stringValue(of: raw))
+        } else {
+            (win, title) = try pickWindow(appElement: axApp, appName: resolved.name, windowFilter: windowFilter)
+        }
+        var res = scanWindow(
+            window: win,
+            allPanes: options.allPanes,
+            maxNodes: options.maxNodes,
+            limit: options.limit,
+            allRoles: options.allRoles,
+            pruneAbove: options.allRows ? nil : kInspectPruneAbove
+        )
+        // Auto-activate AXManualAccessibility / AXEnhancedUserInterface for Chromium/Electron apps
+        // or explicit --enable-ax when the window needs tree hydration; poll up to 150 ms.
+        let bid = resolved.runningApp?.bundleIdentifier ?? ""
+        let isChromium = isChromiumOrElectronBundle(bid)
+        let shouldHydrate = explicitAxEnabled || (!options.enableAx && isChromium)
+        let initialWebState = shouldHydrate ? webAreaState(in: win) : .populated
+        let chromeSubroles: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
+        let onlyChrome = !res.controls.isEmpty && res.controls.allSatisfy { chromeSubroles.contains($0.subrole) }
+        let needsHydration = isChromium
+            ? (res.controls.isEmpty || initialWebState != .populated)
+            : (res.controls.isEmpty || initialWebState == .empty || onlyChrome)
+        if shouldHydrate && needsHydration {
+            let enabledNow = explicitAxEnabled || maybeEnableEnhancedAX(axApp, resolved: resolved, force: true)
+            if enabledNow {
+                let beforeCount = res.controls.count
+                let dl = nowMs() + 150.0
+                while nowMs() < dl {
+                    usleep(25_000)
+                    let retry = scanWindow(
+                        window: win,
+                        allPanes: options.allPanes,
+                        maxNodes: options.maxNodes,
+                        limit: options.limit,
+                        allRoles: options.allRoles,
+                        pruneAbove: options.allRows ? nil : kInspectPruneAbove
+                    )
+                    res = retry
+                    let retryWebState = webAreaState(in: win)
+                    if retryWebState == .populated || (!retry.controls.isEmpty && retry.controls.count > beforeCount && retryWebState != .empty) {
+                        break
+                    }
+                }
+            }
+        }
+        return (epoch, win, title, res)
+    }
+    func fingerprint(_ title: String, _ r: ScanResult) -> [String] {
+        return [title] + r.controls.map { "\($0.role)|\($0.id)|\($0.name)|\($0.val)|\(String(describing: $0.enabled))" }
+    }
+
+    var obs = try scanOnce()
+    var settled = settleMs <= 0
+    while !settled && nowMs() - t0 < settleMs {
+        usleep(20_000)
+        let next = try scanOnce()
+        settled = fingerprint(obs.title, obs.result) == fingerprint(next.title, next.result)
+        obs = next
+    }
+
+    let res = obs.result
+    let snaps = makeControlSnaps(res.controls)
+    let procId = processIdentity(for: resolved.pid)
+    let diffKey = InspectDiffKey(
+        pid: resolved.pid,
+        startSec: procId?.startSec ?? 0,
+        startUsec: procId?.startUsec ?? 0,
+        window: obs.window,
+        allPanes: options.allPanes,
+        allRoles: options.allRoles,
+        allRows: options.allRows,
+        limit: options.limit,
+        maxNodes: options.maxNodes
+    )
+    let diffRes: (hasBase: Bool, added: [ControlSnap], changed: [(ControlSnap, ControlSnap)], removed: [ControlSnap])?
+    if options.diff {
+        diffRes = gInspectDiffCache.updateAndDiff(key: diffKey, current: snaps)
+    } else {
+        gInspectDiffCache.storeBaseline(key: diffKey, current: snaps)
+        diffRes = nil
+    }
+
+    var out: [String: Any] = [
+        "ok": true,
+        "app": resolved.name,
+        "pid": Int(resolved.pid),
+        "window": obs.title,
+        "ms": Int((nowMs() - t0).rounded()),
+        "scannedNodes": res.scannedNodes,
+        "truncated": res.truncated || res.hitLimit || res.offscreenRows > 0,
+        "hitLimit": res.hitLimit,
+        "offscreenRows": res.offscreenRows,
+        "readErrors": res.readErrors
+    ]
+    if !options.compact {
+        if let d = diffRes, d.hasBase {
+            out["diff"] = true
+            out["changed"] = !(d.added.isEmpty && d.changed.isEmpty && d.removed.isEmpty)
+            out["added"] = d.added.map { $0.toDict() }
+            out["modified"] = d.changed.map { ["before": $0.0.toDict(), "after": $0.1.toDict()] }
+            out["removed"] = d.removed.map { $0.toDict() }
+        } else {
+            if options.diff { out["diff"] = false }
+            out["controls"] = res.controls.map { $0.toDict() }
+        }
+    }
+    if settleMs > 0 { out["settled"] = settled }
+    if isDaemon, let obsEp = obs.epoch, let stateRec = captureObservationState(
+        pid: resolved.pid,
+        appName: resolved.name,
+        window: obs.window,
+        expectedEpoch: obsEp,
+        requireIdle: true,
+        ttlSec: options.stateTtlSec
+    ) {
+        out["stateId"] = stateRec.id
+        out["stateEpoch"] = Int(stateRec.appEpoch)
+        out["stateTtlSec"] = stateRec.ttlSec
+        out["frontmostPid"] = Int(stateRec.frontmostPid)
+        let b = stateRec.windowBounds
+        out["windowBounds"] = [
+            Int(b.origin.x.rounded()),
+            Int(b.origin.y.rounded()),
+            Int(b.size.width.rounded()),
+            Int(b.size.height.rounded())
+        ]
+    }
+    let compactStr = options.compact ? formatCompactInspect(out, controls: snaps, diff: diffRes) : nil
+    return (out, compactStr)
+}
+
+// --- Physical Input Session & Guaranteed Held-Input Cleanup ---
+
+enum MouseButtonKind: String {
+    case left
+    case right
+
+    var cgButton: CGMouseButton {
+        switch self {
+        case .left: return .left
+        case .right: return .right
+        }
+    }
+
+    var downType: CGEventType {
+        switch self {
+        case .left: return .leftMouseDown
+        case .right: return .rightMouseDown
+        }
+    }
+
+    var upType: CGEventType {
+        switch self {
+        case .left: return .leftMouseUp
+        case .right: return .rightMouseUp
+        }
+    }
+
+    var dragType: CGEventType {
+        switch self {
+        case .left: return .leftMouseDragged
+        case .right: return .rightMouseDragged
+        }
+    }
+}
+
+enum ModifierKey: String, Equatable {
+    case cmd
+    case shift
+    case alt
+    case ctrl
+
+    var keyCode: CGKeyCode {
+        switch self {
+        case .cmd: return 0x37   // kVK_Command
+        case .shift: return 0x38 // kVK_Shift
+        case .alt: return 0x3A   // kVK_Option
+        case .ctrl: return 0x3B  // kVK_Control
+        }
+    }
+
+    var flag: CGEventFlags {
+        switch self {
+        case .cmd: return .maskCommand
+        case .shift: return .maskShift
+        case .alt: return .maskAlternate
+        case .ctrl: return .maskControl
+        }
+    }
+
+    static func parse(_ token: String) -> ModifierKey? {
+        switch token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "cmd", "command", "meta", "super": return .cmd
+        case "shift": return .shift
+        case "alt", "opt", "option": return .alt
+        case "ctrl", "control": return .ctrl
+        default: return nil
+        }
+    }
+}
+
+let namedKeyCodes: [String: CGKeyCode] = [
+    "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06, "x": 0x07,
+    "c": 0x08, "v": 0x09, "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E, "r": 0x0F, "y": 0x10,
+    "t": 0x11, "1": 0x12, "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17, "=": 0x18,
+    "equal": 0x18, "9": 0x19, "7": 0x1A, "-": 0x1B, "minus": 0x1B, "8": 0x1C, "0": 0x1D,
+    "]": 0x1E, "o": 0x1F, "u": 0x20, "[": 0x21, "i": 0x22, "p": 0x23, "return": 0x24, "enter": 0x24,
+    "l": 0x25, "j": 0x26, "'": 0x27, "k": 0x28, ";": 0x29, "\\": 0x2A, ",": 0x2B, "/": 0x2C,
+    "n": 0x2D, "m": 0x2E, ".": 0x2F, "tab": 0x30, "space": 0x31, "`": 0x32, "delete": 0x33,
+    "backspace": 0x33, "escape": 0x35, "esc": 0x35, "f1": 0x7A, "f2": 0x78, "f3": 0x63,
+    "f4": 0x76, "f5": 0x60, "f6": 0x61, "f7": 0x62, "f8": 0x64, "f9": 0x65, "f10": 0x6D,
+    "f11": 0x67, "f12": 0x6F, "home": 0x73, "pageup": 0x74, "forwarddelete": 0x75, "fwddelete": 0x75,
+    "end": 0x77, "pagedown": 0x79, "left": 0x7B, "right": 0x7C, "down": 0x7D, "up": 0x7E
+]
+
+func parseModifiersList(_ raw: String) throws -> [ModifierKey] {
+    let parts = raw.split { $0 == "," || $0 == "+" }
+    guard !parts.isEmpty else {
+        try fail("Empty --modifiers list", code: 1)
+    }
+    var out: [ModifierKey] = []
+    for p in parts {
+        let tok = String(p)
+        guard let mod = ModifierKey.parse(tok) else {
+            try fail("Unknown modifier '\(tok)'. Allowed: cmd, shift, alt, ctrl", code: 1)
+        }
+        if !out.contains(mod) { out.append(mod) }
+    }
+    return out
+}
+
+func parseHotkeySpec(_ raw: String) throws -> (modifiers: [ModifierKey], keyName: String, keyCode: CGKeyCode) {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+        try fail("Empty hotkey specification", code: 1)
+    }
+    let parts = trimmed.split(separator: "+", omittingEmptySubsequences: false).map { String($0).lowercased() }
+    if parts.contains(where: { $0.isEmpty }) {
+        try fail("Invalid hotkey '\(raw)': empty token", code: 1)
+    }
+    guard let last = parts.last else {
+        try fail("Invalid hotkey '\(raw)'", code: 1)
+    }
+    guard let keyCode = namedKeyCodes[last] else {
+        if ModifierKey.parse(last) != nil {
+            try fail("Invalid hotkey '\(raw)': missing non-modifier key", code: 1)
+        }
+        try fail("Unknown key '\(last)' in hotkey '\(raw)'", code: 1)
+    }
+    var mods: [ModifierKey] = []
+    for tok in parts.dropLast() {
+        guard let mod = ModifierKey.parse(tok) else {
+            try fail("Unknown modifier '\(tok)' in hotkey '\(raw)'", code: 1)
+        }
+        if !mods.contains(mod) { mods.append(mod) }
+    }
+    return (mods, last, keyCode)
+}
+
+func parseTimeoutSec(_ raw: String, defaultMax: Double = 300.0) throws -> Double {
+    guard let v = Double(raw), v.isFinite, v >= 0.01, v <= defaultMax else {
+        try fail("Invalid --timeout '\(raw)' (expected 0.01..\(Int(defaultMax)) seconds)", code: 1)
+    }
+    return v
+}
+
+func parseStateTtlSec(_ raw: String) throws -> Double {
+    guard let v = Double(raw), v.isFinite, v >= 0.05, v <= 300.0 else {
+        try fail("Invalid --state-ttl '\(raw)' (expected 0.05..300 seconds)", code: 1)
+    }
+    return v
+}
+
+func isValidCoord(_ v: Double) -> Bool {
+    return v.isFinite && abs(v) <= 1_000_000.0
+}
+
+let arrowKeyCodes: Set<CGKeyCode> = [0x7B, 0x7C, 0x7D, 0x7E]
+let fnKeyCodes: Set<CGKeyCode> = [
+    0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F, // F1-F12
+    0x73, 0x74, 0x75, 0x77, 0x79 // Home, PageUp, ForwardDelete, End, PageDown
+]
+
+func keyEventFlags(for keyCode: CGKeyCode, base: CGEventFlags) -> CGEventFlags {
+    var flags = base
+    if arrowKeyCodes.contains(keyCode) {
+        flags.insert(.maskSecondaryFn)
+        flags.insert(.maskNumericPad)
+    } else if fnKeyCodes.contains(keyCode) {
+        flags.insert(.maskSecondaryFn)
+    }
+    return flags
+}
+
+// Pre-allocated non-throwing release action prepared BEFORE posting a corresponding
+// down event, eliminating CGEvent allocation failure during cleanup by construction.
+typealias PreparedMouseRelease = (_ point: CGPoint, _ clickState: Int64, _ flags: CGEventFlags) -> Void
+typealias PreparedKeyRelease = (_ flags: CGEventFlags) -> Void
+
+protocol InputEventSink: AnyObject {
+    var recordedEvents: [String] { get }
+    func postMouseMove(to point: CGPoint, flags: CGEventFlags) throws
+    func postMouseDown(_ button: MouseButtonKind, at point: CGPoint, clickState: Int64, flags: CGEventFlags) throws -> PreparedMouseRelease
+    func postMouseDrag(_ button: MouseButtonKind, to point: CGPoint, flags: CGEventFlags) throws
+    func postKeyDown(keyCode: CGKeyCode, name: String, flags: CGEventFlags) throws -> PreparedKeyRelease
+    func postUnicode(units: [UniChar], flags: CGEventFlags) throws
+    func currentCursorLocation(fallback: CGPoint) -> CGPoint
+}
+
+final class QuartzEventSink: InputEventSink {
+    var recordedEvents: [String] { [] }
+
+    func postMouseMove(to point: CGPoint, flags: CGEventFlags) throws {
+        guard let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
+            try fail("CGEventCreateMouseEvent failed for mouseMove", code: 3)
+        }
+        if !flags.isEmpty { ev.flags = flags }
+        ev.post(tap: .cghidEventTap)
+    }
+
+    func postMouseDown(_ button: MouseButtonKind, at point: CGPoint, clickState: Int64, flags: CGEventFlags) throws -> PreparedMouseRelease {
+        guard let dn = CGEvent(mouseEventSource: nil, mouseType: button.downType, mouseCursorPosition: point, mouseButton: button.cgButton),
+              let up = CGEvent(mouseEventSource: nil, mouseType: button.upType, mouseCursorPosition: point, mouseButton: button.cgButton) else {
+            try fail("CGEventCreateMouseEvent failed for \(button.rawValue) down/up", code: 3)
+        }
+        dn.setIntegerValueField(.mouseEventClickState, value: clickState)
+        if !flags.isEmpty { dn.flags = flags }
+        dn.post(tap: .cghidEventTap)
+        return { releasePoint, releaseClickState, releaseFlags in
+            up.location = releasePoint
+            up.setIntegerValueField(.mouseEventClickState, value: releaseClickState)
+            up.flags = releaseFlags
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    func postMouseDrag(_ button: MouseButtonKind, to point: CGPoint, flags: CGEventFlags) throws {
+        guard let ev = CGEvent(mouseEventSource: nil, mouseType: button.dragType, mouseCursorPosition: point, mouseButton: button.cgButton) else {
+            try fail("CGEventCreateMouseEvent failed for \(button.rawValue) drag", code: 3)
+        }
+        if !flags.isEmpty { ev.flags = flags }
+        ev.post(tap: .cghidEventTap)
+    }
+
+    func postKeyDown(keyCode: CGKeyCode, name: String, flags: CGEventFlags) throws -> PreparedKeyRelease {
+        guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
+            try fail("CGEventCreateKeyboardEvent failed for \(name) down/up", code: 3)
+        }
+        dn.flags = keyEventFlags(for: keyCode, base: flags)
+        dn.post(tap: .cghidEventTap)
+        return { releaseFlags in
+            up.flags = keyEventFlags(for: keyCode, base: releaseFlags)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    func postUnicode(units: [UniChar], flags: CGEventFlags) throws {
+        var mutable = units
+        guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+            try fail("CGEventCreateKeyboardEvent failed for type", code: 3)
+        }
+        dn.keyboardSetUnicodeString(stringLength: mutable.count, unicodeString: &mutable)
+        up.keyboardSetUnicodeString(stringLength: mutable.count, unicodeString: &mutable)
+        if !flags.isEmpty {
+            dn.flags = flags
+            up.flags = flags
+        }
+        dn.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+
+    func currentCursorLocation(fallback: CGPoint) -> CGPoint {
+        return CGEvent(source: nil)?.location ?? fallback
+    }
+}
+
+final class RecordingDryRunSink: InputEventSink {
+    private(set) var recordedEvents: [String] = []
+    private var cursor: CGPoint = .zero
+
+    private func fmtPt(_ p: CGPoint) -> String {
+        "\(Int(p.x.rounded())),\(Int(p.y.rounded()))"
+    }
+
+    func postMouseMove(to point: CGPoint, flags: CGEventFlags) throws {
+        cursor = point
+        recordedEvents.append("mouse_move:\(fmtPt(point))")
+    }
+
+    func postMouseDown(_ button: MouseButtonKind, at point: CGPoint, clickState: Int64, flags: CGEventFlags) throws -> PreparedMouseRelease {
+        cursor = point
+        recordedEvents.append("mouse_down:\(button.rawValue)@\(fmtPt(point))")
+        return { [weak self] releasePoint, _, _ in
+            guard let self = self else { return }
+            self.cursor = releasePoint
+            self.recordedEvents.append("mouse_up:\(button.rawValue)@\(self.fmtPt(releasePoint))")
+        }
+    }
+
+    func postMouseDrag(_ button: MouseButtonKind, to point: CGPoint, flags: CGEventFlags) throws {
+        cursor = point
+        recordedEvents.append("mouse_drag:\(button.rawValue)@\(fmtPt(point))")
+    }
+
+    func postKeyDown(keyCode: CGKeyCode, name: String, flags: CGEventFlags) throws -> PreparedKeyRelease {
+        let prefix = ModifierKey.parse(name) != nil ? "modifier" : "key"
+        recordedEvents.append("\(prefix)_down:\(name)")
+        return { [weak self] _ in
+            self?.recordedEvents.append("\(prefix)_up:\(name)")
+        }
+    }
+
+    func postUnicode(units: [UniChar], flags: CGEventFlags) throws {
+        let s = String(utf16CodeUnits: units, count: units.count)
+        recordedEvents.append("unicode:\(s)")
+    }
+
+    func currentCursorLocation(fallback: CGPoint) -> CGPoint {
+        return cursor
+    }
+}
+
+struct InputAbortError: Error {
+    let reason: String
+    let errorCode: String
+    let exitCode: Int32
+    let message: String
+}
+
+struct CleanupReport {
+    let reason: String
+    let releasedMouseButtons: [String]
+    let releasedKeys: [String]
+    let releasedModifiers: [String]
+    let unwoundOrder: [String]
+
+    var unwoundCount: Int {
+        releasedMouseButtons.count + releasedKeys.count + releasedModifiers.count
+    }
+
+    func toDict() -> [String: Any] {
+        var d: [String: Any] = [
+            "unwound": unwoundCount,
+            "mouseButtons": releasedMouseButtons,
+            "keys": releasedKeys,
+            "modifiers": releasedModifiers
+        ]
+        if !reason.isEmpty { d["reason"] = reason }
+        if !unwoundOrder.isEmpty { d["order"] = unwoundOrder }
+        return d
+    }
+}
+
+final class PhysicalInputSession {
+    private let sink: InputEventSink
+    private let deadlineMs: Double
+    private let cancelCheck: () -> String?
+    private let dryRun: Bool
+    private let onFirstMutation: (() -> UInt64?)?
+    private var heldButtons: [(button: MouseButtonKind, release: PreparedMouseRelease)] = []
+    private var heldKeys: [(name: String, keyCode: CGKeyCode, release: PreparedKeyRelease)] = []
+    private var heldModifiers: [(mod: ModifierKey, release: PreparedKeyRelease)] = []
+    private var lastPoint: CGPoint = .zero
+    private var didCleanup = false
+    private(set) var didDispatch = false
+    private(set) var mutatedEpoch: UInt64? = nil
+
+    init(
+        sink: InputEventSink,
+        deadlineMs: Double,
+        dryRun: Bool,
+        cancelCheck: @escaping () -> String?,
+        onFirstMutation: (() -> UInt64?)? = nil
+    ) {
+        self.sink = sink
+        self.deadlineMs = deadlineMs
+        self.dryRun = dryRun
+        self.cancelCheck = cancelCheck
+        self.onFirstMutation = onFirstMutation
+    }
+
+    var recordedEvents: [String] { sink.recordedEvents }
+
+    private func noteFirstMutation() {
+        if !didDispatch {
+            didDispatch = true
+            if !dryRun {
+                mutatedEpoch = onFirstMutation?()
+            }
+        }
+    }
+
+    private func currentFlags() -> CGEventFlags {
+        var flags: CGEventFlags = []
+        for entry in heldModifiers { flags.insert(entry.mod.flag) }
+        return flags
+    }
+
+    func checkActive() throws {
+        if let reason = cancelCheck() {
+            let code: Int32 = (reason == "signal") ? 130 : 2
+            throw InputAbortError(
+                reason: reason,
+                errorCode: "input_\(reason)",
+                exitCode: code,
+                message: "Physical input aborted (\(reason)); held inputs released"
+            )
+        }
+        if nowMs() >= deadlineMs {
+            throw InputAbortError(
+                reason: "timeout",
+                errorCode: "input_timeout",
+                exitCode: 2,
+                message: "Physical input timed out; held inputs released"
+            )
+        }
+    }
+
+    func sleepInterruptible(microseconds: UInt32) throws {
+        let targetEnd = nowMs() + Double(microseconds) / 1000.0
+        try checkActive()
+        while true {
+            let remMs = targetEnd - nowMs()
+            if remMs <= 0 { break }
+            let sliceMs = min(remMs, 5.0)
+            usleep(useconds_t(max(500.0, sliceMs * 1000.0)))
+            try checkActive()
+        }
+    }
+
+    func modifierDown(_ mod: ModifierKey) throws {
+        try checkActive()
+        guard !heldModifiers.contains(where: { $0.mod == mod }) else { return }
+        var nextFlags = currentFlags()
+        nextFlags.insert(mod.flag)
+        noteFirstMutation()
+        let release = try sink.postKeyDown(keyCode: mod.keyCode, name: mod.rawValue, flags: nextFlags)
+        heldModifiers.append((mod: mod, release: release))
+    }
+
+    func modifierUp(_ mod: ModifierKey) {
+        guard let idx = heldModifiers.lastIndex(where: { $0.mod == mod }) else { return }
+        var remaining: CGEventFlags = []
+        for (i, entry) in heldModifiers.enumerated() where i != idx { remaining.insert(entry.mod.flag) }
+        heldModifiers[idx].release(remaining)
+        heldModifiers.remove(at: idx)
+    }
+
+    func keyDown(name: String, keyCode: CGKeyCode) throws {
+        try checkActive()
+        noteFirstMutation()
+        let release = try sink.postKeyDown(keyCode: keyCode, name: name, flags: currentFlags())
+        heldKeys.append((name: name, keyCode: keyCode, release: release))
+    }
+
+    func keyUp(name: String, keyCode: CGKeyCode) {
+        guard let idx = heldKeys.lastIndex(where: { $0.keyCode == keyCode }) else { return }
+        heldKeys[idx].release(currentFlags())
+        heldKeys.remove(at: idx)
+    }
+
+    func mouseMove(to point: CGPoint) throws {
+        try checkActive()
+        noteFirstMutation()
+        try sink.postMouseMove(to: point, flags: currentFlags())
+        lastPoint = point
+    }
+
+    func mouseDown(_ button: MouseButtonKind, at point: CGPoint, clickState: Int64 = 1) throws {
+        try checkActive()
+        noteFirstMutation()
+        let release = try sink.postMouseDown(button, at: point, clickState: clickState, flags: currentFlags())
+        lastPoint = point
+        heldButtons.append((button: button, release: release))
+    }
+
+    func mouseUp(_ button: MouseButtonKind, at point: CGPoint, clickState: Int64 = 1) {
+        guard let idx = heldButtons.lastIndex(where: { $0.button == button }) else { return }
+        heldButtons[idx].release(point, clickState, currentFlags())
+        lastPoint = point
+        heldButtons.remove(at: idx)
+    }
+
+    func mouseDrag(_ button: MouseButtonKind, to point: CGPoint) throws {
+        try checkActive()
+        noteFirstMutation()
+        try sink.postMouseDrag(button, to: point, flags: currentFlags())
+        lastPoint = point
+    }
+
+    func typeUnicode(_ units: [UniChar]) throws {
+        try checkActive()
+        noteFirstMutation()
+        try sink.postUnicode(units: units, flags: currentFlags())
+    }
+
+    // Guaranteed deterministic cleanup order using pre-allocated release events:
+    // 1. Mouse buttons (reverse order)
+    // 2. Non-modifier keys (reverse order)
+    // 3. Modifiers (reverse acquisition order)
+    @discardableResult
+    func cleanup(reason: String = "") -> CleanupReport {
+        if didCleanup {
+            return CleanupReport(reason: reason, releasedMouseButtons: [], releasedKeys: [], releasedModifiers: [], unwoundOrder: [])
+        }
+        didCleanup = true
+        var relButtons: [String] = []
+        var relKeys: [String] = []
+        var relMods: [String] = []
+        var order: [String] = []
+
+        // 1. Mouse buttons
+        let releasePt = sink.currentCursorLocation(fallback: lastPoint)
+        for entry in heldButtons.reversed() {
+            entry.release(releasePt, 1, currentFlags())
+            relButtons.append(entry.button.rawValue)
+            order.append("mouse_up:\(entry.button.rawValue)")
+        }
+        heldButtons.removeAll()
+
+        // 2. Non-modifier keys
+        for entry in heldKeys.reversed() {
+            entry.release(currentFlags())
+            relKeys.append(entry.name)
+            order.append("key_up:\(entry.name)")
+        }
+        heldKeys.removeAll()
+
+        // 3. Modifiers in reverse acquisition order
+        while let entry = heldModifiers.popLast() {
+            entry.release(currentFlags())
+            relMods.append(entry.mod.rawValue)
+            order.append("modifier_up:\(entry.mod.rawValue)")
+        }
+
+        let report = CleanupReport(
+            reason: reason,
+            releasedMouseButtons: relButtons,
+            releasedKeys: relKeys,
+            releasedModifiers: relMods,
+            unwoundOrder: order
+        )
+        if report.unwoundCount > 0 {
+            gState.recordCleanup(report, dryRun: dryRun)
+        }
+        return report
+    }
+}
+
+func makeCancelCheck(isDaemon: Bool, clientFd: Int32) -> () -> String? {
+    return {
+        gState.lock.lock()
+        let ex = gState.shouldExit
+        let sig = gState.oneshotSignalReason
+        gState.lock.unlock()
+        if let r = sig { return r }
+        if ex { return "daemon_shutdown" }
+        if isDaemon && isPeerDisconnected(clientFd) { return "client_disconnected" }
+        return nil
+    }
+}
+
+func runPhysicalInput(
+    dryRun: Bool,
+    timeoutSec: Double,
+    stateId: String?,
+    target: StateBoundTarget,
+    expectFocusOnSuccess: Bool = false,
+    isDaemon: Bool,
+    cancelCheck: @escaping () -> String?,
+    body: (PhysicalInputSession) throws -> Void
+) throws -> (cleanup: CleanupReport, events: [String], successorStateId: Any?) {
+    // Compute absolute deadline BEFORE waiting on OS or PID locks.
+    let deadlineMs = nowMs() + timeoutSec * 1000.0
+    do {
+        return try withOsInputLock(deadlineMs: deadlineMs, cancelCheck: cancelCheck) {
+            let lockPids: [pid_t]
+            if let sid = stateId, let pid = gStateStore.peekPid(for: sid) {
+                lockPids = [pid]
+            } else if dryRun && stateId == nil {
+                // Skip external app lookups and PID locking for unbound dry-runs (OS lock still guards queueing).
+                lockPids = []
+            } else if case .pointer(let points) = target {
+                var found = windowOwnerPidsAtPoints(points)
+                if found.isEmpty {
+                    let fp = currentFocusedPid()
+                    if fp > 0 { found.append(fp) }
+                }
+                lockPids = found
+            } else {
+                let fp = currentFocusedPid()
+                lockPids = fp > 0 ? [fp] : []
+            }
+
+            func executeInner() throws -> (cleanup: CleanupReport, events: [String], successorStateId: Any?) {
+                let validated: AxStateRecord? = try stateId.map {
+                    try validateStateBound($0, target: target, isDaemon: isDaemon)
+                }
+                let epochPids: [pid_t]
+                if let rec = validated {
+                    epochPids = [rec.pid]
+                } else {
+                    epochPids = lockPids
+                }
+                let sink: InputEventSink = dryRun ? RecordingDryRunSink() : QuartzEventSink()
+                let session = PhysicalInputSession(
+                    sink: sink,
+                    deadlineMs: deadlineMs,
+                    dryRun: dryRun,
+                    cancelCheck: cancelCheck,
+                    onFirstMutation: {
+                        var primaryEpoch: UInt64? = nil
+                        for pid in epochPids where pid > 0 {
+                            let ep = gStateStore.bumpEpoch(for: pid)
+                            if primaryEpoch == nil || pid == validated?.pid {
+                                primaryEpoch = ep
+                            }
+                        }
+                        return primaryEpoch
+                    }
+                )
+                gState.beginPhysicalInput()
+                defer { gState.endPhysicalInput() }
+                do {
+                    try body(session)
+                    let report = session.cleanup(reason: "normal")
+                    var nextStateId: Any? = nil
+                    if !dryRun, let rec = validated, let ep = session.mutatedEpoch {
+                        nextStateId = captureSuccessorStateId(
+                            from: rec,
+                            expectedEpoch: ep,
+                            expectFocusedPid: expectFocusOnSuccess ? rec.pid : nil,
+                            waitForSettle: true
+                        )
+                    }
+                    return (report, session.recordedEvents, nextStateId)
+                } catch let abort as InputAbortError {
+                    let report = session.cleanup(reason: abort.reason)
+                    var extra: [String: Any] = ["cleanup": report.toDict()]
+                    if dryRun { extra["events"] = session.recordedEvents }
+                    try fail(abort.message, code: abort.exitCode, errorCode: abort.errorCode, extra: extra)
+                } catch let ret as AxReturn {
+                    let report = session.cleanup(reason: "error")
+                    if report.unwoundCount > 0 {
+                        var extra: [String: Any] = ["cleanup": report.toDict()]
+                        if dryRun { extra["events"] = session.recordedEvents }
+                        try fail("Physical input failed; held inputs released", code: ret.code, errorCode: "input_error", extra: extra)
+                    }
+                    throw ret
+                } catch {
+                    let report = session.cleanup(reason: "error")
+                    var extra: [String: Any] = ["cleanup": report.toDict()]
+                    if dryRun { extra["events"] = session.recordedEvents }
+                    try fail("Physical input error: \(error.localizedDescription)", code: 3, errorCode: "input_error", extra: extra)
+                }
+            }
+
+            if !lockPids.isEmpty {
+                return try gStateStore.withPidMutationLocks(lockPids, deadlineMs: deadlineMs, cancelCheck: cancelCheck) {
+                    try executeInner()
+                }
+            }
+            return try executeInner()
+        }
+    } catch let abort as InputAbortError {
+        let emptyReport = CleanupReport(reason: abort.reason, releasedMouseButtons: [], releasedKeys: [], releasedModifiers: [], unwoundOrder: [])
+        try fail(abort.message, code: abort.exitCode, errorCode: abort.errorCode, extra: ["cleanup": emptyReport.toDict()])
+    }
+}
+
+func isPeerDisconnected(_ fd: Int32) -> Bool {
+    guard fd >= 0 else { return false }
+    var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+    let rc = poll(&pfd, 1, 0)
+    if rc <= 0 { return false }
+    if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+        return true
+    }
+    if (pfd.revents & Int16(POLLIN)) != 0 {
+        var b: UInt8 = 0
+        let n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT)
+        if n == 0 { return true }
+        if n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR { return true }
+    }
+    return false
+}
+
+// --- Thread-safe Daemon Lifecycle State ---
+
+final class DaemonState: @unchecked Sendable {
+    let lock = NSLock()
+    var shouldExit = false
+    var oneshotSignalReason: String? = nil
+    var requests = 0
+    var inFlight = 0
+    var startedAt = ProcessInfo.processInfo.systemUptime
+    var lastActivity = ProcessInfo.processInfo.systemUptime
+    var socketPath = ""
+    var versionStamp = ""
+    var stopWriteFd: Int32 = -1
+    var inputCleanupCount = 0
+    var activePhysicalInputs = 0
+    var lastCleanupSummary: [String: Any]? = nil
+
+    func signalStop() {
+        lock.lock()
+        shouldExit = true
+        let wfd = stopWriteFd
+        lock.unlock()
+        if wfd >= 0 {
+            var b: UInt8 = 1
+            _ = Darwin.write(wfd, &b, 1)
+        }
+    }
+
+    func markOneshotSignal(_ reason: String) -> Int {
+        lock.lock()
+        oneshotSignalReason = reason
+        let active = activePhysicalInputs
+        lock.unlock()
+        return active
+    }
+
+    func beginPhysicalInput() {
+        lock.lock()
+        activePhysicalInputs += 1
+        lock.unlock()
+    }
+
+    func endPhysicalInput() {
+        lock.lock()
+        activePhysicalInputs = max(0, activePhysicalInputs - 1)
+        lock.unlock()
+    }
+
+    func recordCleanup(_ report: CleanupReport, dryRun: Bool) {
+        lock.lock()
+        inputCleanupCount += 1
+        var summary = report.toDict()
+        summary["dryRun"] = dryRun
+        lastCleanupSummary = summary
+        lock.unlock()
+    }
+}
+
+let gState = DaemonState()
+
+func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxReturn {
+    guard let cmd = args.first, cmd != "help" else {
+        return AxReturn(code: 0, stdout: usage() + "\n", stderr: "")
+    }
+    for a in args {
+        if a == "--" { break }
+        if a == "-h" || a == "--help" {
+            return AxReturn(code: 0, stdout: usage() + "\n", stderr: "")
+        }
+    }
+    if cmd == "--version" || cmd == "-v" || cmd == "version" {
+        if args.count > 1 {
+            return AxReturn(code: 1, stdout: "", stderr: jsonString(["ok": false, "error": "Unknown argument: \(args[1])"], pretty: false) + "\n")
+        }
+        return AxReturn(code: 0, stdout: jsonString(["ok": true, "tool": "mac-ax-ctl", "version": MAC_USE_VERSION, "backend": "swift-ax"], pretty: true) + "\n", stderr: "")
+    }
+    if cmd == "daemon" {
+        if args.count > 2 {
+            return AxReturn(code: 1, stdout: "", stderr: jsonString(["ok": false, "error": "Unknown flag or extra argument for daemon: \(args[2])"], pretty: false) + "\n")
+        }
+        let action = args.count >= 2 ? args[1] : "status"
+        if action == "status" {
+            gState.lock.lock()
+            let reqs = gState.requests
+            let now = ProcessInfo.processInfo.systemUptime
+            let idle = now - gState.lastActivity
+            let up = now - gState.startedAt
+            let ver = gState.versionStamp
+            let sock = gState.socketPath
+            let cleanups = gState.inputCleanupCount
+            let lastCleanup = gState.lastCleanupSummary
+            gState.lock.unlock()
+            var obj: [String: Any] = [
+                "ok": true,
+                "running": isDaemon,
+                "pid": Int(getpid()),
+                "backend": "swift-ax-daemon",
+                "requests": reqs,
+                "uptimeSec": Int(up.rounded()),
+                "idleSec": Int(idle.rounded()),
+                "version": ver,
+                "socket": sock,
+                "states": gStateStore.count(),
+                "inputCleanups": cleanups
+            ]
+            if let lc = lastCleanup {
+                obj["lastCleanup"] = lc
+            }
+            return AxReturn(code: 0, stdout: jsonString(obj, pretty: true) + "\n", stderr: "")
+        }
+        if action == "stop" {
+            gState.signalStop()
+            return AxReturn(code: 0, stdout: jsonString(["ok": true, "stopped": true], pretty: true) + "\n", stderr: "")
+        }
+        return AxReturn(code: 1, stdout: "", stderr: jsonString(["ok": false, "error": "Usage: mac-ax-ctl daemon <status|stop|restart>"], pretty: false) + "\n")
+    }
+    do {
+        switch cmd {
+        case "doctor":
+            if args.count > 1 {
+                try fail("Unknown flag '\(args[1])' for doctor", code: 1)
+            }
+            try printJSON([
+                "ok": true,
+                "trusted": AXIsProcessTrusted(),
+                "backend": "swift-ax"
+            ])
+
+        case "apps":
+            if args.count > 1 {
+                try fail("Unknown flag '\(args[1])' for apps", code: 1)
+            }
+            try requireTrust()
+            let frontPid = currentFocusedPid()
+            let apps = liveRunningApplications().filter { $0.activationPolicy == .regular }
+            final class AppResultsBox: @unchecked Sendable {
+                let lock = NSLock()
+                var items: [[String: Any]?]
+                init(count: Int) { self.items = Array(repeating: nil, count: count) }
+                func set(_ idx: Int, _ val: [String: Any]) {
+                    lock.lock(); items[idx] = val; lock.unlock()
+                }
+            }
+            let box = AppResultsBox(count: apps.count)
+            DispatchQueue.concurrentPerform(iterations: apps.count) { idx in
+                let app = apps[idx]
+                let name = app.localizedName ?? app.bundleIdentifier ?? "Unknown"
+                let pid = app.processIdentifier
+                let axApp = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(axApp, 0.4)
+                var titles: [String] = []
+                if let wins = fetchSingleAttribute(axApp, kAXWindowsAttribute) as? [AXUIElement] {
+                    for win in wins {
+                        guard let attrs = fetchAttributesCF(win, winTitleSubroleCFArray, count: 2) else { continue }
+                        let title = stringValue(of: attrs[0])
+                        let subrole = stringValue(of: attrs[1])
+                        if subrole == "AXDesktop" || (title.isEmpty && subrole != "AXStandardWindow") { continue }
+                        titles.append(title)
+                    }
+                }
+                let entry: [String: Any] = [
+                    "name": name,
+                    "pid": Int(pid),
+                    "frontmost": pid == frontPid,
+                    "windows": titles
+                ]
+                box.set(idx, entry)
+            }
+            try printJSON(box.items.compactMap { $0 })
+
+        case "inspect":
+            guard args.count >= 2 else {
+                try fail("Usage: mac-ax-ctl inspect <AppName|pid:N> [--all-panes] [--limit 80] [--max-nodes 4000] [--window <substr>] [--all-roles] [--all-rows] [--enable-ax] [--compact] [--diff] [--state-ttl 60]")
+            }
+            let appSpec = args[1]
+            if appSpec.hasPrefix("-") {
+                try fail("Unknown flag '\(appSpec)' for inspect", code: 1)
+            }
+            var options = InspectOptions()
+            var windowFilter: String? = nil
+            var i = 2
+            while i < args.count {
+                switch args[i] {
+                case "--all-panes": options.allPanes = true
+                case "--all-roles": options.allRoles = true
+                case "--all-rows": options.allRows = true
+                case "--enable-ax": options.enableAx = true
+                case "--compact": options.compact = true
+                case "--diff": options.diff = true
+                case "--limit":
+                    i += 1
+                    guard i < args.count, let v = Int(args[i]), v > 0 else {
+                        try fail("Invalid value for --limit", code: 1)
+                    }
+                    options.limit = v
+                case "--max-nodes":
+                    i += 1
+                    guard i < args.count, let v = Int(args[i]), v > 0 else {
+                        try fail("Invalid value for --max-nodes", code: 1)
+                    }
+                    options.maxNodes = v
+                case "--window":
+                    i += 1
+                    guard i < args.count else {
+                        try fail("Missing value for --window", code: 1)
+                    }
+                    windowFilter = args[i]
+                case "--state-ttl":
+                    i += 1
+                    guard i < args.count else {
+                        try fail("Missing value for --state-ttl", code: 1)
+                    }
+                    options.stateTtlSec = try parseStateTtlSec(args[i])
+                default:
+                    try fail("Unknown flag '\(args[i])' for inspect", code: 1)
+                }
+                i += 1
+            }
+            try requireTrust()
+            let obs = try observeWindow(resolved: try resolveApp(appSpec), windowFilter: windowFilter, options: options, isDaemon: isDaemon)
+            if let text = obs.compactText {
+                throw AxReturn(code: 0, stdout: text, stderr: "")
+            }
+            try printJSON(obs.dict)
+
+        case "click":
+            guard args.count >= 2 else {
+                try fail("Usage: mac-ax-ctl click <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--strict] [--visible] [--no-activate] [--inspect] [--state-id <id>]")
+            }
+            let appSpec = args[1]
+            if appSpec.hasPrefix("-") {
+                try fail("Unknown flag '\(appSpec)' for click", code: 1)
+            }
+            var pattern: String? = nil
+            var idFilter: String? = nil
+            var roleFilter: String? = nil
+            var windowFilter: String? = nil
+            var stateId: String? = nil
+            var allPanes = false
+            var strict = false
+            var visibleOnly = false
+            var noActivate = false
+            var inspectAfter = false
+            var compactInspect = false
+            var maxNodes = 4000
+            var stopFlags = false
+            var i = 2
+            while i < args.count {
+                if !stopFlags && args[i] == "--" { stopFlags = true; i += 1; continue }
+                if !stopFlags {
+                    switch args[i] {
+                    case "--all-panes": allPanes = true; i += 1; continue
+                    case "--strict": strict = true; i += 1; continue
+                    case "--visible": visibleOnly = true; i += 1; continue
+                    case "--no-activate": noActivate = true; i += 1; continue
+                    case "--inspect": inspectAfter = true; i += 1; continue
+                    case "--compact": compactInspect = true; i += 1; continue
+                    case "--id":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --id", code: 1) }
+                        idFilter = args[i]; i += 1; continue
+                    case "--role":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --role", code: 1) }
+                        roleFilter = args[i]; i += 1; continue
+                    case "--window":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --window", code: 1) }
+                        windowFilter = args[i]; i += 1; continue
+                    case "--state-id":
+                        i += 1
+                        guard i < args.count, !args[i].isEmpty else {
+                            try fail("Missing value for --state-id", code: 1)
+                        }
+                        stateId = args[i]; i += 1; continue
+                    case "--max-nodes":
+                        i += 1
+                        guard i < args.count, let v = Int(args[i]), v > 0 else { try fail("Invalid value for --max-nodes", code: 1) }
+                        maxNodes = v; i += 1; continue
+                    default:
+                        if args[i].hasPrefix("-") {
+                            try fail("Unknown flag '\(args[i])' for click", code: 1)
+                        }
+                    }
+                }
+                if pattern == nil {
+                    pattern = args[i]
+                } else {
+                    try fail("Unexpected extra argument '\(args[i])' for click", code: 1)
+                }
+                i += 1
+            }
+            if pattern == nil && idFilter == nil {
+                try fail("Usage: mac-ax-ctl click <AppName|pid:N> <regex> (or pass --id <axId>)")
+            }
+            try requireTrust()
+
+            let t0 = nowMs()
+            let resolved = try resolveApp(appSpec)
+            let axApp = AXUIElementCreateApplication(resolved.pid)
+            AXUIElementSetMessagingTimeout(axApp, 1.0)
+            let appName = resolved.name
+            let checkAmbiguity = strict || idFilter != nil
+            let matcher = try makeMatcher(pattern: pattern, idFilter: idFilter, roleFilter: roleFilter)
+            let allRoles = (idFilter != nil || roleFilter != nil)
+
+            // Set when the clicked window is not the app's front one. A click in the front window may open a dialog,
+            // which is then the new front window and what the caller needs to see.
+            var backgroundWindow: AXUIElement? = nil
+            func performClick(validated: AxStateRecord?) throws -> (ControlInfo, Bool, Int, UInt64) {
+                let win: AXUIElement
+                if let rec = validated {
+                    win = rec.window
+                } else {
+                    (win, _) = try pickWindow(appElement: axApp, appName: appName, windowFilter: windowFilter)
+                }
+                if inspectAfter && (validated != nil || windowFilter != nil) {
+                    let (front, _) = try pickWindow(appElement: axApp, appName: appName, windowFilter: nil)
+                    if !CFEqual(front, win) { backgroundWindow = win }
+                }
+                let res = scanWindow(
+                    window: win,
+                    allPanes: allPanes,
+                    maxNodes: maxNodes,
+                    limit: checkAmbiguity ? 2 : 1,
+                    allRoles: allRoles,
+                    pruneAbove: visibleOnly ? 0 : nil,
+                    filter: matcher
+                )
+                if res.controls.isEmpty {
+                    let targetDesc = idFilter.map { "id=\($0)" } ?? "/\(pattern ?? "")/"
+                    try fail("No interactive Accessibility control matched \(targetDesc) in \(appName)", code: 3)
+                }
+                if checkAmbiguity && res.controls.count > 1 {
+                    try fail("Ambiguous target: multiple controls matched in \(appName)", code: 4)
+                }
+                if checkAmbiguity && (res.truncated || res.readErrors > 0) {
+                    try fail("Scan incomplete (truncated=\(res.truncated), readErrors=\(res.readErrors)); cannot guarantee unique match", code: 4)
+                }
+                let target = res.controls[0]
+                let tClick = nowMs()
+                let pressErr = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
+                let clickMs = Int((nowMs() - tClick).rounded())
+                // Bump epoch on every AXPress dispatch even if AX returns an error (app may still have acted).
+                let mutatedEpoch = gStateStore.bumpEpoch(for: resolved.pid)
+                if pressErr != .success {
+                    try fail("AXPress failed with AXError \(pressErr.rawValue) on \(target.role) '\(target.haystack)'", code: 3)
+                }
+                return (target, res.truncated, clickMs, mutatedEpoch)
+            }
+
+            let target: ControlInfo
+            let scanTruncated: Bool
+            let clickMs: Int
+            let validatedRec: AxStateRecord?
+            let mutatedEpoch: UInt64
+            if !noActivate {
+                (target, scanTruncated, clickMs, validatedRec, mutatedEpoch) = try withOsInputLock {
+                    return try gStateStore.withPidMutationLock(resolved.pid) {
+                        let rec = try stateId.map {
+                            try validateStateBound($0, target: .semantic(expectedPid: resolved.pid, windowFilter: windowFilter), isDaemon: isDaemon)
+                        }
+                        _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                        _ = resolved.runningApp?.activate(options: [])
+                        let (t, tr, cm, ep) = try performClick(validated: rec)
+                        return (t, tr, cm, rec, ep)
+                    }
+                }
+            } else {
+                (target, scanTruncated, clickMs, validatedRec, mutatedEpoch) = try gStateStore.withPidMutationLock(resolved.pid) {
+                    let rec = try stateId.map {
+                        try validateStateBound($0, target: .semantic(expectedPid: resolved.pid, windowFilter: windowFilter), isDaemon: isDaemon)
+                    }
+                    let (t, tr, cm, ep) = try performClick(validated: rec)
+                    return (t, tr, cm, rec, ep)
+                }
+            }
+            let before = target.val
+            let statefulValueRoles: Set<String> = [
+                "AXCheckBox", "AXRadioButton", "AXSwitch", "AXToggle",
+                "AXDisclosureTriangle", "AXPopUpButton", "AXSlider", "AXIncrementor", "AXTab"
+            ]
+            var afterVal: String? = nil
+            if statefulValueRoles.contains(target.role) || !before.isEmpty {
+                let waitStart = nowMs()
+                while nowMs() - waitStart < 150.0 {
+                    if let raw = fetchSingleAttribute(target.element, kAXValueAttribute) {
+                        let v = stringValue(of: raw)
+                        afterVal = v.count > 120 ? String(v.prefix(120)) : v
+                        if afterVal != before { break }
+                    } else {
+                        afterVal = nil
+                        break
+                    }
+                    usleep(15_000)
+                }
+            } else if let raw = fetchSingleAttribute(target.element, kAXValueAttribute) {
+                let v = stringValue(of: raw)
+                afterVal = v.count > 120 ? String(v.prefix(120)) : v
+            }
+
+            var out: [String: Any] = [
+                "ok": true,
+                "app": appName,
+                "pid": Int(resolved.pid),
+                "matched": target.haystack,
+                "role": target.role,
+                "id": target.id,
+                "before": before,
+                "after": afterVal as Any,
+                "truncated": scanTruncated,
+                "clickMs": clickMs
+            ]
+            if let rec = validatedRec {
+                let expectFocus: pid_t? = (!noActivate && resolved.runningApp?.activationPolicy == .regular) ? resolved.pid : nil
+                out["stateId"] = captureSuccessorStateId(from: rec, expectedEpoch: mutatedEpoch, expectFocusedPid: expectFocus, waitForSettle: !noActivate)
+            }
+            if inspectAfter {
+                // The press already happened, so a failed observation (e.g. the window closed) must not fail the click.
+                var options = InspectOptions()
+                options.allPanes = allPanes
+                options.compact = compactInspect
+                do {
+                    let obs = try observeWindow(resolved: resolved, window: backgroundWindow, windowFilter: nil, options: options, isDaemon: isDaemon, settleMs: 600)
+                    out["observation"] = obs.compactText ?? obs.dict
+                } catch let e as AxReturn {
+                    out["observation"] = NSNull()
+                    let payload = try? JSONSerialization.jsonObject(with: Data(e.stderr.utf8)) as? [String: Any]
+                    out["observationError"] = payload?["error"] as? String ?? e.stderr
+                }
+            }
+            out["totalMs"] = Int((nowMs() - t0).rounded())
+            try printJSON(out)
+
+        case "get":
+            guard args.count >= 2 else {
+                try fail("Usage: mac-ax-ctl get <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--field AXValue|AXTitle|AXDescription|AXEnabled] [--all-panes] [--window <substr>] [--strict] [--visible]")
+            }
+            let appSpec = args[1]
+            if appSpec.hasPrefix("-") {
+                try fail("Unknown flag '\(appSpec)' for get", code: 1)
+            }
+            var pattern: String? = nil
+            var idFilter: String? = nil
+            var roleFilter: String? = nil
+            var windowFilter: String? = nil
+            var field = "AXValue"
+            var allPanes = false
+            var strict = false
+            var visibleOnly = false
+            var maxNodes = 4000
+            var stopFlags = false
+            var i = 2
+            while i < args.count {
+                if !stopFlags && args[i] == "--" { stopFlags = true; i += 1; continue }
+                if !stopFlags {
+                    switch args[i] {
+                    case "--all-panes": allPanes = true; i += 1; continue
+                    case "--strict": strict = true; i += 1; continue
+                    case "--visible": visibleOnly = true; i += 1; continue
+                    case "--id":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --id", code: 1) }
+                        idFilter = args[i]; i += 1; continue
+                    case "--role":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --role", code: 1) }
+                        roleFilter = args[i]; i += 1; continue
+                    case "--field":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --field", code: 1) }
+                        field = args[i]; i += 1; continue
+                    case "--window":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --window", code: 1) }
+                        windowFilter = args[i]; i += 1; continue
+                    case "--max-nodes":
+                        i += 1
+                        guard i < args.count, let v = Int(args[i]), v > 0 else { try fail("Invalid value for --max-nodes", code: 1) }
+                        maxNodes = v; i += 1; continue
+                    default:
+                        if args[i].hasPrefix("-") {
+                            try fail("Unknown flag '\(args[i])' for get", code: 1)
+                        }
+                    }
+                }
+                if pattern == nil {
+                    pattern = args[i]
+                } else {
+                    try fail("Unexpected extra argument '\(args[i])' for get", code: 1)
+                }
+                i += 1
+            }
+            if pattern == nil && idFilter == nil && roleFilter == nil {
+                try fail("Usage: mac-ax-ctl get <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>]")
+            }
+            let allowedFields = Set(["AXValue", "AXTitle", "AXDescription", "AXEnabled", "AXRole", "AXSubrole", "AXIdentifier"])
+            guard allowedFields.contains(field) else {
+                try fail("Unsupported --field '\(field)'. Allowed: \(allowedFields.sorted().joined(separator: ", "))")
+            }
+            try requireTrust()
+
+            let t0 = nowMs()
+            let resolved = try resolveApp(appSpec)
+            let axApp = AXUIElementCreateApplication(resolved.pid)
+            AXUIElementSetMessagingTimeout(axApp, 1.0)
+            let appName = resolved.name
+            let (win, _) = try pickWindow(appElement: axApp, appName: appName, windowFilter: windowFilter)
+
+            let checkAmbiguity = strict || idFilter != nil
+            let matcher = try makeMatcher(pattern: pattern, idFilter: idFilter, roleFilter: roleFilter)
+            let res = scanWindow(
+                window: win,
+                allPanes: allPanes,
+                maxNodes: maxNodes,
+                limit: checkAmbiguity ? 2 : 1,
+                allRoles: true,
+                pruneAbove: visibleOnly ? 0 : nil,
+                filter: matcher
+            )
+            if res.controls.isEmpty {
+                try fail("No Accessibility element matched in \(appName)", code: 3)
+            }
+            if checkAmbiguity && res.controls.count > 1 {
+                try fail("Ambiguous target: multiple elements matched in \(appName)", code: 4)
+            }
+            if checkAmbiguity && (res.truncated || res.readErrors > 0) {
+                try fail("Scan incomplete (truncated=\(res.truncated), readErrors=\(res.readErrors)); cannot guarantee unique match", code: 4)
+            }
+            let target = res.controls[0]
+            let (rawValue, axErr) = fetchSingleAttributeChecked(target.element, field)
+            if axErr != .success && axErr != .noValue {
+                try fail("Failed to read \(field) (AXError \(axErr.rawValue))", code: 3)
+            }
+            try printJSON([
+                "ok": true,
+                "app": appName,
+                "pid": Int(resolved.pid),
+                "field": field,
+                "value": stringValue(of: rawValue),
+                "role": target.role,
+                "id": target.id,
+                "matched": target.haystack,
+                "truncated": res.truncated,
+                "ms": Int((nowMs() - t0).rounded())
+            ])
+
+        case "set":
+            guard args.count >= 3 else {
+                try fail("Usage: mac-ax-ctl set <AppName|pid:N> [<regex>] <value> [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--visible] [--no-verify] [--state-id <id>]")
+            }
+            let appSpec = args[1]
+            if appSpec.hasPrefix("-") {
+                try fail("Unknown flag '\(appSpec)' for set", code: 1)
+            }
+            var positionals: [String] = []
+            var idFilter: String? = nil
+            var roleFilter: String? = nil
+            var windowFilter: String? = nil
+            var stateId: String? = nil
+            var allPanes = false
+            var verify = true
+            var visibleOnly = false
+            var maxNodes = 4000
+            var stopFlags = false
+            var i = 2
+            while i < args.count {
+                if !stopFlags && args[i] == "--" { stopFlags = true; i += 1; continue }
+                if !stopFlags {
+                    switch args[i] {
+                    case "--all-panes": allPanes = true; i += 1; continue
+                    case "--no-verify": verify = false; i += 1; continue
+                    case "--visible": visibleOnly = true; i += 1; continue
+                    case "--id":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --id", code: 1) }
+                        idFilter = args[i]; i += 1; continue
+                    case "--role":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --role", code: 1) }
+                        roleFilter = args[i]; i += 1; continue
+                    case "--window":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --window", code: 1) }
+                        windowFilter = args[i]; i += 1; continue
+                    case "--state-id":
+                        i += 1
+                        guard i < args.count, !args[i].isEmpty else {
+                            try fail("Missing value for --state-id", code: 1)
+                        }
+                        stateId = args[i]; i += 1; continue
+                    case "--max-nodes":
+                        i += 1
+                        guard i < args.count, let v = Int(args[i]), v > 0 else { try fail("Invalid value for --max-nodes", code: 1) }
+                        maxNodes = v; i += 1; continue
+                    default:
+                        if args[i].hasPrefix("-") && args[i] != "-" && Double(args[i]) == nil {
+                            try fail("Unknown flag '\(args[i])' for set", code: 1)
+                        }
+                    }
+                }
+                positionals.append(args[i])
+                i += 1
+            }
+            var pattern: String? = nil
+            var newValue: String = ""
+            if idFilter != nil || roleFilter != nil {
+                if positionals.count == 1 {
+                    newValue = positionals[0]
+                } else if positionals.count == 2 {
+                    pattern = positionals[0]
+                    newValue = positionals[1]
+                } else {
+                    try fail("Usage: mac-ax-ctl set <AppName|pid:N> [<regex>] <value> --id <axId> (use -- before values starting with --)")
+                }
+            } else {
+                guard positionals.count == 2 else {
+                    try fail("Usage: mac-ax-ctl set <AppName|pid:N> <regex> <value> (or pass --id <axId> <value>)")
+                }
+                pattern = positionals[0]
+                newValue = positionals[1]
+            }
+            try requireTrust()
+
+            let t0 = nowMs()
+            let resolved = try resolveApp(appSpec)
+            let axApp = AXUIElementCreateApplication(resolved.pid)
+            AXUIElementSetMessagingTimeout(axApp, 1.0)
+            let appName = resolved.name
+            let matcher = try makeMatcher(pattern: pattern, idFilter: idFilter, roleFilter: roleFilter)
+
+            let (target, verified, readBack, successorStateId) = try gStateStore.withPidMutationLock(resolved.pid) { () throws -> (ControlInfo, Bool, String, Any?) in
+                let rec = try stateId.map {
+                    try validateStateBound($0, target: .semantic(expectedPid: resolved.pid, windowFilter: windowFilter), isDaemon: isDaemon)
+                }
+                let win: AXUIElement
+                if let r = rec {
+                    win = r.window
+                } else {
+                    (win, _) = try pickWindow(appElement: axApp, appName: appName, windowFilter: windowFilter)
+                }
+
+                let res = scanWindow(window: win, allPanes: allPanes, maxNodes: maxNodes, limit: 2, allRoles: true, pruneAbove: visibleOnly ? 0 : nil, filter: matcher)
+                if res.controls.isEmpty {
+                    try fail("No Accessibility element matched in \(appName)", code: 3)
+                }
+                if (idFilter != nil) && res.controls.count > 1 {
+                    try fail("Ambiguous target: multiple elements matched in \(appName)", code: 4)
+                }
+                if (idFilter != nil) && (res.truncated || res.readErrors > 0) {
+                    try fail("Scan incomplete (truncated=\(res.truncated), readErrors=\(res.readErrors)); cannot guarantee unique --id match", code: 4)
+                }
+                let target = res.controls[0]
+                let setErr = AXUIElementSetAttributeValue(target.element, kAXValueAttribute as CFString, newValue as CFString)
+                // Bump epoch on every AXSet dispatch even if AX returns an error.
+                let mutatedEpoch = gStateStore.bumpEpoch(for: resolved.pid)
+                if setErr != .success {
+                    try fail("AXSet AXValue failed with AXError \(setErr.rawValue)", code: 3)
+                }
+
+                var verified = false
+                var readBack = newValue
+                if verify {
+                    let waitStart = nowMs()
+                    while nowMs() - waitStart < 300.0 {
+                        let (raw, rErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
+                        if rErr == .success {
+                            readBack = stringValue(of: raw)
+                            if readBack == newValue {
+                                verified = true
+                                break
+                            }
+                        }
+                        usleep(25_000)
+                    }
+                    if !verified {
+                        try fail("AXSet verification mismatch: expected '\(newValue)', read '\(readBack)'", code: 3)
+                    }
+                }
+                let nextId: Any? = rec.map { captureSuccessorStateId(from: $0, expectedEpoch: mutatedEpoch) }
+                return (target, verified, readBack, nextId)
+            }
+
+            var out: [String: Any] = [
+                "ok": true,
+                "app": appName,
+                "pid": Int(resolved.pid),
+                "role": target.role,
+                "id": target.id,
+                "matched": target.haystack,
+                "value": readBack,
+                "verified": verified,
+                "ms": Int((nowMs() - t0).rounded())
+            ]
+            if let nextId = successorStateId {
+                out["stateId"] = nextId
+            }
+            try printJSON(out)
+
+        case "tile":
+            guard args.count >= 3 else {
+                try fail("Usage: mac-ax-ctl tile <LeftApp> <RightApp>")
+            }
+            for a in args.dropFirst() {
+                if a.hasPrefix("-") {
+                    try fail("Unknown flag '\(a)' for tile", code: 1)
+                }
+            }
+            guard args.count == 3 else {
+                try fail("Unexpected extra argument '\(args[3])' for tile", code: 1)
+            }
+            try requireTrust()
+            let leftSpec = args[1]
+            let rightSpec = args[2]
+            let t0 = nowMs()
+            guard let screen = NSScreen.main else {
+                try fail("No main screen available", code: 2)
+            }
+            let visible = screen.visibleFrame
+            let fullH = screen.frame.size.height
+            let x0 = Int(visible.origin.x.rounded())
+            let y0 = Int((fullH - visible.origin.y - visible.size.height).rounded())
+            let w = Int(visible.size.width.rounded())
+            let h = Int(visible.size.height.rounded())
+            let half = w / 2
+
+            func place(_ spec: String, x: Int, y: Int, width: Int, height: Int) throws -> [String: Any] {
+                let resolved = try resolveApp(spec)
+                return try withOsInputLock {
+                    return try gStateStore.withPidMutationLock(resolved.pid) {
+                        let axApp = AXUIElementCreateApplication(resolved.pid)
+                        AXUIElementSetMessagingTimeout(axApp, 1.0)
+                        _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                        _ = resolved.runningApp?.activate(options: [])
+                        let appName = resolved.name
+                        let (win, title) = try pickWindow(appElement: axApp, appName: appName, windowFilter: nil)
+                        var pt = CGPoint(x: x, y: y)
+                        var sz = CGSize(width: width, height: height)
+                        guard let posVal = AXValueCreate(.cgPoint, &pt),
+                              let sizeVal = AXValueCreate(.cgSize, &sz) else {
+                            try fail("Failed to create AXValue for tile bounds in \(appName)", code: 3)
+                        }
+                        let posErr = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
+                        gStateStore.bumpEpoch(for: resolved.pid)
+                        if posErr != .success {
+                            try fail("Failed to set AXPosition on \(appName) (AXError \(posErr.rawValue))", code: 3)
+                        }
+                        let sizeErr = AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sizeVal)
+                        if sizeErr != .success {
+                            try fail("Failed to set AXSize on \(appName) (AXError \(sizeErr.rawValue))", code: 3)
+                        }
+                        // M7: Require verified read-back of both AXPosition and AXSize (never return requested bounds on read failure!)
+                        var actualPt = CGPoint.zero
+                        var actualSz = CGSize.zero
+                        let (rp, rpErr) = fetchSingleAttributeChecked(win, kAXPositionAttribute)
+                        guard rpErr == .success, let rpVal = rp, CFGetTypeID(rpVal as AnyObject) == AXValueGetTypeID(),
+                              AXValueGetValue(rpVal as! AXValue, .cgPoint, &actualPt) else {
+                            try fail("Failed to read back AXPosition after tile on \(appName) (AXError \(rpErr.rawValue))", code: 3)
+                        }
+                        let (rs, rsErr) = fetchSingleAttributeChecked(win, kAXSizeAttribute)
+                        guard rsErr == .success, let rsVal = rs, CFGetTypeID(rsVal as AnyObject) == AXValueGetTypeID(),
+                              AXValueGetValue(rsVal as! AXValue, .cgSize, &actualSz) else {
+                            try fail("Failed to read back AXSize after tile on \(appName) (AXError \(rsErr.rawValue))", code: 3)
+                        }
+                        return [
+                            "app": appName,
+                            "window": title,
+                            "requestedBounds": [x, y, width, height],
+                            "bounds": [Int(actualPt.x.rounded()), Int(actualPt.y.rounded()), Int(actualSz.width.rounded()), Int(actualSz.height.rounded())]
+                        ]
+                    }
+                }
+            }
+
+            let left = try place(leftSpec, x: x0, y: y0, width: half, height: h)
+            let right = try place(rightSpec, x: x0 + half, y: y0, width: w - half, height: h)
+            try printJSON([
+                "ok": true,
+                "ms": Int((nowMs() - t0).rounded()),
+                "left": left,
+                "right": right
+            ])
+
+        case "move-xy":
+            var positionals: [String] = []
+            var modifiers: [ModifierKey] = []
+            var timeoutSec = 30.0
+            var stateId: String? = nil
+            var dryRun = false
+            var i = 1
+            while i < args.count {
+                switch args[i] {
+                case "--modifiers":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --modifiers", code: 1) }
+                    modifiers = try parseModifiersList(args[i])
+                case "--timeout":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --timeout", code: 1) }
+                    timeoutSec = try parseTimeoutSec(args[i])
+                case "--state-id":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --state-id", code: 1) }
+                    stateId = args[i]
+                case "--dry-run":
+                    dryRun = true
+                default:
+                    if args[i].hasPrefix("--") { try fail("Unknown flag '\(args[i])' for move-xy", code: 1) }
+                    positionals.append(args[i])
+                }
+                i += 1
+            }
+            guard positionals.count == 2, let x = Double(positionals[0]), let y = Double(positionals[1]),
+                  isValidCoord(x), isValidCoord(y) else {
+                try fail("Usage: mac-ax-ctl move-xy <x> <y> [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]")
+            }
+            try requireTrust()
+            let pt = CGPoint(x: x, y: y)
+            let cancelCheck = makeCancelCheck(isDaemon: isDaemon, clientFd: clientFd)
+            let res = try runPhysicalInput(
+                dryRun: dryRun,
+                timeoutSec: timeoutSec,
+                stateId: stateId,
+                target: .pointer(points: [pt]),
+                isDaemon: isDaemon,
+                cancelCheck: cancelCheck
+            ) { session in
+                for mod in modifiers { try session.modifierDown(mod) }
+                try session.mouseMove(to: pt)
+                for mod in modifiers.reversed() { session.modifierUp(mod) }
+            }
+            var out: [String: Any] = [
+                "ok": true,
+                "action": "move-xy",
+                "x": x,
+                "y": y,
+                "trusted": true,
+                "dryRun": dryRun,
+                "cleanup": res.cleanup.toDict()
+            ]
+            if !modifiers.isEmpty { out["modifiers"] = modifiers.map { $0.rawValue } }
+            if let nextId = res.successorStateId { out["stateId"] = nextId }
+            if dryRun { out["events"] = res.events }
+            try printJSON(out)
+
+        case "click-xy":
+            var positionals: [String] = []
+            var isDouble = false
+            var isRight = false
+            var modifiers: [ModifierKey] = []
+            var timeoutSec = 30.0
+            var stateId: String? = nil
+            var dryRun = false
+            var i = 1
+            while i < args.count {
+                switch args[i] {
+                case "--double": isDouble = true
+                case "--right": isRight = true
+                case "--dry-run": dryRun = true
+                case "--modifiers":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --modifiers", code: 1) }
+                    modifiers = try parseModifiersList(args[i])
+                case "--timeout":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --timeout", code: 1) }
+                    timeoutSec = try parseTimeoutSec(args[i])
+                case "--state-id":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --state-id", code: 1) }
+                    stateId = args[i]
+                default:
+                    if args[i].hasPrefix("--") { try fail("Unknown flag '\(args[i])' for click-xy", code: 1) }
+                    positionals.append(args[i])
+                }
+                i += 1
+            }
+            guard positionals.count == 2, let x = Double(positionals[0]), let y = Double(positionals[1]),
+                  isValidCoord(x), isValidCoord(y) else {
+                try fail("Usage: mac-ax-ctl click-xy <x> <y> [--double] [--right] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]")
+            }
+            try requireTrust()
+            let pt = CGPoint(x: x, y: y)
+            let cancelCheck = makeCancelCheck(isDaemon: isDaemon, clientFd: clientFd)
+            let res = try runPhysicalInput(
+                dryRun: dryRun,
+                timeoutSec: timeoutSec,
+                stateId: stateId,
+                target: .pointer(points: [pt]),
+                expectFocusOnSuccess: true,
+                isDaemon: isDaemon,
+                cancelCheck: cancelCheck
+            ) { session in
+                let btn: MouseButtonKind = isRight ? .right : .left
+                for mod in modifiers { try session.modifierDown(mod) }
+                try session.mouseMove(to: pt)
+                try session.sleepInterruptible(microseconds: 12_000)
+                let clicks = isDouble ? 2 : 1
+                for c in 1...clicks {
+                    try session.mouseDown(btn, at: pt, clickState: Int64(c))
+                    try session.sleepInterruptible(microseconds: 15_000)
+                    session.mouseUp(btn, at: pt, clickState: Int64(c))
+                    if c < clicks { try session.sleepInterruptible(microseconds: 25_000) }
+                }
+                for mod in modifiers.reversed() { session.modifierUp(mod) }
+            }
+            var out: [String: Any] = [
+                "ok": true,
+                "action": "click-xy",
+                "x": x,
+                "y": y,
+                "double": isDouble,
+                "right": isRight,
+                "trusted": true,
+                "dryRun": dryRun,
+                "cleanup": res.cleanup.toDict()
+            ]
+            if !modifiers.isEmpty { out["modifiers"] = modifiers.map { $0.rawValue } }
+            if let nextId = res.successorStateId { out["stateId"] = nextId }
+            if dryRun { out["events"] = res.events }
+            try printJSON(out)
+
+        case "drag-xy":
+            var positionals: [String] = []
+            var steps = 12
+            var modifiers: [ModifierKey] = []
+            var timeoutSec = 30.0
+            var stateId: String? = nil
+            var dryRun = false
+            var i = 1
+            while i < args.count {
+                switch args[i] {
+                case "--steps":
+                    i += 1
+                    guard i < args.count, let s = Int(args[i]) else { try fail("Invalid --steps value", code: 1) }
+                    steps = max(2, min(60, s))
+                case "--modifiers":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --modifiers", code: 1) }
+                    modifiers = try parseModifiersList(args[i])
+                case "--timeout":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --timeout", code: 1) }
+                    timeoutSec = try parseTimeoutSec(args[i])
+                case "--state-id":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --state-id", code: 1) }
+                    stateId = args[i]
+                case "--dry-run":
+                    dryRun = true
+                default:
+                    if args[i].hasPrefix("--") { try fail("Unknown flag '\(args[i])' for drag-xy", code: 1) }
+                    positionals.append(args[i])
+                }
+                i += 1
+            }
+            guard positionals.count == 4,
+                  let x1 = Double(positionals[0]), let y1 = Double(positionals[1]),
+                  let x2 = Double(positionals[2]), let y2 = Double(positionals[3]),
+                  isValidCoord(x1), isValidCoord(y1), isValidCoord(x2), isValidCoord(y2) else {
+                try fail("Usage: mac-ax-ctl drag-xy <x1> <y1> <x2> <y2> [--steps 12] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]")
+            }
+            try requireTrust()
+            let p1 = CGPoint(x: x1, y: y1)
+            let p2 = CGPoint(x: x2, y: y2)
+            let cancelCheck = makeCancelCheck(isDaemon: isDaemon, clientFd: clientFd)
+            let res = try runPhysicalInput(
+                dryRun: dryRun,
+                timeoutSec: timeoutSec,
+                stateId: stateId,
+                target: .pointer(points: [p1, p2]),
+                expectFocusOnSuccess: true,
+                isDaemon: isDaemon,
+                cancelCheck: cancelCheck
+            ) { session in
+                for mod in modifiers { try session.modifierDown(mod) }
+                try session.mouseMove(to: p1)
+                try session.sleepInterruptible(microseconds: 15_000)
+                try session.mouseDown(.left, at: p1, clickState: 1)
+                try session.sleepInterruptible(microseconds: 20_000)
+                for s in 1...steps {
+                    let frac = Double(s) / Double(steps)
+                    let cur = CGPoint(x: x1 + (x2 - x1) * frac, y: y1 + (y2 - y1) * frac)
+                    try session.mouseDrag(.left, to: cur)
+                    try session.sleepInterruptible(microseconds: 12_000)
+                }
+                session.mouseUp(.left, at: p2, clickState: 1)
+                for mod in modifiers.reversed() { session.modifierUp(mod) }
+            }
+            var out: [String: Any] = [
+                "ok": true,
+                "action": "drag-xy",
+                "from": [x1, y1],
+                "to": [x2, y2],
+                "steps": steps,
+                "trusted": true,
+                "dryRun": dryRun,
+                "cleanup": res.cleanup.toDict()
+            ]
+            if !modifiers.isEmpty { out["modifiers"] = modifiers.map { $0.rawValue } }
+            if let nextId = res.successorStateId { out["stateId"] = nextId }
+            if dryRun { out["events"] = res.events }
+            try printJSON(out)
+
+        case "type":
+            var text: String? = nil
+            var explicitTimeout: Double? = nil
+            var stateId: String? = nil
+            var dryRun = false
+            var i = 1
+            while i < args.count {
+                switch args[i] {
+                case "--timeout":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --timeout", code: 1) }
+                    explicitTimeout = try parseTimeoutSec(args[i])
+                case "--state-id":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --state-id", code: 1) }
+                    stateId = args[i]
+                case "--dry-run":
+                    dryRun = true
+                case "--":
+                    i += 1
+                    guard i < args.count, text == nil else {
+                        try fail("Usage: mac-ax-ctl type [--timeout <sec>] [--state-id <id>] [--dry-run] [--] <text>", code: 1)
+                    }
+                    text = args[i]
+                default:
+                    if text == nil && !args[i].hasPrefix("--") {
+                        text = args[i]
+                    } else if args[i].hasPrefix("--") {
+                        try fail("Unknown flag '\(args[i])' for type", code: 1)
+                    } else {
+                        try fail("Unexpected extra argument '\(args[i])' for type", code: 1)
+                    }
+                }
+                i += 1
+            }
+            guard let textVal = text else {
+                try fail("Usage: mac-ax-ctl type [--timeout <sec>] [--state-id <id>] [--dry-run] [--] <text>")
+            }
+            let timeoutSec = explicitTimeout ?? min(55.0, max(30.0, Double(textVal.utf16.count) * 0.015 + 10.0))
+            try requireTrust()
+            let cancelCheck = makeCancelCheck(isDaemon: isDaemon, clientFd: clientFd)
+            let res = try runPhysicalInput(
+                dryRun: dryRun,
+                timeoutSec: timeoutSec,
+                stateId: stateId,
+                target: .keyboardFocus,
+                isDaemon: isDaemon,
+                cancelCheck: cancelCheck
+            ) { session in
+                let units = Array(textVal.utf16)
+                var idx = 0
+                while idx < units.count {
+                    var chunk: [UniChar] = [units[idx]]
+                    if units[idx] >= 0xD800 && units[idx] <= 0xDBFF && idx + 1 < units.count {
+                        let low = units[idx + 1]
+                        if low >= 0xDC00 && low <= 0xDFFF {
+                            chunk.append(low)
+                            idx += 1
+                        }
+                    }
+                    try session.typeUnicode(chunk)
+                    try session.sleepInterruptible(microseconds: 4_000)
+                    idx += 1
+                }
+            }
+            var out: [String: Any] = [
+                "ok": true,
+                "action": "type",
+                "length": textVal.count,
+                "trusted": true,
+                "dryRun": dryRun,
+                "cleanup": res.cleanup.toDict()
+            ]
+            if let nextId = res.successorStateId { out["stateId"] = nextId }
+            if dryRun { out["events"] = res.events }
+            try printJSON(out)
+
+        case "hotkey":
+            var combo: String? = nil
+            var holdMs = 15
+            var timeoutSec = 30.0
+            var stateId: String? = nil
+            var dryRun = false
+            var i = 1
+            while i < args.count {
+                switch args[i] {
+                case "--hold-ms":
+                    i += 1
+                    guard i < args.count, let v = Int(args[i]), v >= 0, v <= 10_000 else {
+                        try fail("Invalid --hold-ms (expected 0..10000)", code: 1)
+                    }
+                    holdMs = v
+                case "--timeout":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --timeout", code: 1) }
+                    timeoutSec = try parseTimeoutSec(args[i])
+                case "--state-id":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --state-id", code: 1) }
+                    stateId = args[i]
+                case "--dry-run":
+                    dryRun = true
+                default:
+                    if combo == nil && !args[i].hasPrefix("--") {
+                        combo = args[i]
+                    } else if args[i].hasPrefix("--") {
+                        try fail("Unknown flag '\(args[i])' for hotkey", code: 1)
+                    } else {
+                        try fail("Unexpected extra argument '\(args[i])' for hotkey", code: 1)
+                    }
+                }
+                i += 1
+            }
+            guard let comboVal = combo else {
+                try fail("Usage: mac-ax-ctl hotkey <combo> [--hold-ms <ms>] [--timeout <sec>] [--state-id <id>] [--dry-run]")
+            }
+            let parsed = try parseHotkeySpec(comboVal)
+            try requireTrust()
+            let cancelCheck = makeCancelCheck(isDaemon: isDaemon, clientFd: clientFd)
+            let res = try runPhysicalInput(
+                dryRun: dryRun,
+                timeoutSec: timeoutSec,
+                stateId: stateId,
+                target: .keyboardFocus,
+                isDaemon: isDaemon,
+                cancelCheck: cancelCheck
+            ) { session in
+                for mod in parsed.modifiers {
+                    try session.modifierDown(mod)
+                }
+                if !parsed.modifiers.isEmpty {
+                    try session.sleepInterruptible(microseconds: 5_000)
+                }
+                try session.keyDown(name: parsed.keyName, keyCode: parsed.keyCode)
+                if holdMs > 0 {
+                    try session.sleepInterruptible(microseconds: UInt32(holdMs) * 1_000)
+                }
+                session.keyUp(name: parsed.keyName, keyCode: parsed.keyCode)
+                if !parsed.modifiers.isEmpty {
+                    try session.sleepInterruptible(microseconds: 5_000)
+                }
+                for mod in parsed.modifiers.reversed() {
+                    session.modifierUp(mod)
+                }
+            }
+            var out: [String: Any] = [
+                "ok": true,
+                "action": "hotkey",
+                "combo": comboVal,
+                "key": parsed.keyName,
+                "modifiers": parsed.modifiers.map { $0.rawValue },
+                "trusted": true,
+                "dryRun": dryRun,
+                "cleanup": res.cleanup.toDict()
+            ]
+            if let nextId = res.successorStateId { out["stateId"] = nextId }
+            if dryRun { out["events"] = res.events }
+            try printJSON(out)
+
+        default:
+            try fail("Unknown command: \(cmd)\n\(usage())")
+        }
+    } catch let ret as AxReturn {
+        return ret
+    } catch {
+        return AxReturn(code: 1, stdout: "", stderr: jsonString(["ok": false, "error": error.localizedDescription], pretty: false) + "\n")
+    }
+}
+
+func writeAllFD(_ fd: Int32, _ data: Data) -> Bool {
+    return data.withUnsafeBytes { raw -> Bool in
+        guard let base = raw.baseAddress else { return true }
+        var off = 0
+        while off < data.count {
+            let n = Darwin.write(fd, base.advanced(by: off), data.count - off)
+            if n > 0 { off += n }
+            else if n < 0 && errno == EINTR { continue }
+            else { return false }
+        }
+        return true
+    }
+}
+
+func readAllFD(_ fd: Int32, count: Int) -> Data? {
+    var out = Data(count: count)
+    let ok = out.withUnsafeMutableBytes { raw -> Bool in
+        guard let base = raw.baseAddress else { return false }
+        var off = 0
+        while off < count {
+            let n = Darwin.read(fd, base.advanced(by: off), count - off)
+            if n > 0 { off += n }
+            else if n < 0 && errno == EINTR { continue }
+            else { return false }
+        }
+        return true
+    }
+    return ok ? out : nil
+}
+
+func readU32(_ d: Data, _ off: inout Int) -> UInt32? {
+    guard off + 4 <= d.count else { return nil }
+    var v: UInt32 = 0
+    _ = withUnsafeMutableBytes(of: &v) { dst in
+        d.copyBytes(to: dst, from: off..<(off + 4))
+    }
+    off += 4
+    return UInt32(bigEndian: v)
+}
+
+func readStr(_ d: Data, _ off: inout Int) -> String? {
+    guard let n = readU32(d, &off), off + Int(n) <= d.count else { return nil }
+    if n == 0 { return "" }
+    guard let s = String(data: d.subdata(in: off..<(off + Int(n))), encoding: .utf8) else { return nil }
+    off += Int(n)
+    return s
+}
+
+func sendReply(_ fd: Int32, status: UInt32, code: Int32, stdout: String, stderr: String) {
+    let od = stdout.data(using: .utf8) ?? Data()
+    let ed = stderr.data(using: .utf8) ?? Data()
+    if od.count > kMaxFrameBytes || ed.count > kMaxFrameBytes {
+        let errBytes = "{\"ok\":false,\"error\":\"Reply exceeds 32 MiB frame limit\"}\n".data(using: .utf8) ?? Data()
+        var hdr = Data()
+        for val in [UInt32(0), UInt32(bitPattern: Int32(2)), UInt32(0), UInt32(errBytes.count)] {
+            var be = val.bigEndian
+            withUnsafeBytes(of: &be) { hdr.append(contentsOf: $0) }
+        }
+        _ = writeAllFD(fd, hdr)
+        _ = writeAllFD(fd, errBytes)
+        return
+    }
+    var hdr = Data()
+    for val in [status, UInt32(bitPattern: code), UInt32(od.count), UInt32(ed.count)] {
+        var be = val.bigEndian
+        withUnsafeBytes(of: &be) { hdr.append(contentsOf: $0) }
+    }
+    _ = writeAllFD(fd, hdr)
+    if !od.isEmpty { _ = writeAllFD(fd, od) }
+    if !ed.isEmpty { _ = writeAllFD(fd, ed) }
+}
+
+func exePath() -> String {
+    var sz: UInt32 = 0
+    _NSGetExecutablePath(nil, &sz)
+    var buf = [CChar](repeating: 0, count: Int(sz) + 1)
+    if _NSGetExecutablePath(&buf, &sz) == 0 {
+        let raw = String(cString: buf)
+        if let r = realpath(raw, nil) {
+            let s = String(cString: r)
+            free(r)
+            return s
+        }
+        return raw
+    }
+    return CommandLine.arguments[0]
+}
+
+func computeVersionStamp() -> String {
+    let exe = exePath()
+    var st = stat()
+    var m: Int64 = 0, s: Int64 = 0
+    if stat(exe, &st) == 0 {
+        m = Int64(st.st_mtimespec.tv_sec)
+        s = Int64(st.st_size)
+    }
+    return "v3-\(m):\(s)-\(exe)"
+}
+
+func installTerminationSignals(isDaemon: Bool) -> [DispatchSourceSignal] {
+    let q = DispatchQueue(label: "mac-ax-ctld.signals", qos: .userInteractive)
+    var sources: [DispatchSourceSignal] = []
+    for sig in [SIGTERM, SIGINT] {
+        signal(sig, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: sig, queue: q)
+        src.setEventHandler {
+            if isDaemon {
+                gState.signalStop()
+            } else {
+                let active = gState.markOneshotSignal("signal")
+                if active == 0 {
+                    _exit(128 + sig)
+                }
+            }
+        }
+        src.resume()
+        sources.append(src)
+    }
+    return sources
+}
+
+func runDaemon() -> Never {
+    signal(SIGPIPE, SIG_IGN)
+    let signalSources = installTerminationSignals(isDaemon: true)
+    _ = signalSources
+    let uid = getuid()
+    let rtDir = ProcessInfo.processInfo.environment["MAC_AX_CTL_SOCK_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? "/tmp/mac-ax-ctl-\(uid)"
+    let dirFd = verifyPrivateDir(rtDir)
+    if dirFd < 0 { exit(1) }
+
+    let sockPath = "\(rtDir)/bridge.sock"
+    let lockFd = openat(dirFd, "daemon.lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+    if lockFd < 0 { Darwin.close(dirFd); exit(1) }
+    var lst = stat()
+    if fstat(lockFd, &lst) != 0 || lst.st_uid != uid {
+        Darwin.close(lockFd); Darwin.close(dirFd); exit(1)
+    }
+    var gotLock = false
+    for _ in 0..<250 { // up to 2.5s only while an exiting daemon is draining (exit immediately if a live daemon accepts on bridge.sock!)
+        if flock(lockFd, LOCK_EX | LOCK_NB) == 0 { gotLock = true; break }
+        if errno != EWOULDBLOCK && errno != EAGAIN { break }
+        // M2: If bridge.sock already accepts connections, a live daemon owns it - exit immediately instead of waiting as a standby process!
+        let probeFd = socket(AF_UNIX, SOCK_STREAM, 0)
+        if probeFd >= 0 {
+            var pAddr = sockaddr_un()
+            pAddr.sun_family = sa_family_t(AF_UNIX)
+            let pBytes = Array(sockPath.utf8)
+            if pBytes.count < 104 {
+                withUnsafeMutablePointer(to: &pAddr.sun_path) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: 104) { cstr in
+                        for i in 0..<pBytes.count { cstr[i] = CChar(bitPattern: pBytes[i]) }
+                        cstr[pBytes.count] = 0
+                    }
+                }
+                let cr = withUnsafePointer(to: &pAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.connect(probeFd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                Darwin.close(probeFd)
+                if cr == 0 {
+                    Darwin.close(lockFd); Darwin.close(dirFd); exit(0)
+                }
+            } else {
+                Darwin.close(probeFd)
+            }
+        }
+        usleep(10_000)
+    }
+    if !gotLock {
+        Darwin.close(lockFd); Darwin.close(dirFd); exit(0)
+    }
+
+    _ = unlinkat(dirFd, "bridge.sock", 0)
+    let serverFd = socket(AF_UNIX, SOCK_STREAM, 0)
+    if serverFd < 0 { exit(1) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(sockPath.utf8)
+    guard pathBytes.count < 104 else {
+        Darwin.close(serverFd); exit(1)
+    }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: 104) { cstr in
+            for i in 0..<pathBytes.count { cstr[i] = CChar(bitPattern: pathBytes[i]) }
+            cstr[pathBytes.count] = 0
+        }
+    }
+    let bindRes = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.bind(serverFd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    if bindRes != 0 || listen(serverFd, 64) != 0 {
+        _ = unlinkat(dirFd, "bridge.sock", 0); Darwin.close(serverFd); exit(1)
+    }
+    chmod(sockPath, 0o600)
+
+    var stopPipe: [Int32] = [-1, -1]
+    if pipe(&stopPipe) == 0 {
+        _ = fcntl(stopPipe[0], F_SETFL, O_NONBLOCK)
+        _ = fcntl(stopPipe[1], F_SETFL, O_NONBLOCK)
+    }
+
+    let now = ProcessInfo.processInfo.systemUptime
+    gState.lock.lock()
+    gState.socketPath = sockPath
+    gState.versionStamp = computeVersionStamp()
+    gState.startedAt = now
+    gState.lastActivity = now
+    gState.stopWriteFd = stopPipe[1]
+    gState.lock.unlock()
+
+    // Pre-warm NSWorkspace + AX trust check on main thread
+    _ = AXIsProcessTrusted()
+    _ = NSWorkspace.shared.runningApplications
+
+    let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    watchdog.schedule(deadline: .now() + 30.0, repeating: 30.0)
+    watchdog.setEventHandler {
+        gState.lock.lock()
+        let idle = ProcessInfo.processInfo.systemUptime - gState.lastActivity
+        let active = gState.inFlight
+        gState.lock.unlock()
+        if active == 0 && idle >= 600.0 {
+            gState.signalStop()
+        }
+    }
+    watchdog.resume()
+
+    let stopReadFd = stopPipe[0]
+    let clientSem = DispatchSemaphore(value: 64)
+    let acceptQueue = DispatchQueue(label: "mac-ax-ctld.accept", qos: .userInitiated)
+    acceptQueue.async {
+        while true {
+            gState.lock.lock()
+            let done = gState.shouldExit
+            gState.lock.unlock()
+            if done { break }
+
+            var pfds: [pollfd] = [
+                pollfd(fd: serverFd, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: stopReadFd, events: Int16(POLLIN), revents: 0)
+            ]
+            let nfd: nfds_t = stopReadFd >= 0 ? 2 : 1
+            let pr = poll(&pfds, nfd, 500)
+            if pr <= 0 { continue }
+            if nfd == 2 && (pfds[1].revents & Int16(POLLIN)) != 0 { break }
+            if (pfds[0].revents & Int16(POLLIN)) == 0 { continue }
+
+            let cfd = accept(serverFd, nil, nil)
+            if cfd < 0 { continue }
+
+            // Verify peer UID before accepting work
+            var euid: uid_t = uid_t.max
+            var egid: gid_t = gid_t.max
+            if getpeereid(cfd, &euid, &egid) != 0 || euid != uid {
+                Darwin.close(cfd)
+                continue
+            }
+
+            var tv = timeval(tv_sec: 15, tv_usec: 0)
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            clientSem.wait()
+            gState.lock.lock()
+            gState.lastActivity = ProcessInfo.processInfo.systemUptime
+            gState.lock.unlock()
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer {
+                    Darwin.close(cfd)
+                    clientSem.signal()
+                }
+                var firstFrame = true
+                while true {
+                    let idleLimit = firstFrame ? 15.0 : 60.0
+                    let waitStart = ProcessInfo.processInfo.systemUptime
+                    var ready = false
+                    while ProcessInfo.processInfo.systemUptime - waitStart < idleLimit {
+                        gState.lock.lock()
+                        let exiting = gState.shouldExit
+                        gState.lock.unlock()
+                        if exiting { return }
+                        var pfd = pollfd(fd: cfd, events: Int16(POLLIN), revents: 0)
+                        let pr = poll(&pfd, 1, 200)
+                        if pr > 0 {
+                            if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 { return }
+                            if (pfd.revents & Int16(POLLIN | POLLHUP)) != 0 { ready = true; break }
+                        } else if pr < 0 && errno != EINTR {
+                            return
+                        }
+                    }
+                    if !ready { return }
+                    firstFrame = false
+
+                    guard let lenData = readAllFD(cfd, count: 4) else { return }
+                    var loff = 0
+                    guard let flen = readU32(lenData, &loff), flen > 0, flen <= UInt32(kMaxFrameBytes),
+                          let body = readAllFD(cfd, count: Int(flen)) else { return }
+                    var off = 0
+                    guard let version = readStr(body, &off),
+                          let _ = readStr(body, &off),
+                          let _ = readStr(body, &off),
+                          let argc = readU32(body, &off), argc < 10000 else { return }
+                    var args: [String] = []
+                    args.reserveCapacity(Int(argc))
+                    for _ in 0..<argc {
+                        guard let a = readStr(body, &off) else { return }
+                        args.append(a)
+                    }
+                    guard off == body.count else { return }
+
+                    let isDaemonCtl = args.first == "daemon"
+                    gState.lock.lock()
+                    let stamp = gState.versionStamp
+                    gState.lock.unlock()
+                    if !isDaemonCtl && !version.isEmpty && version != stamp {
+                        sendReply(cfd, status: 1, code: 0, stdout: "", stderr: "")
+                        return
+                    }
+                    gState.lock.lock()
+                    gState.inFlight += 1
+                    gState.lastActivity = ProcessInfo.processInfo.systemUptime
+                    gState.lock.unlock()
+
+                    autoreleasepool {
+                        let res = dispatchAx(args, isDaemon: true, clientFd: cfd)
+                        sendReply(cfd, status: 0, code: res.code, stdout: res.stdout, stderr: res.stderr)
+                    }
+
+                    gState.lock.lock()
+                    gState.requests += 1
+                    gState.inFlight -= 1
+                    gState.lastActivity = ProcessInfo.processInfo.systemUptime
+                    gState.lock.unlock()
+                    if isDaemonCtl && args.count >= 2 && (args[1] == "stop" || args[1] == "restart") {
+                        return
+                    }
+                }
+            }
+        }
+
+        // Single clean shutdown path: stop accepting, wait for in-flight replies, then unlink & release lock
+        Darwin.close(serverFd)
+        let drainStart = ProcessInfo.processInfo.systemUptime
+        while ProcessInfo.processInfo.systemUptime - drainStart < 2.0 {
+            gState.lock.lock()
+            let left = gState.inFlight
+            gState.lock.unlock()
+            if left <= 0 { break }
+            usleep(5_000)
+        }
+        _ = unlinkat(dirFd, "bridge.sock", 0)
+        Darwin.close(lockFd)
+        Darwin.close(dirFd)
+        _exit(0)
+    }
+
+    // Keep RunLoop.main alive so NSWorkspace.shared.runningApplications stays up-to-date (AppKit requirement)
+    let keepAlive = Timer(timeInterval: 300.0, repeats: true) { _ in }
+    RunLoop.main.add(keepAlive, forMode: .common)
+    RunLoop.main.run()
+    _exit(0)
+}
+
+signal(SIGPIPE, SIG_IGN)
+let rawArgs = Array(CommandLine.arguments.dropFirst())
+if rawArgs.count == 1 && rawArgs[0] == "--daemon" {
+    runDaemon()
+}
+let oneshotSignals = installTerminationSignals(isDaemon: false)
+_ = oneshotSignals
+let oneshotArgs = rawArgs.first == "--oneshot" ? Array(rawArgs.dropFirst()) : rawArgs
+let out = dispatchAx(oneshotArgs, isDaemon: false)
+if !out.stderr.isEmpty, let d = out.stderr.data(using: .utf8) { _ = writeAllFD(STDERR_FILENO, d) }
+if !out.stdout.isEmpty, let d = out.stdout.data(using: .utf8) { _ = writeAllFD(STDOUT_FILENO, d) }
+exit(out.code)

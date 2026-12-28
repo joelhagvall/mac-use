@@ -5690,6 +5690,520 @@ def test_v011_adversarial_regressions():
     return "v0.1.1 adversarial regressions (URL/surrogates/guard/redaction/false-ok/alert/clip/notify/files/client/Prototype/cloexec) ok"
 
 
+def test_messy_realworld_sites_and_compact_tokens():
+    import http.server
+    import random
+    import re
+    import threading
+
+    # 1. Mutual exclusion of --tsv and --compact on safari-ctl tabs (pure arg validation, never touches Safari)
+    p_s_both, _ = run([SAFARI_BIN, "tabs", "--tsv", "--compact"])
+    assert p_s_both.returncode == 1 and "combine" in (p_s_both.stdout + p_s_both.stderr).lower(), (
+        p_s_both.returncode, p_s_both.stdout, p_s_both.stderr
+    )
+
+    chrome = os.environ.get("CHROME_BIN") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if not os.path.exists(chrome):
+        if os.environ.get("CI"):
+            raise AssertionError("Google Chrome not found (required when CI=1)")
+        return "safari tabs flag guard ok (Chrome absent)"
+
+    iframe_html = """<!doctype html><html><body>
+      <p>IFRAME-VISIBLE-TEXT</p>
+      <div contenteditable="true" aria-label="API key">IFRAME-SECRET-TOKEN</div>
+      <input id="if_inp" type="text" value="if-val" onkeydown="window._ifEsc=(window._ifEsc||0)+(event.key==='Escape'?1:0)" />
+      <button id="if_btn" type="button" onclick="window._ifBtn=(window._ifBtn||0)+1">Iframe Btn</button>
+      <dialog id="if_modal"><button id="if_modal_btn" type="button">Iframe Modal OK</button></dialog>
+    </body></html>"""
+
+    cold_shadow_html = """<!doctype html><html><head><title>Cold Shadow</title></head><body>
+      <div id="csh"></div>
+      <script>
+        const sr = document.getElementById('csh').attachShadow({ mode: 'open' });
+        sr.innerHTML = '<p>COLD-SHADOW-ONLY-TEXT</p><span class="sr-target">ok</span>';
+      </script>
+    </body></html>"""
+
+    cold_iframe_html = """<!doctype html><html><head><title>Cold Iframe</title></head><body>
+      <iframe id="cif" src="/child-frame" width="200" height="80"></iframe>
+    </body></html>"""
+
+    messy_html = """<!doctype html><html><head><title>Messy SPA</title></head><body>
+      <main id="bg_main">
+        <button id="bg_save" type="button" onclick="window._bgSave=(window._bgSave||0)+1">Save</button>
+        <input id="bg_input" name="title_field" type="text" value="bg" />
+        <label for="backup_email">Backup email</label><input id="backup_email" type="text" value="keep-backup" />
+        <select class="shared-sel" id="bg_sel"><option value="bg1" selected>BG1</option><option value="bg2">BG2</option></select>
+        <input id="bg_press_inp" type="text" value="bg" onkeydown="window._bgPress=(window._bgPress||0)+1" />
+      </main>
+      <div id="inert_box" inert>
+        <button id="inert_save" type="button" onclick="window._inertSave=(window._inertSave||0)+1">Save</button>
+        <button id="inert_del" type="button" onclick="window._inertDel=(window._inertDel||0)+1">Delete account</button>
+        <input id="email" type="text" value="untouched-email" />
+        <input id="inert_inp" type="text" value="untouched" />
+        <input id="inert_file" type="file" />
+        <input id="inert_press_inp" type="text" value="x" onkeydown="window._inertPress=(window._inertPress||0)+1" />
+      </div>
+      <dialog id="native_modal">
+        <p>MODAL-TEXT-HIDDEN-UNTIL-OPEN</p>
+        <input id="modal_input" name="title_field" type="text" value="" />
+        <select class="shared-sel" id="modal_sel"><option value="m1" selected>M1</option><option value="m2">M2</option></select>
+        <button id="modal_save" type="button" onclick="window._modalSave=(window._modalSave||0)+1">Save</button>
+      </dialog>
+      <dialog id="top_modal">
+        <button id="top_modal_save" type="button" onclick="window._topModalSave=(window._topModalSave||0)+1">Save</button>
+      </dialog>
+      <dialog id="inert_self_modal" inert>
+        <button id="inert_self_btn" type="button">Inert Dialog Btn</button>
+      </dialog>
+      <input id="opener_inp" type="text" value="" onchange="document.getElementById('native_modal').showModal()" />
+      <input id="opener_chk_fail" type="checkbox" onclick="event.preventDefault(); document.getElementById('native_modal').showModal();" />
+      <input id="after_opener_inp" type="text" value="keep-after" />
+      <details id="det"><summary id="det_sum">More options</summary><p>Detail body</p></details>
+      <div role="listbox">
+        <div id="opt_1" role="option" onclick="window._optHit=true">Option Alpha</div>
+      </div>
+      <div role="menu">
+        <div id="mi_chk" role="menuitemcheckbox" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Wrap lines</div>
+        <div id="mi_rad" role="menuitemradio" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Compact view</div>
+      </div>
+      <div role="tree"><div id="ti_1" role="treeitem" onclick="window._tiHit=true">src/</div></div>
+      <div id="sb_1" role="searchbox" contenteditable="true">query</div>
+      <div id="sp_1" role="spinbutton" contenteditable="true">42</div>
+      <div id="sens_spin" role="spinbutton" aria-label="PIN">9876-SECRET-PIN</div>
+      <div id="sens_search" role="searchbox" aria-label="API key">SECRET-SEARCH-KEY</div>
+      <div id="sl_1" role="slider" aria-valuenow="50" tabindex="0">Volume</div>
+      <a id="lnk_hash" href="#section-2">Jump to Section 2</a>
+      <a id="lnk_js" href="javascript:void(0)">JS Action</a>
+      <a id="lnk_dup" href="https://example.org/docs">https://example.org/docs</a>
+      <a id="lnk_blob" href="#">Blob Download</a>
+      <div id="slotted_sens_host"><input id="slotted_sens_inp" type="text" value="SLOTTED-SECRET-VAL" /></div>
+      <div id="slotted_sens_btn" role="button">SLOTTED-BTN-SECRET</div>
+      <div id="slotted_del_btn" role="button" onclick="window._sdelHit=(window._sdelHit||0)+1">Delete</div>
+      <button id="outer_sens_btn" type="button"><span id="inner_sens_sh">NESTED-SHADOW-SECRET</span></button>
+      <div id="ce_shadow_sens" contenteditable="true"><span id="ce_sh_host" contenteditable="false">CE-SHADOW-SECRET</span></div>
+      <div id="vis_override_btn" role="button" onclick="window._voHit=(window._voHit||0)+1"><input type="hidden" value="1" /><span style="visibility:hidden">hidden-txt<span style="visibility:visible">Delete</span></span></div>
+      <div id="menu_sh" role="menuitem" onclick="window._shareHit=(window._shareHit||0)+1"><span slot="submenu">Copy link</span></div>
+      <div id="hidden_sh_btn" role="button" onclick="window._hshHit=(window._hshHit||0)+1"></div>
+      <div id="deep_sens_host"></div>
+      <button id="btn_case_lbl" type="button" aria-label="save draft">Save Draft</button>
+      <div id="ce_note" contenteditable="true"><p>initial note</p></div>
+      <input id="dis_inp" type="text" value="keep-inp" disabled />
+      <textarea id="dis_ta" disabled>keep-ta</textarea>
+      <select id="dis_sel" disabled><option value="a" selected>A</option><option value="b">B</option></select>
+      <input id="dis_file" type="file" disabled />
+      <div style="height:0;overflow:hidden">
+        <button id="collapsed_btn" type="button">Collapsed Drawer Btn</button>
+        <div style="position:fixed;top:10px;left:10px"><button id="fixed_popover_btn" type="button">Fixed Popover Btn</button></div>
+      </div>
+      <div style="opacity:0"><button id="faded_btn" type="button">Faded Modal Btn</button></div>
+      <span style="overflow:hidden"><a id="inline_trunc_lnk" href="#inl">Inline Truncated Link</a></span>
+      <a id="float_wrap_lnk" href="#flt" style="display:block"><span style="float:left">Floated Child Link</span></a>
+      <div id="collapsed_shost" style="height:0;overflow:hidden"></div>
+      <div id="shadow_host"><span slot="lead">SLOTTED-LEAD-TEXT</span></div>
+      <div id="slotted_inert_host"><button id="slotted_inert_btn" type="button">Slotted Inert Btn</button></div>
+      <div id="shadow_modal_host"><button id="slotted_modal_ok" type="button" onclick="window._slottedModalOk=(window._slottedModalOk||0)+1">Slotted Modal OK</button></div>
+      <iframe id="child_frame" src="/child-frame" width="240" height="80"></iframe>
+      <script>
+        const csh = document.getElementById('collapsed_shost').attachShadow({ mode: 'open' });
+        csh.innerHTML = '<button id="collapsed_shadow_btn" type="button">Collapsed Shadow Btn</button>';
+
+        const sih = document.getElementById('slotted_inert_host').attachShadow({ mode: 'open' });
+        sih.innerHTML = '<div inert><slot></slot></div>';
+
+        const smh = document.getElementById('shadow_modal_host').attachShadow({ mode: 'open' });
+        smh.innerHTML = '<dialog id="sr_modal"><button id="sr_modal_btn" type="button">Shadow Modal OK</button><slot></slot></dialog>';
+
+        // Same-origin blob URL (G12)
+        window._blobUrl = URL.createObjectURL(new Blob(['hi'], { type: 'text/plain' }));
+        document.getElementById('lnk_blob').href = window._blobUrl;
+
+        // Slotted input inside sensitive Shadow role=searchbox (G17), slotted text in role=button host (G20/G22),
+        // nested Shadow host inside <button> (C24/G20/N15), and hidden Shadow submenu/spans (C23/N16).
+        const ssh = document.getElementById('slotted_sens_host').attachShadow({ mode: 'open' });
+        ssh.innerHTML = '<div role="searchbox" aria-label="API key"><slot></slot></div>';
+        const ssb = document.getElementById('slotted_sens_btn').attachShadow({ mode: 'open' });
+        ssb.innerHTML = '<div role="searchbox" aria-label="API key"><slot></slot></div>';
+        const sdb = document.getElementById('slotted_del_btn').attachShadow({ mode: 'open' });
+        sdb.innerHTML = '<div role="searchbox" aria-label="API key"><slot></slot></div>';
+        const ish = document.getElementById('inner_sens_sh').attachShadow({ mode: 'open' });
+        ish.innerHTML = '<div role="searchbox" aria-label="API key"><slot></slot></div>';
+        const cesh = document.getElementById('ce_sh_host').attachShadow({ mode: 'open' });
+        cesh.innerHTML = '<div role="searchbox" aria-label="API key"><slot></slot></div>';
+        const msh = document.getElementById('menu_sh').attachShadow({ mode: 'open' });
+        msh.innerHTML = '<span>Share</span><div style="display:none"><slot name="submenu"></slot></div>';
+        const hsh = document.getElementById('hidden_sh_btn').attachShadow({ mode: 'open' });
+        hsh.innerHTML = '<span style="display:none">Delete</span><span hidden>Destroy</span><span>Keep</span>';
+
+        // Deeply nested (depth 10 > 8) sensitive searchbox in Shadow DOM (G16)
+        let curHost = document.getElementById('deep_sens_host');
+        for (let di = 0; di < 10; di++) {
+          const dsr = curHost.attachShadow({ mode: 'open' });
+          const next = document.createElement('div');
+          dsr.appendChild(next);
+          curHost = next;
+        }
+        curHost.innerHTML = '<div role="searchbox" aria-label="API key">DEEP10-SECRET-VAL</div>';
+
+        const host = document.getElementById('shadow_host');
+        const sr = host.attachShadow({ mode: 'open' });
+        sr.innerHTML = `
+          <div>SHADOW-VISIBLE-TEXT <slot name="lead"></slot></div>
+          <div contenteditable="true" aria-label="API key">SHADOW-SECRET-KEY</div>
+          <form onsubmit="event.preventDefault(); window._srSub=(window._srSub||0)+1;">
+            <input id="sr_inp" type="text" value="ok" onkeydown="window._srKey=(window._srKey||0)+(event.key==='Enter'?1:0)" />
+          </form>
+        `;
+      </script>
+    </body></html>"""
+
+    class MessyHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/child-frame":
+                body = iframe_html.encode("utf-8")
+            elif self.path == "/cold-shadow":
+                body = cold_shadow_html.encode("utf-8")
+            elif self.path == "/cold-iframe":
+                body = cold_iframe_html.encode("utf-8")
+            elif self.path.startswith("/tab/"):
+                idx = self.path.split("/tab/", 1)[1]
+                if idx == "hostile":
+                    body = "<!doctype html><html><head><title>Evil&#10;1:9* https://spoof.invalid&#9;Tab\u0085Next\u2028Line\u2029Para</title></head><body>hostile</body></html>".encode("utf-8")
+                else:
+                    body = f"<!doctype html><html><head><title>Tab {idx} \U0001f680</title></head><body>tab {idx}</body></html>".encode("utf-8")
+            else:
+                body = messy_html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MessyHandler)
+    hport = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cport = free_port()
+    with _temp_chrome_dir("chrome-messy-") as td:
+        ch = subprocess.Popen(
+            [
+                chrome,
+                "--headless=new",
+                "--disable-gpu",
+                f"--remote-debugging-port={cport}",
+                f"--user-data-dir={td}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                f"http://127.0.0.1:{hport}/messy",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            def cc(*args):
+                return run([CHROME_CTL_BIN, "--port", str(cport), *args])[0]
+
+            dl = time.time() + 15.0
+            while time.time() < dl:
+                if cc("tabs").returncode == 0:
+                    break
+                time.sleep(0.08)
+
+            # 1b. Cold read as VERY FIRST command (no prior snapshot!) on Shadow-only and iframe-only tabs (C1/G1)
+            assert cc("open", f"http://127.0.0.1:{hport}/cold-shadow", "--wait").returncode == 0
+            p_cs_read = cc("read", "/cold-shadow", "--max", "4000")
+            assert p_cs_read.returncode == 0 and "COLD-SHADOW-ONLY-TEXT" in json.loads(p_cs_read.stdout)["text"], p_cs_read.stdout
+            assert cc("close", "/cold-shadow", "--force").returncode == 0
+
+            assert cc("open", f"http://127.0.0.1:{hport}/cold-iframe", "--wait").returncode == 0
+            p_ci_w = cc("wait", "/cold-iframe", "Boolean(document.getElementById('cif').contentDocument && document.getElementById('cif').contentDocument.getElementById('if_inp'))", "--timeout", "5")
+            assert p_ci_w.returncode == 0, p_ci_w.stderr
+            p_ci_read = cc("read", "/cold-iframe", "--max", "4000")
+            ci_txt = json.loads(p_ci_read.stdout)["text"]
+            assert p_ci_read.returncode == 0 and "IFRAME-VISIBLE-TEXT" in ci_txt and "IFRAME-SECRET-TOKEN" not in ci_txt and "[REDACTED]" in ci_txt, p_ci_read.stdout
+            # Iframe light-DOM modal hides earlier iframe controls even under --max-refs 1 (C22/G21)
+            assert cc("eval", "/cold-iframe", "document.getElementById('cif').contentDocument.getElementById('if_modal').showModal(); 'ok'").returncode == 0
+            p_ci_m = cc("snapshot", "/cold-iframe", "--interactive", "--compact", "--max-refs", "1")
+            assert p_ci_m.returncode == 0 and "#if_modal_btn" in p_ci_m.stdout and "#if_btn" not in p_ci_m.stdout, p_ci_m.stdout
+            assert cc("close", "/cold-iframe", "--force").returncode == 0
+
+            # Wait for iframe + Shadow DOM ready on /messy
+            p_w = cc("wait", "/messy", "Boolean(document.getElementById('child_frame').contentDocument && document.getElementById('child_frame').contentDocument.getElementById('if_inp'))", "--timeout", "5")
+            assert p_w.returncode == 0, p_w.stderr
+
+            # 2. tabs --compact & --compact --urls + hostile title newline/C1/Unicode-line-break sanitization + token savings
+            for extra in ("1", "2", "3", "hostile"):
+                assert cc("open", f"http://127.0.0.1:{hport}/tab/{extra}", "--wait").returncode == 0
+            assert cc("tabs", "--tsv", "--compact").returncode == 1
+            p_t_json = cc("tabs")
+            p_t_cmp = cc("tabs", "--compact")
+            p_t_urls = cc("tabs", "--compact", "--urls")
+            assert p_t_json.returncode == 0 and p_t_cmp.returncode == 0 and p_t_urls.returncode == 0
+            cmp_lines = [ln for ln in p_t_cmp.stdout.splitlines() if ln.strip()]
+            url_lines = [ln for ln in p_t_urls.stdout.splitlines() if ln.strip()]
+            assert len(cmp_lines) == 5 and len(url_lines) == 5, (cmp_lines, url_lines)
+            assert any(ln.startswith("1:") and "* " in ln for ln in cmp_lines), cmp_lines
+            assert not any(ln.startswith("1:9*") for ln in cmp_lines), cmp_lines
+            assert any("Evil 1:9* https://spoof.invalid Tab Next Line Para" in ln for ln in cmp_lines), cmp_lines
+            assert all("Tab 1" not in ln and "Evil" not in ln for ln in url_lines), url_lines
+            tok_json = (len(p_t_json.stdout.encode("utf-8")) + 3) // 4
+            tok_cmp = (len(p_t_cmp.stdout.encode("utf-8")) + 3) // 4
+            assert tok_cmp * 2 < tok_json, f"expected tabs --compact ({tok_cmp} tok) < 50% of JSON ({tok_json} tok)"
+
+            # 3. formatRefCompact token savings + modern ARIA/<summary> + positive/negative visibility + inert + redaction
+            p_snap = cc("snapshot", "/messy", "--interactive", "--compact")
+            assert p_snap.returncode == 0, p_snap.stderr
+            snap_txt = p_snap.stdout
+            assert " #section-2" in snap_txt and "/messy#section-2" not in snap_txt, snap_txt
+            assert "javascript:void(0)" not in snap_txt, snap_txt
+            assert snap_txt.count("https://example.org/docs") == 1, snap_txt
+            blob_url = cc("eval", "/messy", "window._blobUrl").stdout.strip()
+            assert blob_url.startswith(f"blob:http://127.0.0.1:{hport}/") and blob_url in snap_txt, (blob_url, snap_txt)
+            assert "SLOTTED-SECRET-VAL" not in snap_txt and "SLOTTED-BTN-SECRET" not in snap_txt and "NESTED-SHADOW-SECRET" not in snap_txt and "CE-SHADOW-SECRET" not in snap_txt and "DEEP10-SECRET-VAL" not in snap_txt, snap_txt
+            assert '#slotted_sens_inp val="[REDACTED]"' in snap_txt, snap_txt
+            # read --buttons must not leak slotted or nested-Shadow sensitive button text either (G20/C24/N15)
+            p_rb = cc("read", "/messy", "--buttons", "--max", "1000")
+            assert p_rb.returncode == 0 and "SLOTTED-BTN-SECRET" not in p_rb.stdout and "NESTED-SHADOW-SECRET" not in p_rb.stdout, p_rb.stdout
+            # visibility:visible child inside visibility:hidden parent keeps its label and SUBMIT_GUARD (G23/C25)
+            assert 'button#vis_override_btn "Delete"' in snap_txt and "hidden-txt" not in snap_txt, snap_txt
+            p_vo = cc("click", "/messy", "#vis_override_btn", "--css")
+            assert p_vo.returncode == 3 and json.loads(p_vo.stdout).get("reason") == "SUBMIT_GUARD", p_vo.stdout
+            assert cc("eval", "/messy", "window._voHit||0").stdout.strip() == "0"
+            # Hidden Shadow DOM children / hidden submenu slot must not pollute host names or trigger false SUBMIT_GUARD (C23/N16)
+            assert 'menuitem#menu_sh "Share"' in snap_txt and "Copy link" not in snap_txt, snap_txt
+            assert 'button#hidden_sh_btn "Keep"' in snap_txt, snap_txt
+            p_copy_nf = cc("click", "/messy", "Copy link")
+            assert p_copy_nf.returncode == 3 and json.loads(p_copy_nf.stdout).get("error") == "NOT_FOUND", p_copy_nf.stdout
+            assert cc("click", "/messy", "^Share$").returncode == 0 and cc("eval", "/messy", "window._shareHit").stdout.strip() == "1"
+            assert cc("click", "/messy", "#hidden_sh_btn", "--css").returncode == 0 and cc("eval", "/messy", "window._hshHit").stdout.strip() == "1"
+            # Slotted "Delete" inside role=button host with sensitive searchbox STILL triggers SUBMIT_GUARD with [REDACTED] label (G22)
+            p_sdel = cc("click", "/messy", "#slotted_del_btn", "--css")
+            sdel_obj = json.loads(p_sdel.stdout)
+            assert p_sdel.returncode == 3 and sdel_obj.get("reason") == "SUBMIT_GUARD" and sdel_obj.get("label") == "[REDACTED]", p_sdel.stdout
+            assert cc("eval", "/messy", "window._sdelHit||0").stdout.strip() == "0"
+            assert 'lbl="save draft"' not in snap_txt, snap_txt
+            for want in (
+                "More options", "Option Alpha", "Wrap lines", "Compact view", "src/", "Volume", "#sb_1", "#sp_1",
+                "Inline Truncated Link", "Fixed Popover Btn", "Floated Child Link",
+            ):
+                assert want in snap_txt, (want, snap_txt)
+            # menuitemcheckbox & menuitemradio emit [ ] and toggle to [x] in --diff (G13/N9)
+            assert 'menuitemcheckbox#mi_chk "Wrap lines" [ ]' in snap_txt, snap_txt
+            assert 'menuitemradio#mi_rad "Compact view" [ ]' in snap_txt, snap_txt
+            # Sensitive searchbox & spinbutton redacted (C12/N7)
+            assert "9876-SECRET-PIN" not in snap_txt and "SECRET-SEARCH-KEY" not in snap_txt, snap_txt
+            assert '#sens_spin "PIN" val="[REDACTED]"' in snap_txt and '#sens_search "API key" val="[REDACTED]"' in snap_txt, snap_txt
+            for forbidden in ("Collapsed Drawer Btn", "Collapsed Shadow Btn", "Faded Modal Btn", "#inert_save", "#inert_inp", "#slotted_inert_btn", "#modal_save"):
+                assert forbidden not in snap_txt, (forbidden, snap_txt)
+
+            p_mi_diff = cc("click", "/messy", "#mi_chk", "--css", "--settle", "immediate", "--snapshot", "--interactive", "--compact", "--diff")
+            assert p_mi_diff.returncode == 0 and '~ @' in p_mi_diff.stdout and '#mi_chk "Wrap lines" [x]' in p_mi_diff.stdout, p_mi_diff.stdout
+
+            # Inert direct click/fill/press/upload returns INERT; exact inert #email does NOT redirect to Backup email (G4); inert Delete hits SUBMIT_GUARD!
+            p_in_clk = cc("click", "/messy", "#inert_save", "--css")
+            assert p_in_clk.returncode == 3 and json.loads(p_in_clk.stdout).get("error") == "INERT", p_in_clk.stdout
+            p_in_slot = cc("click", "/messy", "#slotted_inert_btn", "--css")
+            assert p_in_slot.returncode == 3 and json.loads(p_in_slot.stdout).get("error") == "INERT", p_in_slot.stdout
+            p_in_del = cc("click", "/messy", "#inert_del", "--css")
+            assert p_in_del.returncode == 3 and json.loads(p_in_del.stdout).get("reason") == "SUBMIT_GUARD", p_in_del.stdout
+            p_in_email = cc("fill", "/messy", '{"email":"should-not-redirect"}')
+            assert p_in_email.returncode == 3 and json.loads(p_in_email.stdout)["filled"]["email"]["error"] == "INERT", p_in_email.stdout
+            assert cc("eval", "/messy", "document.getElementById('backup_email').value").stdout.strip() == "keep-backup"
+            p_in_fill = cc("fill", "/messy", '{"css:#inert_inp":"x"}')
+            assert p_in_fill.returncode == 3 and json.loads(p_in_fill.stdout)["filled"]["css:#inert_inp"]["error"] == "INERT", p_in_fill.stdout
+            p_in_press = cc("press", "/messy", "a", "#inert_press_inp")
+            assert p_in_press.returncode == 3 and json.loads(p_in_press.stdout).get("error") == "INERT", p_in_press.stdout
+            assert cc("eval", "/messy", "window._inertPress||0").stdout.strip() == "0"
+            p_in_up = cc("eval", "/messy", "window.__sctl.upload('#inert_file', {name:'a.txt',mime:'text/plain',b64:'YQ=='})")
+            assert json.loads(p_in_up.stdout).get("error") == "INERT", p_in_up.stdout
+            p_dis_up = cc("eval", "/messy", "window.__sctl.upload('#dis_file', {name:'a.txt',mime:'text/plain',b64:'YQ=='})")
+            assert json.loads(p_dis_up.stdout).get("error") == "DISABLED", p_dis_up.stdout
+            p_fill_files = cc("eval", "/messy", "window.__sctl.fill({}, {'#inert_file':{name:'a.txt',mime:'text/plain',b64:'YQ=='},'#dis_file':{name:'b.txt',mime:'text/plain',b64:'Yg=='}}, [])")
+            ff_obj = json.loads(p_fill_files.stdout)
+            assert ff_obj["ok"] is False and ff_obj["attached"]["#inert_file"]["error"] == "INERT" and ff_obj["attached"]["#dis_file"]["error"] == "DISABLED", ff_obj
+            assert cc("eval", "/messy", "JSON.stringify([document.getElementById('inert_file').files.length, document.getElementById('dis_file').files.length])").stdout.strip() == "[0,0]"
+            # locatePairForOs rejects inert from/to (C17/N13)
+            p_pair_in = cc("eval", "/messy", "window.__sctl.locatePairForOs('#inert_save', '#bg_save', true)")
+            assert json.loads(p_pair_in.stdout) == {"ok": False, "error": "INERT", "which": "from", "query": "#inert_save"}, p_pair_in.stdout
+
+            # 4. Native <dialog>.showModal() + stacked modals + css: active selection
+            bg_ref = None
+            for ln in snap_txt.splitlines():
+                if "#bg_save" in ln:
+                    bg_ref = ln.split()[0]
+                    break
+            assert bg_ref and bg_ref.startswith("@e"), snap_txt
+            assert cc("eval", "/messy", "document.getElementById('native_modal').showModal(); 'open'").returncode == 0
+            p_live_inert = cc("click", "/messy", bg_ref)
+            assert p_live_inert.returncode == 3 and json.loads(p_live_inert.stdout).get("error") == "INERT", p_live_inert.stdout
+            p_msnap = cc("snapshot", "/messy", "--interactive", "--compact")
+            assert "#modal_save" in p_msnap.stdout and "#bg_save" not in p_msnap.stdout, p_msnap.stdout
+            p_stale = cc("click", "/messy", bg_ref)
+            assert p_stale.returncode == 3 and json.loads(p_stale.stdout).get("error") == "STALE_REF", p_stale.stdout
+            assert cc("click", "/messy", "Save").returncode == 0
+            assert cc("eval", "/messy", "JSON.stringify([window._bgSave||0, window._modalSave||0])").stdout.strip() == "[0,1]"
+            assert cc("fill", "/messy", '{"title_field":"inside-modal","css:.shared-sel":"m2"}').returncode == 0
+            assert cc("eval", "/messy", "JSON.stringify([document.getElementById('bg_input').value, document.getElementById('modal_input').value, document.getElementById('bg_sel').value, document.getElementById('modal_sel').value])").stdout.strip() == '["bg","inside-modal","bg1","m2"]'
+            # Stacked second modal makes first modal inert (C10) + press on body behind modal returns INERT (G7)
+            assert cc("eval", "/messy", "document.getElementById('top_modal').showModal(); 'open2'").returncode == 0
+            p_body_press = cc("press", "/messy", "a", "body")
+            assert p_body_press.returncode == 3 and json.loads(p_body_press.stdout).get("error") == "INERT", p_body_press.stdout
+            p_stk_snap = cc("snapshot", "/messy", "--interactive", "--compact")
+            assert "#top_modal_save" in p_stk_snap.stdout and "#modal_save" not in p_stk_snap.stdout, p_stk_snap.stdout
+            assert cc("click", "/messy", "Save").returncode == 0
+            assert cc("eval", "/messy", "JSON.stringify([window._modalSave||0, window._topModalSave||0])").stdout.strip() == "[1,1]"
+            assert cc("eval", "/messy", "document.getElementById('top_modal').close(); document.getElementById('native_modal').close(); 'closed'").returncode == 0
+
+            # Reverse DOM order stacked modals (both with focus AND after blur()! C14/G18)
+            assert cc("eval", "/messy", "document.getElementById('top_modal').showModal(); document.getElementById('native_modal').showModal(); 'rev'").returncode == 0
+            p_rev_snap = cc("snapshot", "/messy", "--interactive", "--compact")
+            assert "#modal_save" in p_rev_snap.stdout and "#top_modal_save" not in p_rev_snap.stdout, p_rev_snap.stdout
+            assert cc("eval", "/messy", "document.activeElement && document.activeElement.blur(); 'blurred'").returncode == 0
+            p_rev_blur_snap = cc("snapshot", "/messy", "--interactive", "--compact")
+            assert "#modal_save" in p_rev_blur_snap.stdout and "#top_modal_save" not in p_rev_blur_snap.stdout, p_rev_blur_snap.stdout
+            assert cc("click", "/messy", "Save").returncode == 0
+            assert cc("eval", "/messy", "JSON.stringify([window._modalSave||0, window._topModalSave||0])").stdout.strip() == "[2,1]"
+            assert cc("eval", "/messy", "document.getElementById('native_modal').close(); document.getElementById('top_modal').close(); 'closed'").returncode == 0
+
+            # Forward DOM order stacked modals after blur() also keep only #top_modal active (G18)
+            assert cc("eval", "/messy", "document.getElementById('native_modal').showModal(); document.getElementById('top_modal').showModal(); document.activeElement && document.activeElement.blur(); 'fwd-blur'").returncode == 0
+            p_fwd_blur = cc("snapshot", "/messy", "--interactive", "--compact")
+            assert "#top_modal_save" in p_fwd_blur.stdout and "#modal_save" not in p_fwd_blur.stdout, p_fwd_blur.stdout
+            assert cc("eval", "/messy", "document.getElementById('top_modal').close(); document.getElementById('native_modal').close(); 'closed'").returncode == 0
+
+            # Modal dialog with its OWN inert attribute stays inert (G19/N14)
+            assert cc("eval", "/messy", "document.getElementById('inert_self_modal').showModal(); 'open'").returncode == 0
+            assert "#inert_self_btn" not in cc("snapshot", "/messy", "--interactive", "--compact").stdout
+            assert json.loads(cc("click", "/messy", "#inert_self_btn", "--css").stdout).get("error") == "INERT"
+            assert cc("eval", "/messy", "document.getElementById('inert_self_modal').close(); 'closed'").returncode == 0
+
+            # Multi-field fill where field 1's change opens a modal (or preventDefault checkbox returns CHECK_FAILED while opening modal) blocks field 2 (G2/C19)
+            p_f_open = cc("fill", "/messy", '{"opener_inp":"go","after_opener_inp":"blocked"}')
+            fo_obj = json.loads(p_f_open.stdout)
+            assert p_f_open.returncode == 3 and fo_obj["filled"]["opener_inp"]["ok"] is True and fo_obj["filled"]["after_opener_inp"]["error"] == "INERT", fo_obj
+            assert cc("eval", "/messy", "document.getElementById('after_opener_inp').value").stdout.strip() == "keep-after"
+            assert cc("eval", "/messy", "document.getElementById('native_modal').close(); 'closed'").returncode == 0
+
+            p_f_chk_fail = cc("fill", "/messy", '{"opener_chk_fail":true,"after_opener_inp":"blocked2"}')
+            fcf_obj = json.loads(p_f_chk_fail.stdout)
+            assert p_f_chk_fail.returncode == 3 and fcf_obj["filled"]["opener_chk_fail"]["error"] == "CHECK_FAILED" and fcf_obj["filled"]["after_opener_inp"]["error"] == "INERT", fcf_obj
+            assert cc("eval", "/messy", "document.getElementById('after_opener_inp').value").stdout.strip() == "keep-after"
+            assert cc("eval", "/messy", "document.getElementById('native_modal').close(); 'closed'").returncode == 0
+
+            # Iframe light-DOM modal hides earlier iframe controls (full-page check; --max-refs 1 tested on /cold-iframe above)
+            assert cc("eval", "/messy", "document.getElementById('child_frame').contentDocument.getElementById('if_modal').showModal(); 'ok'").returncode == 0
+            p_ifm = cc("snapshot", "/messy", "--interactive", "--compact")
+            assert "#if_modal_btn" in p_ifm.stdout and "#if_btn" not in p_ifm.stdout, p_ifm.stdout
+            assert cc("eval", "/messy", "document.getElementById('child_frame').contentDocument.getElementById('if_modal').close(); 'ok'").returncode == 0
+
+            # 5. Deep Shadow DOM (<slot>) + same-origin iframe body text + redaction + closed <dialog>/<details> hidden
+            p_read = cc("read", "/messy", "--max", "8000")
+            assert p_read.returncode == 0, p_read.stderr
+            read_txt = json.loads(p_read.stdout)["text"]
+            assert "SHADOW-VISIBLE-TEXT" in read_txt and "SLOTTED-LEAD-TEXT" in read_txt, read_txt
+            assert read_txt.count("SLOTTED-LEAD-TEXT") == 1, read_txt
+            assert "IFRAME-VISIBLE-TEXT" in read_txt, read_txt
+            assert "MODAL-TEXT-HIDDEN-UNTIL-OPEN" not in read_txt, read_txt
+            assert "Detail body" not in read_txt and "More options" in read_txt, read_txt
+            assert "SHADOW-SECRET-KEY" not in read_txt and "IFRAME-SECRET-TOKEN" not in read_txt, read_txt
+            assert "9876-SECRET-PIN" not in read_txt and "SECRET-SEARCH-KEY" not in read_txt, read_txt
+            assert "SLOTTED-SECRET-VAL" not in read_txt and "DEEP10-SECRET-VAL" not in read_txt, read_txt
+            assert "[REDACTED]" in read_txt, read_txt
+            # Opening <details> reveals "Detail body" (C8/G10/N4)
+            assert cc("click", "/messy", "#det_sum", "--css").returncode == 0
+            assert "Detail body" in json.loads(cc("read", "/messy", "--max", "8000").stdout)["text"]
+
+            # 6. Deep activeElement in press() inside Shadow DOM (with SUBMIT_GUARD!) and inside same-origin iframe
+            assert cc("eval", "/messy", "document.getElementById('shadow_host').shadowRoot.getElementById('sr_inp').focus(); 'ok'").returncode == 0
+            p_sr_blk = cc("press", "/messy", "Enter")
+            assert p_sr_blk.returncode == 3 and json.loads(p_sr_blk.stdout).get("reason") == "SUBMIT_GUARD", p_sr_blk.stdout
+            p_sr_ok = cc("press", "/messy", "Enter", "--allow-submit")
+            assert p_sr_ok.returncode == 0 and json.loads(p_sr_ok.stdout).get("id") == "sr_inp", p_sr_ok.stdout
+            assert cc("eval", "/messy", "window._srKey").stdout.strip() == "1"
+
+            assert cc("eval", "/messy", "document.getElementById('child_frame').contentDocument.getElementById('if_inp').focus(); 'ok'").returncode == 0
+            p_if_esc = cc("press", "/messy", "Escape")
+            assert p_if_esc.returncode == 0 and json.loads(p_if_esc.stdout).get("id") == "if_inp", p_if_esc.stdout
+            assert cc("eval", "/messy", "document.getElementById('child_frame').contentWindow._ifEsc").stdout.strip() == "1"
+
+            # 7. contenteditable fill + DOM-preserving clear (<p> kept intact! C9/N6), and disabled input/textarea/select protection
+            assert cc("fill", "/messy", '{"ce_note":"updated note"}').returncode == 0
+            assert cc("eval", "/messy", "document.getElementById('ce_note').innerText.trim()").stdout.strip() == "updated note"
+            p_ce_clr = cc("fill", "/messy", '{"ce_note":""}')
+            ce_entry = json.loads(p_ce_clr.stdout)["filled"]["ce_note"]
+            assert p_ce_clr.returncode == 0 and ce_entry["length"] == 0 and ce_entry["value"] == "", p_ce_clr.stdout
+            assert cc("eval", "/messy", "document.getElementById('ce_note').innerText.trim()").stdout.strip() == ""
+            assert cc("eval", "/messy", "Boolean(document.getElementById('ce_note').querySelector('p'))").stdout.strip() == "true"
+
+            for dis_id, orig in (("dis_inp", "keep-inp"), ("dis_ta", "keep-ta"), ("dis_sel", "a")):
+                p_df = cc("fill", "/messy", json.dumps({dis_id: "b"}))
+                assert p_df.returncode == 3 and json.loads(p_df.stdout)["filled"][dis_id]["error"] == "DISABLED", (dis_id, p_df.stdout)
+                assert cc("eval", "/messy", f"document.getElementById('{dis_id}').value").stdout.strip() == orig
+
+            # 8. Shadow-DOM-hosted <dialog><slot></slot></dialog>: slotted button kept, --max-refs 2 saturation recovers modal refs,
+            #    AND background light-DOM + iframe click/fill are blocked as INERT! (C2/C3/C4/G2/G3/G6/N1/N2)
+            assert cc("eval", "/messy", "document.getElementById('shadow_modal_host').shadowRoot.getElementById('sr_modal').showModal(); 'ok'").returncode == 0
+            p_srm = cc("snapshot", "/messy", "--interactive", "--compact")
+            assert p_srm.returncode == 0 and "#sr_modal_btn" in p_srm.stdout and "#slotted_modal_ok" in p_srm.stdout and "#bg_save" not in p_srm.stdout and "#if_btn" not in p_srm.stdout, p_srm.stdout
+            # Low --max-refs saturation (background elements precede shadow_modal_host!) must still return modal refs!
+            p_srm_cap = cc("snapshot", "/messy", "--interactive", "--compact", "--max-refs", "2")
+            assert p_srm_cap.returncode == 0 and "#sr_modal_btn" in p_srm_cap.stdout and "#slotted_modal_ok" in p_srm_cap.stdout, p_srm_cap.stdout
+            # Background light-DOM & iframe click/fill blocked behind Shadow modal; slotted modal button succeeds!
+            p_sr_bg_clk = cc("click", "/messy", "#bg_save", "--css")
+            assert p_sr_bg_clk.returncode == 3 and json.loads(p_sr_bg_clk.stdout).get("error") == "INERT", p_sr_bg_clk.stdout
+            p_sr_if_clk = cc("click", "/messy", "#if_btn", "--css")
+            assert p_sr_if_clk.returncode == 3 and json.loads(p_sr_if_clk.stdout).get("error") == "INERT", p_sr_if_clk.stdout
+            p_sr_bg_fill = cc("fill", "/messy", '{"bg_input":"blocked"}')
+            assert p_sr_bg_fill.returncode == 3 and json.loads(p_sr_bg_fill.stdout)["filled"]["bg_input"]["error"] == "INERT", p_sr_bg_fill.stdout
+            assert cc("click", "/messy", "Slotted Modal OK").returncode == 0
+            assert cc("eval", "/messy", "window._slottedModalOk").stdout.strip() == "1"
+            assert cc("eval", "/messy", "document.getElementById('shadow_modal_host').shadowRoot.getElementById('sr_modal').close(); 'ok'").returncode == 0
+
+            # 9. Extract & run the ACTUAL Safari --wait-selector JS template from src/safari-ctld.m in isolated Chrome (C18/G14/N10)
+            ctld_txt = (Path(__file__).resolve().parent.parent / "src" / "safari-ctld.m").read_text(encoding="utf-8")
+            m_ws = re.search(
+                r'if \(waitSelector\.length > 0\) \{\s*\[parts addObject:\[NSString stringWithFormat:\s*(.*?),\s*jsonStringLiteral\(waitSelector\)\]\]',
+                ctld_txt,
+                re.DOTALL,
+            )
+            assert m_ws is not None, "could not locate waitSelector template in src/safari-ctld.m"
+            ws_tmpl = "".join(re.findall(r'@"((?:[^"\\]|\\.)*)"', m_ws.group(1)))
+            assert "%@" in ws_tmpl and "shadowRoot" in ws_tmpl and "SyntaxError" in ws_tmpl, ws_tmpl
+            safari_wait_sel_js = lambda sel: ws_tmpl.replace("%@", json.dumps(sel), 1)
+            assert cc("eval", "/messy", safari_wait_sel_js("#sr_inp")).stdout.strip() == "true"
+            assert cc("eval", "/messy", safari_wait_sel_js("#if_inp")).stdout.strip() == "true"
+            assert cc("eval", "/messy", safari_wait_sel_js("#does_not_exist_xyz")).stdout.strip() == "false"
+            assert cc("eval", "/messy", safari_wait_sel_js("[[[bad-selector")).stdout.strip() == "false"
+
+            # 10. Deterministic seeded fuzz of tabs --compact with ASCII, C1, Unicode line breaks, and whitespace-only titles (C11/G5/N5)
+            assert cc("eval", "/messy", "document.title = '\\u2028\\u0085\\u009b'; 'ok'").returncode == 0
+            p_ws_only = cc("tabs", "--compact")
+            assert p_ws_only.returncode == 0
+            messy_ln = next(ln for ln in p_ws_only.stdout.splitlines() if "/messy" in ln)
+            assert not messy_ln.endswith(" "), repr(messy_ln)
+
+            rng = random.Random(20261228)
+            alphabet = ["a", "Z", " ", "\n", "\r", "\t", "\x00", "\x1f", "\x7f", "\u0085", "\u009b", "\u2028", "\u2029", "1:9*", "https://evil.invalid", "\U0001f525", "ö"]
+            for _ in range(16):
+                hostile_title = "".join(rng.choice(alphabet) for _ in range(rng.randint(4, 24)))
+                assert cc("eval", "/messy", f"document.title = {json.dumps(hostile_title)}; 'ok'").returncode == 0
+                p_fz = cc("tabs", "--compact")
+                assert p_fz.returncode == 0, p_fz.stderr
+                fz_lines = [ln for ln in p_fz.stdout.splitlines() if ln.strip()]
+                assert len(fz_lines) == 5, (hostile_title, fz_lines)
+                assert all(not any(bad in ln for bad in ("\r", "\t", "\x00", "\u0085", "\u009b", "\u2028", "\u2029")) for ln in fz_lines), fz_lines
+        finally:
+            ch.terminate()
+            try:
+                ch.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ch.kill()
+            srv.shutdown()
+    return f"messy sites + compact tokens ok (tabs {tok_json}->{tok_cmp} tok, cold-read/inert/slotted-dialog/maxRefs/ARIA/Shadow+iframe/press/ce/wait-sel/fuzz)"
+
+
 if __name__ == "__main__":
     print(f"Testing AX_BIN={AX_BIN}")
     print(f"Testing SAFARI_BIN={SAFARI_BIN}")
@@ -5728,6 +6242,7 @@ if __name__ == "__main__":
     test("chrome-ctl --settle immediate|adaptive + --wait-until + safari guards", test_chrome_settle_modes_and_wait_until, ci=True)
     test("CLI hygiene: 6x --version, side-effect-free --help, unknown flags, English notify", test_cli_hygiene_and_version_contract, ci=True)
     test("v0.1.1 adversarial regressions (URL/surrogates/guard/redaction/alert/client/Prototype)", test_v011_adversarial_regressions, ci=True)
+    test("messy real-world sites + tabs --compact tokens (inert/dialog/ARIA/Shadow+iframe/press/ce)", test_messy_realworld_sites_and_compact_tokens, ci=True)
     test("harness-retro regressions (flags/fill-css/js/wait/TSV-parity/H1-py)", test_harness_retro_regressions)
 
     test("native CLIs + custom SHARE_DIR isolated install", test_standalone_native_clis_and_custom_install)

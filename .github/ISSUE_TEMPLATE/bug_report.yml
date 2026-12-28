@@ -38,7 +38,7 @@ body:
     attributes:
       label: Command and reproduction steps
       placeholder: |
-        Exact command run (with private values redacted) and steps to reproduce.
+        Exact command and steps to reproduce.
     validations:
       required: true
 

@@ -3253,7 +3253,14 @@ static NSString *buildWaitConditionExpr(NSString *waitExpr, NSString *waitText, 
             jsonStringLiteral(waitText)]];
     }
     if (waitSelector.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"(document.querySelector(%@) !== null)", jsonStringLiteral(waitSelector)]];
+        [parts addObject:[NSString stringWithFormat:
+            @"((()=>{const sel=%@;const walk=(root,d)=>{if(!root||d>8)return false;"
+            @"try{if(root.querySelector&&root.querySelector(sel)!==null)return true;}catch(e){if(e&&e.name==='SyntaxError')return false;}"
+            @"const all=root.querySelectorAll?root.querySelectorAll('*'):[];"
+            @"for(let i=0;i<all.length;i++){const el=all[i];if(el.shadowRoot&&walk(el.shadowRoot,d+1))return true;"
+            @"if((el.localName||'').toLowerCase()==='iframe'){try{if(el.contentDocument&&walk(el.contentDocument,d+1))return true;}catch(e){}}}"
+            @"return false;};return walk(document,0);})())",
+            jsonStringLiteral(waitSelector)]];
     }
     if (waitExpr.length > 0) {
         if (parts.count == 0) return waitExpr; // preserve raw truthy value return for single --wait-expr
@@ -3299,7 +3306,7 @@ static NSString *usageText(void) {
     @"Runs in the background by default; pass --activate (or use focus) to bring Safari to the front.\n"
     @"OS input (click-os, drag, type-os) briefly raises Safari and restores focus/cursor unless --activate is passed (pass --activate for --right menus); hover uses DOM events in background (--activate for OS cursor).\n\n"
     @"Commands:\n"
-    @"  safari-ctl tabs [needle] [--tsv] [--urls]                         (alias: list)\n"
+    @"  safari-ctl tabs [needle] [--tsv] [--urls] [--compact]             (alias: list)\n"
     @"  safari-ctl snapshot <target> [--max-text|--max 4000] [--max-refs 150] [--interactive-only|--interactive] [--compact] [--diff]\n"
     @"  safari-ctl snapshot-all [needle] [--max-text|--max 2000] [--max-refs 80] [--interactive-only|--interactive] [--compact]\n"
     @"  safari-ctl read <target> [--max 12000] [--links] [--forms] [--buttons] [--compact]   (alias: text)\n"
@@ -3373,14 +3380,15 @@ static NSString *buildFastInlineReadJS(NSInteger maxChars, NSString *needFullTok
         @"(() => {"
         @"const max=%ld;"
         @"if(window.__sctl&&window.__sctl.v===7&&window.__sctl.build===%@&&window.__sctl.read)return window.__sctl.read({max,links:false,forms:false,buttons:false});"
-        @"if(document.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i],[role=\"textbox\" i],select'))return %@;"
+        @"if(document.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i],[role=\"textbox\" i],[role=\"searchbox\" i],[role=\"spinbutton\" i],select,iframe'))return %@;"
+        @"if(document.documentElement){const tw=document.createTreeWalker(document.documentElement,1);for(let n=tw.currentNode;n;n=tw.nextNode()){if(n.shadowRoot)return %@;}}"
         @"const fix=(s)=>{let o='',l=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF){if(i+1<s.length){const n=s.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF){i++;continue;}}o+=s.slice(l,i)+'\\uFFFD';l=i+1;}else if(c>=0xDC00&&c<=0xDFFF){o+=s.slice(l,i)+'\\uFFFD';l=i+1;}}return l?o+s.slice(l):s;};"
         @"const cut=(s,m)=>{if(s.length<=m)return fix(s);let e=m;if(e>0){const c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}return fix(s.slice(0,e));};"
         @"const raw=document.body?(document.body.innerText||''):'';"
         @"const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
         @"return JSON.stringify(Object.assign(Object.create(null),{ok:true,url:location.href,title:fix(document.title||''),readyState:document.readyState,textLength:text.length,text:cut(text,max),truncated:text.length>max}));"
         @"})()",
-        (long)maxChars, jsonStringLiteral(gRuntimeBuild), jsonStringLiteral(needFullTok)];
+        (long)maxChars, jsonStringLiteral(gRuntimeBuild), jsonStringLiteral(needFullTok), jsonStringLiteral(needFullTok)];
 }
 
 // MARK: - click --snapshot: settle detection + snapshot on the clicked tab
@@ -4153,11 +4161,49 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
     if ([cmd isEqualToString:@"tabs"]) {
         NSMutableSet *bools = [NSMutableSet set];
         NSString *argErr = nil;
-        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--tsv", @"--urls"]], [NSSet set], NO, bools, nil, nil, &argErr);
+        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--tsv", @"--urls", @"--compact"]], [NSSet set], NO, bools, nil, nil, &argErr);
         if (!pos) return [CmdResult fail:argErr code:1];
         NSString *needle = pos.count >= 1 ? pos[0] : @"";
         BOOL tsv = [bools containsObject:@"--tsv"];
+        BOOL compact = [bools containsObject:@"--compact"];
+        if (tsv && compact) return [CmdResult fail:@"Cannot combine --tsv and --compact" code:1];
         BOOL urlsOnly = [bools containsObject:@"--urls"];
+        NSString *(^compactSanitize)(NSString *) = ^NSString *(NSString *raw) {
+            if (!raw || raw.length == 0) return @"";
+            NSMutableString *ms = [NSMutableString stringWithCapacity:raw.length];
+            BOOL pendingSpace = NO, emitted = NO;
+            for (NSUInteger i = 0; i < raw.length; i++) {
+                unichar c = [raw characterAtIndex:i];
+                if (c <= 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0x2028 || c == 0x2029) {
+                    if (emitted) pendingSpace = YES;
+                    continue;
+                }
+                if (pendingSpace) { [ms appendString:@" "]; pendingSpace = NO; }
+                if (c >= 0xD800 && c <= 0xDBFF) {
+                    if (i + 1 < raw.length) {
+                        unichar lo = [raw characterAtIndex:i + 1];
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                            unichar pair[2] = { c, lo };
+                            [ms appendString:[NSString stringWithCharacters:pair length:2]];
+                            i++;
+                            emitted = YES;
+                            continue;
+                        }
+                    }
+                    [ms appendString:@"\uFFFD"];
+                    emitted = YES;
+                    continue;
+                }
+                if (c >= 0xDC00 && c <= 0xDFFF) {
+                    [ms appendString:@"\uFFFD"];
+                    emitted = YES;
+                    continue;
+                }
+                [ms appendFormat:@"%C", c];
+                emitted = YES;
+            }
+            return ms;
+        };
         if (urlsOnly) {
             // Ultra-fast 1-AE path: fetches ONLY pURL across all windows (~6-8 ms total!)
             __block NSArray *urls = nil;
@@ -4176,6 +4222,13 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     }
                 }
             }
+            if (compact) {
+                NSMutableArray *lines = [NSMutableArray arrayWithCapacity:out.count];
+                for (NSDictionary *t in out) {
+                    [lines addObject:[NSString stringWithFormat:@"%@:%@ %@", t[@"window"], t[@"tab"], compactSanitize(t[@"url"])]];
+                }
+                return [CmdResult ok:[lines componentsJoinedByString:@"\n"]];
+            }
             if (tsv) {
                 NSMutableArray *lines = [NSMutableArray arrayWithCapacity:out.count];
                 for (NSDictionary *t in out) {
@@ -4188,6 +4241,20 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSString *err = nil;
         NSArray *tabs = listTabsSync(needle, &err);
         if (!tabs) return [CmdResult fail:err code:2];
+        if (compact) {
+            NSMutableArray *lines = [NSMutableArray arrayWithCapacity:tabs.count];
+            for (NSDictionary *t in tabs) {
+                NSString *star = [t[@"active"] boolValue] ? @"*" : @"";
+                NSString *u = compactSanitize(t[@"url"]);
+                NSString *ti = compactSanitize(t[@"title"]);
+                if (ti.length > 0) {
+                    [lines addObject:[NSString stringWithFormat:@"%@:%@%@ %@ %@", t[@"window"], t[@"tab"], star, u, ti]];
+                } else {
+                    [lines addObject:[NSString stringWithFormat:@"%@:%@%@ %@", t[@"window"], t[@"tab"], star, u]];
+                }
+            }
+            return [CmdResult ok:[lines componentsJoinedByString:@"\n"]];
+        }
         if (tsv) {
             NSMutableArray *lines = [NSMutableArray arrayWithCapacity:tabs.count];
             for (NSDictionary *t in tabs) {

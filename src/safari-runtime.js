@@ -85,11 +85,33 @@
     return low === '' || low === 'true' || low === 'plaintext-only';
   };
 
+  const flatParentSameDoc = (node) => {
+    if (!node) return null;
+    if (node.assignedSlot) return node.assignedSlot;
+    if (node.parentElement) return node.parentElement;
+    const rn = node.getRootNode ? node.getRootNode() : null;
+    if (rn && rn.host) return rn.host;
+    return null;
+  };
+
+  const flatParent = (node) => {
+    const p = flatParentSameDoc(node);
+    if (p) return p;
+    try {
+      if (node && node.ownerDocument && node.ownerDocument.defaultView && node.ownerDocument.defaultView.frameElement) {
+        return node.ownerDocument.defaultView.frameElement;
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  const isAriaTextRole = (role) => role === 'textbox' || role === 'searchbox' || role === 'spinbutton';
+
   const isSensitiveInput = (el) => {
     if (!el) return false;
     const tag = (el.tagName || '').toUpperCase();
     const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
-    const isTextCtrl = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || role === 'textbox' || isContentEditableEl(el);
+    const isTextCtrl = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || isAriaTextRole(role) || isContentEditableEl(el);
     if (!isTextCtrl) return false;
     if (tag === 'INPUT') {
       const t = String(el.type || '').toLowerCase();
@@ -106,11 +128,11 @@
       const lbl = getLabelForRaw(el, rn, null, false, true);
       if (lbl && SENSITIVE_FIELD_RE.test(lbl)) return true;
     } catch (e) {}
-    // Check ancestor role="textbox" or contenteditable wrappers all the way up to root.
-    let anc = el.parentElement;
-    for (let d = 0; anc && d < 512; d++, anc = anc.parentElement) {
+    // Walk flat-tree ancestors (including assignedSlot and shadow hosts) for sensitive wrappers.
+    let anc = flatParentSameDoc(el);
+    for (let d = 0; anc && d < 512; d++, anc = flatParentSameDoc(anc)) {
       const aRole = ((anc.getAttribute && anc.getAttribute('role')) || '').toLowerCase();
-      if (aRole === 'textbox' || isContentEditableEl(anc)) {
+      if (isAriaTextRole(aRole) || isContentEditableEl(anc)) {
         const aAc = String((anc.getAttribute && anc.getAttribute('autocomplete')) || '');
         if (aAc && SENSITIVE_AUTOCOMPLETE_RE.test(aAc)) return true;
         const aMeta = (anc.id || '') + ' ' + aAc + ' ' +
@@ -133,7 +155,7 @@
       return t === 'checkbox' || t === 'radio';
     }
     const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
-    return role === 'checkbox' || role === 'radio' || role === 'switch';
+    return role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio';
   };
 
   // Includes controls disabled indirectly via an enclosing <fieldset disabled> (:disabled pseudo-class).
@@ -157,7 +179,7 @@
       return !(t === 'button' || t === 'submit' || t === 'reset' || t === 'image' || t === 'checkbox' || t === 'radio' || t === 'file');
     }
     const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
-    if (role === 'textbox') return true;
+    if (role === 'textbox' || role === 'searchbox' || role === 'spinbutton') return true;
     const attr = el.getAttribute && el.getAttribute('contenteditable');
     if (attr !== null && attr !== undefined) {
       const low = String(attr).toLowerCase();
@@ -171,12 +193,12 @@
     const tag = (el.tagName || '').toUpperCase();
     const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
     const isCe = (el.isContentEditable || (el.hasAttribute && el.hasAttribute('contenteditable'))) && isContentEditableEl(el);
-    return (isCe || role === 'textbox' || tag === 'SELECT') && isSensitiveInput(el);
+    return (isCe || isAriaTextRole(role) || tag === 'SELECT') && isSensitiveInput(el);
   };
 
   const hasSensitiveAncestor = (el) => {
-    let anc = el && el.parentElement;
-    for (let d = 0; anc && d < 512; d++, anc = anc.parentElement) {
+    let anc = flatParentSameDoc(el);
+    for (let d = 0; anc && d < 512; d++, anc = flatParentSameDoc(anc)) {
       if (isSensitiveBodyNode(anc)) return true;
     }
     return false;
@@ -290,29 +312,252 @@
     return { ok: true, el };
   };
 
+  const createsFixedContainingBlock = (st) => {
+    if (!st) return false;
+    if (st.transform && st.transform !== 'none') return true;
+    if (st.perspective && st.perspective !== 'none') return true;
+    if (st.filter && st.filter !== 'none') return true;
+    if (st.backdropFilter && st.backdropFilter !== 'none') return true;
+    const c = st.contain || '';
+    if (c && (c.includes('paint') || c.includes('layout') || c.includes('strict') || c.includes('content'))) return true;
+    return false;
+  };
+
+  const isClippedByAncestor = (el, clipAnc, clipSt, win) => {
+    // Walk composed chain [el .. clipAnc) tracking fixed/absolute containing-block escapes.
+    let cur = el;
+    let escapingFixed = false;
+    let escapingAbs = false;
+    let guard = 0;
+    while (cur && cur !== clipAnc && guard++ < 64) {
+      const cst = win.getComputedStyle(cur);
+      if (cst) {
+        const pos = cst.position;
+        if (escapingFixed) {
+          if (createsFixedContainingBlock(cst)) escapingFixed = false;
+        } else if (escapingAbs) {
+          if (pos !== 'static' || createsFixedContainingBlock(cst)) escapingAbs = false;
+        }
+        if (pos === 'fixed') {
+          escapingFixed = true;
+          escapingAbs = false;
+        } else if (pos === 'absolute' && !escapingFixed) {
+          escapingAbs = true;
+        }
+      }
+      cur = flatParentSameDoc(cur);
+    }
+    if (escapingFixed && !createsFixedContainingBlock(clipSt)) return false;
+    if (escapingAbs && clipSt.position === 'static' && !createsFixedContainingBlock(clipSt)) return false;
+    return true;
+  };
+
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
     try {
       const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
       if (typeof el.checkVisibility === 'function') {
-        if (!el.checkVisibility({ checkVisibilityCSS: true })) return false;
-        const r = el.getBoundingClientRect();
-        if (r.width <= 0 && r.height <= 0) return false;
+        if (!el.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) return false;
+      } else {
         const st = win.getComputedStyle(el);
-        return !(st && st.opacity === '0');
+        if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
       }
       const r = el.getBoundingClientRect();
-      if (r.width <= 0 && r.height <= 0) return false;
-      const st = win.getComputedStyle(el);
-      if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+      if (r.width <= 0 || r.height <= 0) {
+        let hasBox = false;
+        if (typeof el.getClientRects === 'function') {
+          const rects = el.getClientRects();
+          for (let i = 0; i < rects.length; i++) {
+            if (rects[i].width > 0 && rects[i].height > 0) { hasBox = true; break; }
+          }
+        }
+        // Keep block wrappers whose own height/width collapsed around floated/absolute children when overflow is visible.
+        if (!hasBox && (r.width > 0 || r.height > 0)) {
+          const est = win.getComputedStyle(el);
+          const clippedSelf = est && (
+            (r.height <= 0 && (est.overflowY === 'hidden' || est.overflowY === 'clip')) ||
+            (r.width <= 0 && (est.overflowX === 'hidden' || est.overflowX === 'clip'))
+          );
+          if (!clippedSelf && el.children && el.children.length > 0) {
+            const kids = el.querySelectorAll('*');
+            for (let ki = 0; ki < kids.length && ki < 32; ki++) {
+              const kr = kids[ki].getBoundingClientRect();
+              if (kr.width > 0 && kr.height > 0) { hasBox = true; break; }
+            }
+          }
+        }
+        if (!hasBox) return false;
+      }
+      // Catch controls clipped completely invisible by collapsed overflow:hidden/clip ancestors across Shadow DOM.
+      // Gate getComputedStyle behind client===0 && scroll>0 so inline/SVG/normal ancestors incur zero style lookups.
+      let anc = flatParentSameDoc(el);
+      for (let d = 0; anc && d < 64; d++, anc = flatParentSameDoc(anc)) {
+        const atag = (anc.tagName || '').toUpperCase();
+        if (atag === 'BODY' || atag === 'HTML') break;
+        if (anc.namespaceURI === 'http://www.w3.org/2000/svg') continue;
+        if ((anc.clientHeight === 0 && anc.scrollHeight > 0) || (anc.clientWidth === 0 && anc.scrollWidth > 0)) {
+          const ast = win.getComputedStyle(anc);
+          if (!ast || ast.display === 'inline' || ast.display === 'contents') continue;
+          const clipY = anc.clientHeight === 0 && anc.scrollHeight > 0 && (ast.overflowY === 'hidden' || ast.overflowY === 'clip');
+          const clipX = anc.clientWidth === 0 && anc.scrollWidth > 0 && (ast.overflowX === 'hidden' || ast.overflowX === 'clip');
+          if ((clipY || clipX) && isClippedByAncestor(el, anc, ast, win)) return false;
+        }
+      }
       return true;
     } catch (e) {
       return el.offsetParent !== null;
     }
   };
 
+  const composedContains = (ancestor, el) => {
+    if (!ancestor || !el) return false;
+    let cur = el;
+    let guard = 0;
+    while (cur && guard++ < 512) {
+      if (cur === ancestor) return true;
+      cur = flatParent(cur);
+    }
+    return false;
+  };
+
+  const getDeepActiveElementForDoc = (doc) => {
+    let cur = doc ? doc.activeElement : null;
+    let guard = 0;
+    while (cur && guard++ < 12) {
+      if (cur.shadowRoot && cur.shadowRoot.activeElement) {
+        cur = cur.shadowRoot.activeElement;
+      } else if ((cur.tagName || '').toUpperCase() === 'IFRAME') {
+        try {
+          const inner = cur.contentDocument && cur.contentDocument.activeElement;
+          if (inner && inner !== cur) { cur = inner; continue; }
+        } catch (e) {}
+        break;
+      } else {
+        break;
+      }
+    }
+    return cur;
+  };
+
+  // Discover active open <dialog:modal> element(s) per Document across light DOM, open Shadow DOM, and same-origin iframes.
+  // When stacked modals exist in a document (including reverse DOM order), prefer the modal containing deep focus;
+  // if none contains focus, keep all open modals active so a top-layer modal is never locked out.
+  const createModalContext = () => {
+    const rawByDoc = new Map();
+    walkElements(document, (el) => {
+      if ((el.tagName || '').toUpperCase() === 'DIALOG' && el.open) {
+        try {
+          if (el.matches && el.matches(':modal')) {
+            const d = el.ownerDocument || document;
+            let list = rawByDoc.get(d);
+            if (!list) { list = []; rawByDoc.set(d, list); }
+            list.push(el);
+          }
+        } catch (e) {}
+      }
+      return true;
+    }, 0, { inShadow: false, inFrame: false });
+    const byDoc = new Map();
+    rawByDoc.forEach((modals, doc) => {
+      if (modals.length <= 1) {
+        byDoc.set(doc, modals);
+        return;
+      }
+      const focused = getDeepActiveElementForDoc(doc);
+      if (focused) {
+        let best = null;
+        for (let i = 0; i < modals.length; i++) {
+          if (composedContains(modals[i], focused)) {
+            if (!best || composedContains(best, modals[i])) best = modals[i];
+          }
+        }
+        if (best) {
+          byDoc.set(doc, [best]);
+          return;
+        }
+      }
+      // When focus left the modal (e.g. blur()), probe top-layer hit-testing (::backdrop covers everything below the topmost modal).
+      if (typeof doc.elementFromPoint === 'function') {
+        const probePts = [[1, 1]];
+        for (let i = 0; i < modals.length; i++) {
+          const mr = modals[i].getBoundingClientRect();
+          if (mr.width > 0 && mr.height > 0) {
+            probePts.push([mr.left + mr.width / 2, mr.top + mr.height / 2]);
+          }
+        }
+        for (let pi = 0; pi < probePts.length; pi++) {
+          let hit = null;
+          try { hit = doc.elementFromPoint(probePts[pi][0], probePts[pi][1]); } catch (e) {}
+          let sd = 0;
+          while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && sd++ < 8) {
+            const inner = hit.shadowRoot.elementFromPoint(probePts[pi][0], probePts[pi][1]);
+            if (!inner || inner === hit) break;
+            hit = inner;
+          }
+          if (!hit) continue;
+          let bestHit = null;
+          for (let i = 0; i < modals.length; i++) {
+            if (composedContains(modals[i], hit)) {
+              if (!bestHit || composedContains(bestHit, modals[i])) bestHit = modals[i];
+            }
+          }
+          if (bestHit) {
+            byDoc.set(doc, [bestHit]);
+            return;
+          }
+        }
+      }
+      byDoc.set(doc, modals);
+    });
+    return { byDoc };
+  };
+
+  // HTML inert attribute + top-layer <dialog>.showModal() occlusion across Shadow DOM (<slot>) and iframes.
+  const isInert = (el, modalCtx) => {
+    if (!el || el.nodeType !== 1) return false;
+    const ctx = modalCtx || createModalContext();
+    let cur = el;
+    let guard = 0;
+    let escapedInertDoc = null;
+    const checkedDocs = [];
+    while (cur && guard++ < 512) {
+      const curDoc = cur.ownerDocument || document;
+      const docModals = ctx.byDoc.get(curDoc);
+      let docSeen = false;
+      for (let i = 0; i < checkedDocs.length; i++) {
+        if (checkedDocs[i] === curDoc) { docSeen = true; break; }
+      }
+      if (!docSeen) {
+        checkedDocs.push(curDoc);
+        if (docModals && docModals.length > 0) {
+          let inside = false;
+          for (let mi = 0; mi < docModals.length; mi++) {
+            if (composedContains(docModals[mi], cur)) { inside = true; break; }
+          }
+          if (!inside) return true;
+        }
+      }
+      // Check cur's own inert attribute BEFORE escaping ancestor inertness at a :modal boundary (a <dialog inert> is itself inert).
+      if (escapedInertDoc !== curDoc) {
+        if (cur.inert === true || (cur.hasAttribute && cur.hasAttribute('inert'))) return true;
+      }
+      if (docModals && docModals.length > 0) {
+        for (let mi = 0; mi < docModals.length; mi++) {
+          if (cur === docModals[mi]) {
+            escapedInertDoc = curDoc;
+            break;
+          }
+        }
+      }
+      cur = flatParent(cur);
+    }
+    return false;
+  };
+
+  const getDeepActiveElement = () => getDeepActiveElementForDoc(document) || document.body;
+
   const BLOCK_TAGS = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|BR|DD|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H1|H2|H3|H4|H5|H6|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TD|TH|TR|UL)$/;
-  const EDITABLE_OR_TEXTBOX_SEL = '[contenteditable="true" i], [contenteditable=""], [contenteditable="plaintext-only" i], [role="textbox" i], select';
+  const EDITABLE_OR_TEXTBOX_SEL = '[contenteditable="true" i], [contenteditable=""], [contenteditable="plaintext-only" i], [role="textbox" i], [role="searchbox" i], [role="spinbutton" i], select';
 
   // Extract label text excluding the associated control and any nested form/contenteditable/textbox controls (H7).
   // Inserts spaces at block/flex/computed-non-inline boundaries and <br> so inline markup (<u>D</u>elete,
@@ -326,17 +571,17 @@
     if (!allowContainerRoot && container.nodeType === 1) {
       if (isContentEditableEl(container)) return '';
       const cRole = ((container.getAttribute && container.getAttribute('role')) || '').toLowerCase();
-      if (cRole === 'textbox') return '';
+      if (isAriaTextRole(cRole)) return '';
       if (skipEditableAncestors && container.closest) {
         try { if (container.closest(EDITABLE_OR_TEXTBOX_SEL)) return ''; } catch (e) {}
       }
     }
     const win = (container.ownerDocument && container.ownerDocument.defaultView) || window;
     const parts = [];
-    const visit = (node, depth) => {
+    const visit = (node, depth, parentVisHidden) => {
       if (!node || node === excludeEl) return;
       if (node.nodeType === 3) {
-        if (node.nodeValue) parts.push(node.nodeValue);
+        if (!parentVisHidden && node.nodeValue) parts.push(node.nodeValue);
         return;
       }
       if (node.nodeType !== 1) return;
@@ -347,7 +592,23 @@
           if (isOwnTextEntryRoot(node)) return;
         } else {
           const role = ((node.getAttribute && node.getAttribute('role')) || '').toLowerCase();
-          if (isContentEditableEl(node) || role === 'textbox') return;
+          if (isContentEditableEl(node) || isAriaTextRole(role)) return;
+        }
+      }
+      let compSt = null;
+      let selfVisHidden = Boolean(parentVisHidden);
+      if (allowContainerRoot && node !== container) {
+        if (win.getComputedStyle) {
+          try {
+            compSt = win.getComputedStyle(node);
+            if (compSt && compSt.display === 'none') return;
+            if (compSt) {
+              if (compSt.visibility === 'hidden' || compSt.visibility === 'collapse') selfVisHidden = true;
+              else if (compSt.visibility === 'visible') selfVisHidden = false;
+            }
+          } catch (e) {}
+        } else if (node.hidden || (tag === 'DIALOG' && !node.open)) {
+          return;
         }
       }
       let isSep = false;
@@ -356,30 +617,60 @@
           isSep = true;
         } else if (win.getComputedStyle) {
           try {
-            const disp = win.getComputedStyle(node).display || '';
+            const disp = (compSt || win.getComputedStyle(node)).display || '';
             if (disp && !disp.startsWith('inline') && disp !== 'contents') isSep = true;
           } catch (e) {}
         }
       }
-      if (isSep) parts.push(' ');
+      if (isSep && !selfVisHidden) parts.push(' ');
       if (tag === 'BR') return;
-      const kids = node.childNodes;
-      for (let i = 0; i < kids.length; i++) {
-        visit(kids[i], depth + 1);
+      if (allowContainerRoot && node !== container && tag === 'DETAILS' && !node.open) {
+        const dkids = node.children || [];
+        for (let i = 0; i < dkids.length; i++) {
+          if ((dkids[i].tagName || '').toUpperCase() === 'SUMMARY') {
+            visit(dkids[i], depth + 1, selfVisHidden);
+            break;
+          }
+        }
+        if (isSep && !selfVisHidden) parts.push(' ');
+        return;
       }
-      if (isSep) parts.push(' ');
+      if (node.shadowRoot) {
+        const srKids = node.shadowRoot.childNodes;
+        for (let i = 0; i < srKids.length; i++) {
+          visit(srKids[i], depth + 1, selfVisHidden);
+        }
+      } else if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {
+        const assigned = node.assignedNodes({ flatten: true });
+        if (assigned && assigned.length > 0) {
+          for (let i = 0; i < assigned.length; i++) {
+            visit(assigned[i], depth + 1, selfVisHidden);
+          }
+        } else {
+          const kids = node.childNodes;
+          for (let i = 0; i < kids.length; i++) {
+            visit(kids[i], depth + 1, selfVisHidden);
+          }
+        }
+      } else {
+        const kids = node.childNodes;
+        for (let i = 0; i < kids.length; i++) {
+          visit(kids[i], depth + 1, selfVisHidden);
+        }
+      }
+      if (isSep && !selfVisHidden) parts.push(' ');
     };
-    visit(container, 0);
+    visit(container, 0, false);
     return parts.join('').replace(/\s+/g, ' ').trim();
   };
 
   // Extract text of a non-sensitive contenteditable editor while skipping ONLY sensitive nested controls (preserves
-  // rich-text <p> blocks and harmless contenteditable="false" chips such as @mentions).
+  // rich-text <p> blocks and harmless contenteditable="false" chips such as @mentions, including across Shadow DOM/<slot>).
   const extractEditorValueSafe = (editorEl) => {
     if (!editorEl) return '';
     const parts = [];
-    const visit = (node) => {
-      if (!node) return;
+    const visit = (node, depth) => {
+      if (!node || depth > 24) return;
       if (node.nodeType === 3) {
         if (node.nodeValue) parts.push(node.nodeValue);
         return;
@@ -391,13 +682,24 @@
       const isBlock = BLOCK_TAGS.test(tag);
       if (isBlock && node !== editorEl) parts.push(' ');
       if (tag === 'BR') return;
-      const kids = node.childNodes;
-      for (let i = 0; i < kids.length; i++) {
-        visit(kids[i]);
+      if (node.shadowRoot) {
+        const srKids = node.shadowRoot.childNodes;
+        for (let i = 0; i < srKids.length; i++) visit(srKids[i], depth + 1);
+      } else if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {
+        const assigned = node.assignedNodes({ flatten: true });
+        if (assigned && assigned.length > 0) {
+          for (let i = 0; i < assigned.length; i++) visit(assigned[i], depth);
+        } else {
+          const kids = node.childNodes;
+          for (let i = 0; i < kids.length; i++) visit(kids[i], depth);
+        }
+      } else {
+        const kids = node.childNodes;
+        for (let i = 0; i < kids.length; i++) visit(kids[i], depth);
       }
       if (isBlock && node !== editorEl) parts.push(' ');
     };
-    visit(editorEl);
+    visit(editorEl, 0);
     return parts.join('').replace(/\s+/g, ' ').trim();
   };
 
@@ -458,13 +760,22 @@
 
   const getLabelFor = (el, root, labelMap) => safeSlice(getLabelForRaw(el, root, labelMap), 120);
 
+  const hasDescendantShadow = (el) => {
+    if (!el || !el.children || el.children.length === 0 || !el.getElementsByTagName) return false;
+    const all = el.getElementsByTagName('*');
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].shadowRoot) return true;
+    }
+    return false;
+  };
+
   const getElText = (el) => {
     if (!el) return '';
     if (isSensitiveInput(el) || hasSensitiveAncestor(el)) {
       const safe = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title'))) || '';
       return String(safe).replace(/\s+/g, ' ').trim();
     }
-    if (isContentEditableEl(el) && el.children && el.children.length > 0) {
+    if (isContentEditableEl(el) && (el.shadowRoot || (el.children && el.children.length > 0))) {
       const edTxt = extractEditorValueSafe(el);
       if (edTxt) return edTxt;
       const safeEd = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt'))) || '';
@@ -485,10 +796,10 @@
       const imgTxt = (el.getAttribute && (el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title'))) || el.value || '';
       return String(imgTxt).replace(/\s+/g, ' ').trim();
     }
-    // Never leak nested sensitive input/select/contenteditable/textbox text through an outer interactive container (e.g. div[role=button]).
-    if (el.children && el.children.length > 0 && el.querySelector) {
+    // Never leak nested or slotted sensitive input/select/contenteditable/textbox text through an outer interactive container.
+    if (el.shadowRoot || (el.children && el.children.length > 0 && el.querySelector)) {
       try {
-        if (el.querySelector('input, textarea, select, [contenteditable], [role="textbox" i]')) {
+        if (el.shadowRoot || hasDescendantShadow(el) || el.querySelector('input, textarea, select, [contenteditable], [role="textbox" i], [role="searchbox" i], [role="spinbutton" i]')) {
           const clean = extractLabelTextExcluding(el, null, true);
           if (clean) return clean;
           const safeAttr = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt'))) || '';
@@ -544,11 +855,12 @@
         if (checkThis) {
           const sensAnc = hasSensitiveAncestor(cur);
           const ownTextRoot = isOwnTextEntryRoot(cur);
+          const hasSh = Boolean(cur.shadowRoot || hasDescendantShadow(cur));
           const fullTxt = getElText(cur);
-          // Internal unredacted text check for non-text controls inside a sensitive textbox/contenteditable (e.g. <button>Delete</button>);
-          // returned label stays redacted when sensAnc is true.
-          const rawGuardTxt = (sensAnc && !ownTextRoot)
-            ? String(cur.innerText || cur.value || cur.textContent || '').replace(/\s+/g, ' ').trim()
+          // Internal unredacted text check for non-text controls inside sensitive containers or Shadow hosts slotting into sensitive inputs;
+          // returned label stays redacted when triggered only via rawGuardTxt.
+          const rawGuardTxt = (!ownTextRoot && (sensAnc || hasSh))
+            ? String(cur.innerText || cur.value || (sensAnc ? cur.textContent : '') || '').replace(/\s+/g, ' ').trim()
             : '';
           const childSepTxt = (cur.children && cur.children.length > 0 && !ownTextRoot)
             ? extractLabelTextExcluding(cur, null, true, 'children')
@@ -752,14 +1064,18 @@
     return 'false';
   };
 
-  const setNativeValue = (el, val, allowSubmit) => {
+  const setNativeValue = (el, val, allowSubmit, modalCtx) => {
     const doc = el.ownerDocument || document;
     const win = doc.defaultView || window;
     const tag = (el.tagName || '').toUpperCase();
     const strVal = String(val);
+    const mctx = modalCtx || createModalContext();
     if (isCheckableControl(el)) {
       const chkGuard = checkSubmitGuard(el, allowSubmit === true);
       if (chkGuard) return chkGuard;
+      if (isInert(el, mctx)) {
+        return { ok: false, error: 'INERT', mode: 'checkable' };
+      }
       if (isDisabledControl(el)) {
         return { ok: false, error: 'DISABLED', mode: 'checkable' };
       }
@@ -796,11 +1112,15 @@
     }
     const cmView = findCm6View(el);
     if (cmView) {
+      if (isInert(el, mctx)) return { ok: false, error: 'INERT', mode: 'cm6' };
+      if (isDisabledControl(el)) return { ok: false, error: 'DISABLED', mode: 'cm6' };
       cmView.dispatch({ changes: { from: 0, to: cmView.state.doc.length, insert: strVal } });
       const sensCm = isSensitiveInput(el);
       return { mode: 'cm6', value: sensCm ? '[REDACTED]' : safeSlice(cmView.state.doc.toString(), 80), redacted: sensCm || undefined, length: cmView.state.doc.length };
     }
     if (isContentEditableEl(el)) {
+      if (isInert(el, mctx)) return { ok: false, error: 'INERT', mode: 'contenteditable' };
+      if (isDisabledControl(el)) return { ok: false, error: 'DISABLED', mode: 'contenteditable' };
       try { el.focus(); } catch (e) {}
       let usedExec = false;
       try {
@@ -810,22 +1130,29 @@
         sel.removeAllRanges();
         sel.addRange(range);
         if (typeof doc.execCommand === 'function') {
-          usedExec = doc.execCommand('insertText', false, strVal);
+          usedExec = strVal === ''
+            ? doc.execCommand('delete', false)
+            : doc.execCommand('insertText', false, strVal);
         }
       } catch (e) {}
-      if (!usedExec) {
+      const remText = el.innerText || el.textContent || '';
+      const hadRealText = remText.trim().length > 0;
+      if (!usedExec || (strVal === '' && hadRealText)) {
         el.textContent = strVal;
         el.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
       }
       el.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
       el.dispatchEvent(new win.Event('blur', { bubbles: true, composed: true }));
-      const got = el.innerText || el.textContent || '';
+      const rawGot = el.innerText || el.textContent || '';
+      const got = (strVal === '' && rawGot.trim().length === 0) ? '' : rawGot;
       const sensCe = isSensitiveInput(el);
       return { mode: 'contenteditable', value: sensCe ? '[REDACTED]' : safeSlice(got, 80), redacted: sensCe || undefined, length: got.length };
     }
     if (tag === 'SELECT') {
       const selGuard = checkSubmitGuard(el, allowSubmit === true);
       if (selGuard) return selGuard;
+      if (isInert(el, mctx)) return { ok: false, error: 'INERT', mode: 'select' };
+      if (isDisabledControl(el)) return { ok: false, error: 'DISABLED', mode: 'select' };
       const sensSel = isSensitiveInput(el);
       const hit = findSelectOption(el, strVal);
       if (!hit) {
@@ -871,6 +1198,8 @@
         length: (el.value || '').length,
       };
     }
+    if (isInert(el, mctx)) return { ok: false, error: 'INERT', mode: 'input' };
+    if (isDisabledControl(el)) return { ok: false, error: 'DISABLED', mode: 'input' };
     const proto = tag === 'TEXTAREA'
       ? win.HTMLTextAreaElement.prototype
       : win.HTMLInputElement.prototype;
@@ -897,38 +1226,66 @@
     return { mode: 'input', value: sens ? '[REDACTED]' : safeSlice(el.value || '', 80), redacted: sens || undefined, length: (el.value || '').length };
   };
 
-  const findControlDeep = (key, allowHidden) => {
+  const pickActiveCss = (sel, modalCtx) => {
+    const all = queryAllDeep(sel);
+    let inertFallback = null;
+    for (let i = 0; i < all.length; i++) {
+      if (!isInert(all[i], modalCtx)) return { el: all[i], inertFallback: null };
+      if (!inertFallback) inertFallback = all[i];
+    }
+    return { el: null, inertFallback };
+  };
+
+  const findControlDeep = (key, allowHidden, modalCtx) => {
     if (typeof key !== 'string' || key.trim().length === 0) {
       return { ok: false, error: 'EMPTY_KEY' };
     }
     if (isRefSpec(key)) return resolveRef(key);
+    const mctx = modalCtx || createModalContext();
     if (key.startsWith('css:')) {
-      const el = queryDeep(key.slice(4));
+      const p = pickActiveCss(key.slice(4), mctx);
+      const el = p.el || p.inertFallback;
       return el ? { ok: true, el } : { ok: false, error: 'MISSING' };
     }
     const esc = CSS.escape(key);
-    let el = document.getElementById(key) || queryDeep('#' + esc) || queryDeep('[name="' + esc + '"]');
-    if (el) return { ok: true, el };
-    if (key === 'file' || key === 'resume' || key === 'cv') {
-      el = queryDeep('input[type="file"]');
-      if (el) return { ok: true, el };
+    let exactInert = null;
+    const byId = document.getElementById(key);
+    if (byId && !isInert(byId, mctx)) return { ok: true, el: byId };
+    if (byId) exactInert = byId;
+    const directSels = ['#' + esc, '[name="' + esc + '"]'];
+    if (key === 'file' || key === 'resume' || key === 'cv') directSels.push('input[type="file"]');
+    directSels.push('[aria-label="' + esc + '"]', '[placeholder="' + esc + '"]');
+    for (let si = 0; si < directSels.length; si++) {
+      const p = pickActiveCss(directSels[si], mctx);
+      if (p.el) return { ok: true, el: p.el };
+      if (!exactInert && p.inertFallback) exactInert = p.inertFallback;
     }
-    el = queryDeep('[aria-label="' + esc + '"]') || queryDeep('[placeholder="' + esc + '"]');
-    if (el) return { ok: true, el };
     const needle = key.toLowerCase();
-    const candidates = queryAllDeepMeta('input, textarea, select, ' + CONTENTEDITABLE_SEL + ', [role="combobox"], [role="textbox"]');
+    const candidates = queryAllDeepMeta('input, textarea, select, ' + CONTENTEDITABLE_SEL + ', [role="combobox"], [role="textbox"], [role="searchbox"], [role="spinbutton"]');
+    let partialMatch = null;
+    let labelInert = null;
     for (let i = 0; i < candidates.length; i++) {
       const c = candidates[i];
       if (!allowHidden && c.el.type !== 'file' && !isVisible(c.el)) continue;
       const lbl = getLabelFor(c.el, c.root).toLowerCase();
-      if (lbl && (lbl === needle || lbl.includes(needle))) {
-        return { ok: true, el: c.el };
+      if (!lbl) continue;
+      if (lbl === needle) {
+        if (!isInert(c.el, mctx)) return { ok: true, el: c.el };
+        if (!exactInert) exactInert = c.el;
+      } else if (!partialMatch && lbl.includes(needle)) {
+        if (!isInert(c.el, mctx)) partialMatch = c.el;
+        else if (!labelInert) labelInert = c.el;
       }
     }
+    // Never redirect an inert exact ID/name/label match to an unrelated partial label match.
+    if (exactInert) return { ok: true, el: exactInert };
+    if (partialMatch) return { ok: true, el: partialMatch };
     if (/[[\].#>:()]/.test(key)) {
-      const cssEl = queryDeep(key);
-      if (cssEl) return { ok: true, el: cssEl };
+      const p = pickActiveCss(key, mctx);
+      if (p.el) return { ok: true, el: p.el };
+      if (!labelInert && p.inertFallback) labelInert = p.inertFallback;
     }
+    if (labelInert) return { ok: true, el: labelInert };
     return { ok: false, error: 'MISSING' };
   };
 
@@ -937,66 +1294,83 @@
   INTERACTIVE_ROLES.link = 1;
   INTERACTIVE_ROLES.tab = 1;
   INTERACTIVE_ROLES.menuitem = 1;
+  INTERACTIVE_ROLES.menuitemcheckbox = 1;
+  INTERACTIVE_ROLES.menuitemradio = 1;
+  INTERACTIVE_ROLES.option = 1;
+  INTERACTIVE_ROLES.treeitem = 1;
   INTERACTIVE_ROLES.checkbox = 1;
   INTERACTIVE_ROLES.radio = 1;
   INTERACTIVE_ROLES.switch = 1;
   INTERACTIVE_ROLES.combobox = 1;
   INTERACTIVE_ROLES.textbox = 1;
+  INTERACTIVE_ROLES.searchbox = 1;
+  INTERACTIVE_ROLES.spinbutton = 1;
+  INTERACTIVE_ROLES.slider = 1;
 
   // Fast O(1) check replacing CSS el.matches(INTERACTIVE_SEL) on every DOM node (~10x faster on large DOMs)
   const isInteractiveEl = (el) => {
     const tag = (el.tagName || '').toUpperCase();
-    if (tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'SUMMARY') return true;
     if (tag === 'A') return el.hasAttribute('href');
     if (tag === 'INPUT') return (el.type || '').toLowerCase() !== 'hidden';
     const role = el.getAttribute && el.getAttribute('role');
-    if (role && INTERACTIVE_ROLES[role]) return true;
+    if (role && INTERACTIVE_ROLES[role.toLowerCase()]) return true;
     if (el.hasAttribute && el.hasAttribute('contenteditable')) return isContentEditableEl(el);
     return false;
   };
 
-  // H7: Redact sensitive contenteditable values (including plaintext-only and 1-char values) by DOM traversal.
-  // Accepts optional preScannedSensNodes from snapshot()/read() single-pass walk to avoid a second full-DOM walk.
-  const extractRedactedBodyText = (preScannedSensNodes) => {
+  // H7: Redact sensitive contenteditable/ARIA-textbox values and extract visible text across open Shadow DOM & same-origin iframes.
+  // Keeps the zero-overhead document.body.innerText fast path when there are no sensitive nodes, Shadow DOMs, or non-empty iframes.
+  const extractRedactedBodyText = (preScannedSensNodes, preHasShadowOrFrame) => {
     if (!document.body) return '';
     let sensNodes;
+    let hasShadowOrFrame = Boolean(preHasShadowOrFrame);
     if (preScannedSensNodes) {
       sensNodes = preScannedSensNodes;
     } else {
       sensNodes = [];
-      walkElements(document, (el) => {
+      walkElements(document, (el, meta) => {
+        if (meta.inShadow || el.shadowRoot) hasShadowOrFrame = true;
+        else if (meta.inFrame && (el.tagName || '').toUpperCase() === 'BODY' && el.firstChild) hasShadowOrFrame = true;
         if (isSensitiveBodyNode(el)) {
           sensNodes.push(el);
         }
         return true;
       }, 0, { inShadow: false, inFrame: false });
     }
-    if (sensNodes.length === 0) {
+    if (sensNodes.length === 0 && !hasShadowOrFrame) {
       return sanitizeSurrogates((document.body.innerText || '').replace(/\n{3,}/g, '\n\n').trim());
     }
-    const isSensNode = (node) => {
-      for (let i = 0; i < sensNodes.length; i++) {
-        if (sensNodes[i] === node) return true;
-      }
-      return false;
-    };
     const chunks = [];
-    const walkText = (node) => {
-      if (!node) return;
+    const visited = typeof WeakSet === 'function' ? new WeakSet() : null;
+    const walkText = (node, depth, preserveWs) => {
+      if (!node || depth > 24) return;
       if (node.nodeType === 3) {
-        if (node.nodeValue) chunks.push(node.nodeValue);
+        const val = node.nodeValue;
+        if (!val) return;
+        chunks.push(preserveWs ? val : val.replace(/[ \t\r\n]+/g, ' '));
         return;
       }
       if (node.nodeType !== 1) return;
+      if (visited) {
+        if (visited.has(node)) return;
+        visited.add(node);
+      }
       const tag = (node.tagName || '').toUpperCase();
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' ||
           tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') return;
-      if (node.hidden) return;
+      if (node.hidden || (tag === 'DIALOG' && !node.open)) return;
+      const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+      let nextPreserveWs = preserveWs;
       try {
-        const st = window.getComputedStyle && window.getComputedStyle(node);
-        if (st && (st.display === 'none' || st.visibility === 'hidden')) return;
+        const st = win.getComputedStyle && win.getComputedStyle(node);
+        if (st) {
+          if (st.display === 'none' || st.visibility === 'hidden') return;
+          const ws = st.whiteSpace || '';
+          nextPreserveWs = ws.startsWith('pre') || ws === 'break-spaces';
+        }
       } catch (e) {}
-      if (isSensNode(node)) {
+      if (isSensitiveBodyNode(node)) {
         const hasVal = ((node.innerText || node.textContent || '').trim()).length > 0;
         if (hasVal) chunks.push('[REDACTED]');
         if (BLOCK_TAGS.test(tag)) chunks.push('\n');
@@ -1006,11 +1380,46 @@
         chunks.push('\n');
         return;
       }
+      if (tag === 'DETAILS' && !node.open) {
+        const kids = node.children || [];
+        for (let i = 0; i < kids.length; i++) {
+          if ((kids[i].tagName || '').toUpperCase() === 'SUMMARY') {
+            walkText(kids[i], depth, nextPreserveWs);
+            chunks.push('\n');
+            break;
+          }
+        }
+        return;
+      }
+      if (tag === 'IFRAME') {
+        try {
+          const idoc = node.contentDocument;
+          if (idoc && idoc.body) {
+            chunks.push('\n');
+            walkText(idoc.body, depth + 1, false);
+            chunks.push('\n');
+          }
+        } catch (e) {}
+        return;
+      }
+      if (node.shadowRoot) {
+        const srKids = node.shadowRoot.childNodes;
+        for (let i = 0; i < srKids.length; i++) walkText(srKids[i], depth + 1, nextPreserveWs);
+        if (BLOCK_TAGS.test(tag)) chunks.push('\n');
+        return;
+      }
+      if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {
+        const assigned = node.assignedNodes({ flatten: true });
+        if (assigned && assigned.length > 0) {
+          for (let i = 0; i < assigned.length; i++) walkText(assigned[i], depth, nextPreserveWs);
+          return;
+        }
+      }
       const kids = node.childNodes;
-      for (let i = 0; i < kids.length; i++) walkText(kids[i]);
+      for (let i = 0; i < kids.length; i++) walkText(kids[i], depth, nextPreserveWs);
       if (BLOCK_TAGS.test(tag)) chunks.push('\n');
     };
-    walkText(document.body);
+    walkText(document.body, 0, false);
     return sanitizeSurrogates(chunks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim());
   };
 
@@ -1018,10 +1427,15 @@
 
   const compactHref = (href) => {
     if (!href) return '';
+    if (/^\s*javascript:/i.test(href)) return '';
     try {
+      const u = new URL(href, location.href);
       const orig = location.origin;
-      if (orig && orig !== 'null' && href.startsWith(orig + '/')) {
-        return href.slice(orig.length);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && orig && orig !== 'null' && u.origin === orig) {
+        if (u.pathname === location.pathname && u.search === location.search && u.hash) {
+          return u.hash;
+        }
+        return u.pathname + u.search + u.hash;
       }
     } catch (e) {}
     return href;
@@ -1034,8 +1448,11 @@
     if (e.name && e.name !== e.id) s += '[name=' + e.name + ']';
     const primary = e.text || e.label || '';
     if (primary) s += ' ' + compactQuote(primary);
-    if (e.label && e.text && e.label !== e.text) s += ' lbl=' + compactQuote(e.label);
-    if (e.href) s += ' ' + compactHref(e.href);
+    if (e.label && e.text && e.label.toLowerCase() !== e.text.toLowerCase()) s += ' lbl=' + compactQuote(e.label);
+    if (e.href) {
+      const ch = compactHref(e.href);
+      if (ch && ch !== primary && e.href !== primary) s += ' ' + ch;
+    }
     if (e.checked === true) s += ' [x]';
     else if (e.checked === false) s += ' [ ]';
     else if (e.checked === 'mixed') s += ' [-]';
@@ -1115,8 +1532,10 @@
     const refs = [];
     const crossOriginFrames = [];
     const sensCeNodes = [];
+    const modalCtx = createModalContext();
     const labelMap = new Map();
     const deferredLabelRefs = [];
+    let hasShadowOrFrame = false;
     let truncatedRefs = false;
 
     const recordLabelFor = (labelEl, root) => {
@@ -1127,22 +1546,15 @@
       if (!m[f]) m[f] = labelEl;
     };
 
-    walkElements(document, (el, meta, root) => {
+    const pushInteractiveRef = (el, meta, root) => {
       const tagUpper = (el.tagName || '').toUpperCase();
-      if (tagUpper === 'LABEL') {
-        recordLabelFor(el, root);
-      }
-      if (!interactiveOnly && isSensitiveBodyNode(el)) {
-        sensCeNodes.push(el);
-      }
-      if (truncatedRefs) return true; // keep walking for crossOriginFrames & sensCeNodes without touching layout!
-      if (!isInteractiveEl(el)) return true;
       const tag = tagUpper.toLowerCase();
       const isFile = tag === 'input' && el.type === 'file';
-      if (!isFile && !isVisible(el)) return true;
+      if (!isFile && !isVisible(el)) return;
+      if (store.byEl && store.byEl.has(el)) return;
       if (refs.length >= maxRefs) {
         truncatedRefs = true;
-        return true;
+        return;
       }
       const reused = reuseRefs ? prevStore.byEl.get(el) : null;
       let refId;
@@ -1154,7 +1566,8 @@
       }
       store.byId[refId] = el;
       if (store.byEl) store.byEl.set(el, refId);
-      const role = (el.getAttribute && el.getAttribute('role'))
+      const rawRole = el.getAttribute && el.getAttribute('role');
+      const role = (rawRole ? rawRole.toLowerCase() : '')
         || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'select' ? 'combobox' : tag === 'textarea' ? 'textbox' : (el.type || tag));
       const text = (tag === 'input' || tag === 'textarea' || tag === 'select')
         ? ''
@@ -1166,14 +1579,13 @@
       if (label && label !== text) entry.label = label;
       if (el.id) {
         entry.id = el.id;
-        // If a <label for="id"> appears AFTER this control in DOM order, patch label after walk finishes (0 extra queries!)
         if (!label && isLabelableTag(tagUpper)) deferredLabelRefs.push({ entry, el, root, text });
       }
       if (el.name) entry.name = el.name;
       if (tag === 'a' && el.href) entry.href = el.href;
       if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
         entry.checked = Boolean(el.checked);
-      } else if (role === 'checkbox' || role === 'radio' || role === 'switch') {
+      } else if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
         const ac = el.getAttribute && el.getAttribute('aria-checked');
         if (ac === 'true') entry.checked = true;
         else if (ac === 'false') entry.checked = false;
@@ -1185,12 +1597,12 @@
         } else if (el.value) {
           entry.value = isSensitiveInput(el) ? '[REDACTED]' : safeSlice(el.value, 100);
         }
-      } else if (isContentEditableEl(el)) {
+      } else if (isContentEditableEl(el) || isAriaTextRole(role)) {
         if (isSensitiveInput(el)) {
           const cv = (el.innerText || el.textContent || '').trim();
           if (cv) entry.value = '[REDACTED]';
-        } else {
-          const cv = (el.children && el.children.length > 0)
+        } else if (isContentEditableEl(el)) {
+          const cv = (el.shadowRoot || (el.children && el.children.length > 0))
             ? extractEditorValueSafe(el)
             : (el.innerText || el.textContent || '').trim();
           if (cv) entry.value = safeSlice(cv, 100);
@@ -1208,6 +1620,22 @@
       if (meta.inShadow) entry.inShadow = true;
       if (meta.inFrame) entry.inFrame = true;
       refs.push(entry);
+    };
+
+    walkElements(document, (el, meta, root) => {
+      const tagUpper = (el.tagName || '').toUpperCase();
+      if (meta.inShadow || el.shadowRoot) hasShadowOrFrame = true;
+      else if (meta.inFrame && tagUpper === 'BODY' && el.firstChild) hasShadowOrFrame = true;
+      if (tagUpper === 'LABEL') {
+        recordLabelFor(el, root);
+      }
+      if (!interactiveOnly && isSensitiveBodyNode(el)) {
+        sensCeNodes.push(el);
+      }
+      if (truncatedRefs) return true; // keep walking for crossOriginFrames & sensCeNodes without touching layout!
+      if (!isInteractiveEl(el)) return true;
+      if (isInert(el, modalCtx)) return true;
+      pushInteractiveRef(el, meta, root);
       return true;
     }, 0, { inShadow: false, inFrame: false }, (iframeEl) => {
       if (crossOriginFrames.length >= 20 || !isVisible(iframeEl)) return;
@@ -1235,7 +1663,7 @@
     window.__sctlRefSeq = refSeq;
     window.__sctlRefs = store;
 
-    const fullText = interactiveOnly ? '' : extractRedactedBodyText(sensCeNodes);
+    const fullText = interactiveOnly ? '' : extractRedactedBodyText(sensCeNodes, hasShadowOrFrame);
     const slicedText = interactiveOnly ? '' : safeSlice(fullText, maxText);
     const textTruncated = !interactiveOnly && fullText.length > maxText;
     const fullTextHash = interactiveOnly ? '' : fnv1a(fullText);
@@ -1451,6 +1879,7 @@
       truncated: false,
     };
     let sensCeNodes = null;
+    let hasShadowOrFrame = false;
     if (includeLinks || includeButtons || includeForms) {
       const links = includeLinks ? [] : null;
       const buttons = includeButtons ? [] : null;
@@ -1460,6 +1889,8 @@
       sensCeNodes = [];
       walkElements(document, (el, meta, root) => {
         const tag = (el.tagName || '').toUpperCase();
+        if (meta.inShadow || el.shadowRoot) hasShadowOrFrame = true;
+        else if (meta.inFrame && tag === 'BODY' && el.firstChild) hasShadowOrFrame = true;
         if (labelMap && tag === 'LABEL') {
           const f = el.htmlFor || (el.getAttribute && el.getAttribute('for'));
           if (f) {
@@ -1528,7 +1959,7 @@
       if (buttons) out.buttons = buttons;
       if (forms) out.forms = forms;
     }
-    const text = extractRedactedBodyText(sensCeNodes);
+    const text = extractRedactedBodyText(sensCeNodes, hasShadowOrFrame);
     out.textLength = text.length;
     out.text = safeSlice(text, maxChars);
     out.truncated = text.length > maxChars;
@@ -1539,6 +1970,7 @@
     const o = opts || {};
     const literalText = Boolean(o.literalText);
     const strict = Boolean(o.strict);
+    const modalCtx = createModalContext();
     const findTargets = (q, css) => {
       if (!q) return { matches: [] };
       if (isRefSpec(q)) {
@@ -1546,7 +1978,14 @@
         if (!r.ok) return { refError: r.error, matches: [] };
         return { matches: [r.el] };
       }
-      if (css) return { matches: queryAllDeep(q) };
+      if (css) {
+        const all = queryAllDeep(q);
+        const active = [];
+        for (let i = 0; i < all.length; i++) {
+          if (!isInert(all[i], modalCtx)) active.push(all[i]);
+        }
+        return { matches: active.length > 0 ? active : all };
+      }
       const re = compileMatcher(q, literalText);
       const qLower = String(q).trim().toLowerCase();
       const matchSelector = (sel, preferInnermost) => {
@@ -1555,7 +1994,7 @@
         const partial = [];
         for (let i = 0; i < nl.length; i++) {
           const e = nl[i];
-          if (!isVisible(e)) continue;
+          if (!isVisible(e) || isInert(e, modalCtx)) continue;
           const txt = getElText(e);
           if (!txt) continue;
           if (txt.toLowerCase() === qLower) exact.push(e);
@@ -1581,7 +2020,7 @@
         return ex.length > 0 ? ex.concat(pt) : pt;
       };
       let hits = matchSelector(
-        'button, a, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="treeitem"], summary, label, input[type="button"], input[type="submit"]',
+        'button, a, [role="button"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="treeitem"], [role="searchbox"], [role="spinbutton"], [role="slider"], summary, label, input[type="button"], input[type="submit"]',
         false
       );
       if (hits.length === 0) {
@@ -1621,6 +2060,9 @@
     const label = safeSlice(getElText(el), 100);
     const guard = checkSubmitGuard(el, allowSubmit === true);
     if (guard) return safeStringify(guard);
+    if (isInert(el, modalCtx)) {
+      return safeStringify({ ok: false, error: 'INERT', label, tag: el.tagName, url: location.href });
+    }
     if (isDisabledControl(el)) {
       return safeStringify({ ok: false, error: 'DISABLED', label, tag: el.tagName, url: location.href });
     }
@@ -1642,11 +2084,15 @@
     const chkList = checks || [];
     let allOk = true;
     let anyBlocked = false;
+    let modalCtx = createModalContext();
+    let mutatedAny = false;
     const filled = {};
     for (const [key, val] of Object.entries(vals)) {
-      const found = findControlDeep(key, false);
+      if (mutatedAny) modalCtx = createModalContext();
+      const found = findControlDeep(key, false, modalCtx);
       if (!found.ok) { filled[key] = { ok: false, error: found.error || 'MISSING' }; allOk = false; continue; }
-      const info = setNativeValue(found.el, val, allow);
+      const info = setNativeValue(found.el, val, allow, modalCtx);
+      mutatedAny = true;
       const entry = Object.assign({ ok: info.ok !== false }, info);
       if (!entry.ok) {
         allOk = false;
@@ -1656,9 +2102,12 @@
     }
     const attached = {};
     for (const [key, info] of Object.entries(fileMap)) {
-      const found = findControlDeep(key, true);
+      if (mutatedAny) modalCtx = createModalContext();
+      const found = findControlDeep(key, true, modalCtx);
       const el = found.ok ? found.el : null;
       if (!el || el.type !== 'file') { attached[key] = { ok: false, error: found.ok ? 'MISSING_FILE_INPUT' : (found.error || 'MISSING_FILE_INPUT') }; allOk = false; continue; }
+      if (isInert(el, modalCtx)) { attached[key] = { ok: false, error: 'INERT' }; allOk = false; continue; }
+      if (isDisabledControl(el)) { attached[key] = { ok: false, error: 'DISABLED' }; allOk = false; continue; }
       const doc = el.ownerDocument || document;
       const win = doc.defaultView || window;
       const bin = atob(info.b64);
@@ -1670,12 +2119,14 @@
       el.files = dt.files;
       el.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
       el.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
+      mutatedAny = true;
       attached[key] = { ok: true, count: el.files.length, name: el.files[0]?.name || '', size: el.files[0]?.size || 0 };
     }
     const checked = {};
     for (let i = 0; i < chkList.length; i++) {
+      if (mutatedAny) modalCtx = createModalContext();
       const key = chkList[i];
-      const found = findControlDeep(key, false);
+      const found = findControlDeep(key, false, modalCtx);
       if (!found.ok) { checked[key] = { ok: false, error: found.error || 'MISSING' }; allOk = false; continue; }
       const el = found.el;
       if (!isCheckableControl(el)) {
@@ -1690,6 +2141,11 @@
         anyBlocked = true;
         continue;
       }
+      if (isInert(el, modalCtx)) {
+        checked[key] = { ok: false, error: 'INERT' };
+        allOk = false;
+        continue;
+      }
       if (isDisabledControl(el)) {
         const isNativeChk = (el.tagName || '').toUpperCase() === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
         const curState = isNativeChk ? (el.checked ? 'true' : 'false') : readAriaCheckedState(el);
@@ -1700,7 +2156,7 @@
       // M5: Native <input type=checkbox|radio> checks ONLY el.checked (never fooled by stale aria-checked="true"!)
       const isNativeChk = (el.tagName || '').toUpperCase() === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
       const currentlyChecked = isNativeChk ? Boolean(el.checked) : (readAriaCheckedState(el) === 'true');
-      if (!currentlyChecked) firePointerClick(el);
+      if (!currentlyChecked) { firePointerClick(el); mutatedAny = true; }
       const finState = isNativeChk ? (el.checked ? 'true' : 'false') : readAriaCheckedState(el);
       if (finState !== 'true') {
         if (!isNativeChk) {
@@ -1718,12 +2174,13 @@
     return safeStringify(out);
   };
 
-  const collectOptionsFromContainer = (container) => {
+  const collectOptionsFromContainer = (container, modalCtx) => {
     const out = [];
     if (!container || !isVisible(container)) return out;
+    const mctx = modalCtx || createModalContext();
     walkElements(container, (el) => {
       try {
-        if (el.matches && el.matches('[role="option"], [role="menuitemradio"], [role="menuitem"]') && isVisible(el)) {
+        if (el.matches && el.matches('[role="option"], [role="menuitemradio"], [role="menuitem"]') && isVisible(el) && !isInert(el, mctx)) {
           out.push(el);
         }
       } catch (e) {}
@@ -1732,7 +2189,8 @@
     return out;
   };
 
-  const resolveScopedOptionCandidates = (combo) => {
+  const resolveScopedOptionCandidates = (combo, modalCtx) => {
+    const mctx = modalCtx || createModalContext();
     // 1. Explicit aria-controls / aria-owns linkage (M4: NEVER fall back to unrelated listboxes if IDs are declared!)
     if (combo && combo.isConnected && combo.getAttribute) {
       const idsRaw = ((combo.getAttribute('aria-controls') || '') + ' ' + (combo.getAttribute('aria-owns') || '')).trim();
@@ -1746,7 +2204,7 @@
           if (!id) continue;
           const node = (root && root.getElementById ? root.getElementById(id) : null) || (doc.getElementById ? doc.getElementById(id) : null);
           if (node) {
-            const sub = collectOptionsFromContainer(node);
+            const sub = collectOptionsFromContainer(node, mctx);
             for (let j = 0; j < sub.length; j++) opts.push(sub[j]);
           }
         }
@@ -1758,32 +2216,32 @@
       const localBoxes = [];
       walkElements(localHost, (el) => {
         try {
-          if (el !== combo && el.matches && el.matches('[role="listbox"], [role="menu"]') && isVisible(el)) {
+          if (el !== combo && el.matches && el.matches('[role="listbox"], [role="menu"]') && isVisible(el) && !isInert(el, mctx)) {
             localBoxes.push(el);
           }
         } catch (e) {}
         return true;
       }, 0, { inShadow: false, inFrame: false });
       if (localBoxes.length === 1) {
-        return { scoped: true, opts: collectOptionsFromContainer(localBoxes[0]) };
+        return { scoped: true, opts: collectOptionsFromContainer(localBoxes[0], mctx) };
       }
     }
-    // 3. Global fallback ONLY when unambiguous (at most 1 visible listbox/menu in the page)
+    // 3. Global fallback ONLY when unambiguous (at most 1 visible non-inert listbox/menu in the page)
     const allBoxes = queryAllDeep('[role="listbox"], [role="menu"]');
     const visBoxes = [];
     for (let i = 0; i < allBoxes.length; i++) {
-      if (isVisible(allBoxes[i])) visBoxes.push(allBoxes[i]);
+      if (isVisible(allBoxes[i]) && !isInert(allBoxes[i], mctx)) visBoxes.push(allBoxes[i]);
     }
     if (visBoxes.length > 1) {
       return { ambiguous: true, count: visBoxes.length, opts: [] };
     }
     if (visBoxes.length === 1) {
-      return { scoped: false, opts: collectOptionsFromContainer(visBoxes[0]) };
+      return { scoped: false, opts: collectOptionsFromContainer(visBoxes[0], mctx) };
     }
     const looseOpts = queryAllDeep('[role="option"], [role="menuitemradio"], [role="menuitem"]');
     const visLoose = [];
     for (let i = 0; i < looseOpts.length; i++) {
-      if (isVisible(looseOpts[i])) visLoose.push(looseOpts[i]);
+      if (isVisible(looseOpts[i]) && !isInert(looseOpts[i], mctx)) visLoose.push(looseOpts[i]);
     }
     return { scoped: false, opts: visLoose };
   };
@@ -1803,7 +2261,8 @@
     } else if (window.__sctlActiveCombo && window.__sctlActiveCombo.isConnected) {
       combo = window.__sctlActiveCombo;
     }
-    const cand = resolveScopedOptionCandidates(combo);
+    const modalCtx = createModalContext();
+    const cand = resolveScopedOptionCandidates(combo, modalCtx);
     if (cand.ambiguous) {
       return safeStringify({ ok: false, pending: false, error: 'AMBIGUOUS_LISTBOX', target: spec, wanted: targetVal, visibleListboxes: cand.count });
     }
@@ -1828,13 +2287,23 @@
 
   const select = (spec, isCss, valueOrLabel, allowSubmit) => {
     const targetVal = String(valueOrLabel);
-    const found = isCss ? (queryDeep(spec) ? { ok: true, el: queryDeep(spec) } : { ok: false, error: 'MISSING' }) : findControlDeep(spec, false);
+    const modalCtx = createModalContext();
+    let found;
+    if (isCss) {
+      const p = pickActiveCss(spec, modalCtx);
+      const picked = p.el || p.inertFallback;
+      found = picked ? { ok: true, el: picked } : { ok: false, error: 'MISSING' };
+    } else {
+      found = findControlDeep(spec, false, modalCtx);
+    }
     if (!found.ok) return safeStringify({ ok: false, error: found.error || 'MISSING', target: spec });
     const el = found.el;
     const guard = checkSubmitGuard(el, allowSubmit === true);
     if (guard) return safeStringify(guard);
+    if (isInert(el, modalCtx)) return safeStringify({ ok: false, error: 'INERT', target: spec });
+    if (isDisabledControl(el)) return safeStringify({ ok: false, error: 'DISABLED', target: spec });
     if ((el.tagName || '').toUpperCase() === 'SELECT') {
-      const res = setNativeValue(el, targetVal, allowSubmit === true);
+      const res = setNativeValue(el, targetVal, allowSubmit === true, modalCtx);
       if (res.blocked) return safeStringify(res);
       if (!res.matched) {
         return safeStringify({
@@ -1862,6 +2331,7 @@
     const m = modifiers || {};
     const rawK = String(key);
     const k = (rawK === '\r' || rawK === '\n') ? 'Enter' : rawK;
+    const modalCtx = createModalContext();
     let el = null;
     if (selector) {
       if (isRefSpec(selector)) {
@@ -1869,12 +2339,12 @@
         if (!r.ok) return safeStringify({ ok: false, error: r.error, selector });
         el = r.el;
       } else {
-        el = queryDeep(selector);
+        const p = pickActiveCss(selector, modalCtx);
+        el = p.el || p.inertFallback;
         if (!el) return safeStringify({ ok: false, error: 'NOT_FOUND', selector });
       }
-      try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
     } else {
-      el = document.activeElement || document.body;
+      el = getDeepActiveElement();
     }
     if (!el) return safeStringify({ ok: false, error: 'NO_ACTIVE_ELEMENT' });
     if ((k === 'Enter' || k === ' ' || k === 'Space' || k === 'Spacebar') && allowSubmit !== true) {
@@ -1897,6 +2367,12 @@
           }
         }
       }
+    }
+    if (isInert(el, modalCtx)) {
+      return safeStringify({ ok: false, error: 'INERT', selector: selector || '' });
+    }
+    if (selector) {
+      try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
     }
     const doc = el.ownerDocument || document;
     const win = doc.defaultView || window;
@@ -1949,15 +2425,19 @@
 
   const upload = (selector, info) => {
     const sel = selector || 'input[type="file"]';
+    const modalCtx = createModalContext();
     let el = null;
     if (isRefSpec(sel)) {
       const r = resolveRef(sel);
       if (!r.ok) return safeStringify({ ok: false, error: r.error, selector: sel });
       el = r.el;
     } else {
-      el = queryDeep(sel);
+      const p = pickActiveCss(sel, modalCtx);
+      el = p.el || p.inertFallback;
     }
     if (!el || el.type !== 'file') return safeStringify({ ok: false, error: 'MISSING_FILE_INPUT', selector: sel });
+    if (isInert(el, modalCtx)) return safeStringify({ ok: false, error: 'INERT', selector: sel });
+    if (isDisabledControl(el)) return safeStringify({ ok: false, error: 'DISABLED', selector: sel });
     const doc = el.ownerDocument || document;
     const win = doc.defaultView || window;
     const bin = atob(info.b64);
@@ -2047,27 +2527,33 @@
     return safeStringify({ ok: true, coalesced: steps.length, receipt });
   };
 
-  const resolveTargetForOs = (query, isCss, literalText, strict) => {
+  const resolveTargetForOs = (query, isCss, literalText, strict, modalCtx) => {
     if (!query) return { ok: false, error: 'NOT_FOUND', query };
     if (isRefSpec(query)) {
       const r = resolveRef(query);
       if (!r.ok) return { ok: false, error: r.error, query };
       return { ok: true, el: r.el, matchCount: 1 };
     }
+    const mctx = modalCtx || createModalContext();
     if (isCss) {
-      const hits = queryAllDeep(query);
-      if (hits.length === 0) return { ok: false, error: 'NOT_FOUND', query };
-      if (strict && hits.length > 1) return { ok: false, ambiguous: true, error: 'AMBIGUOUS', query, count: hits.length };
-      return { ok: true, el: hits[0], matchCount: hits.length };
+      const all = queryAllDeep(query);
+      const hits = [];
+      for (let i = 0; i < all.length; i++) {
+        if (!isInert(all[i], mctx)) hits.push(all[i]);
+      }
+      const chosen = hits.length > 0 ? hits : all;
+      if (chosen.length === 0) return { ok: false, error: 'NOT_FOUND', query };
+      if (strict && chosen.length > 1) return { ok: false, ambiguous: true, error: 'AMBIGUOUS', query, count: chosen.length };
+      return { ok: true, el: chosen[0], matchCount: chosen.length };
     }
     const re = compileMatcher(query, literalText);
     const qLower = String(query).trim().toLowerCase();
-    const nl = queryAllDeep('button, a, input, textarea, select, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="link"], label, [draggable="true"]');
+    const nl = queryAllDeep('button, a, input, textarea, select, summary, [role="button"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="link"], label, [draggable="true"]');
     const exact = [];
     const partial = [];
     for (let i = 0; i < nl.length; i++) {
       const e = nl[i];
-      if (!isVisible(e)) continue;
+      if (!isVisible(e) || isInert(e, mctx)) continue;
       const txt = getElText(e);
       if (!txt) continue;
       if (txt.toLowerCase() === qLower) exact.push(e);
@@ -2108,13 +2594,17 @@
 
   const locateForOs = (query, isCss, allowSubmit, opts) => {
     const o = opts || {};
-    const res = resolveTargetForOs(query, isCss, Boolean(o.literalText), Boolean(o.strict));
+    const modalCtx = createModalContext();
+    const res = resolveTargetForOs(query, isCss, Boolean(o.literalText), Boolean(o.strict), modalCtx);
     if (!res.ok) return safeStringify(res);
     const el = res.el;
     const label = safeSlice(getElText(el), 100);
     if (o.checkSubmit) {
       const guard = checkSubmitGuard(el, allowSubmit === true);
       if (guard) return safeStringify(guard);
+    }
+    if (isInert(el, modalCtx)) {
+      return safeStringify({ ok: false, error: 'INERT', label, tag: el.tagName });
     }
     if (o.focus) {
       try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
@@ -2224,10 +2714,13 @@
   };
 
   const locatePairForOs = (fromQuery, toQuery, isCss) => {
-    const r1 = resolveTargetForOs(fromQuery, isCss, false, false);
+    const modalCtx = createModalContext();
+    const r1 = resolveTargetForOs(fromQuery, isCss, false, false, modalCtx);
     if (!r1.ok) return safeStringify({ ok: false, error: r1.error || 'NOT_FOUND', which: 'from', query: fromQuery });
-    const r2 = resolveTargetForOs(toQuery, isCss, false, false);
+    if (isInert(r1.el, modalCtx)) return safeStringify({ ok: false, error: 'INERT', which: 'from', query: fromQuery });
+    const r2 = resolveTargetForOs(toQuery, isCss, false, false, modalCtx);
     if (!r2.ok) return safeStringify({ ok: false, error: r2.error || 'NOT_FOUND', which: 'to', query: toQuery });
+    if (isInert(r2.el, modalCtx)) return safeStringify({ ok: false, error: 'INERT', which: 'to', query: toQuery });
     // Scroll source into view first, then only scroll target if off-screen, then measure BOTH at final scroll
     try { r1.el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (e) {}
     const preTo = measureViewportRect(r2.el, false);

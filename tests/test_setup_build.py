@@ -258,7 +258,7 @@ class TestBuildAndSetup(unittest.TestCase):
         t6_us = int(round(tail["tasks"]["T6_parallel_4tabs"]["chrome_ctl_pipe"]["p50_ms"] * 1000))
         self.assertRegex(hero, rf"(?<![\d.,]){t2_us} µs React snapshots\b")
         self.assertRegex(hero, rf"(?<![\d.,]){t5b_us} µs synchronous click-and-diff\b")
-        self.assertRegex(hero, rf"Four parallel tab snapshots in {t6_us} µs\b")
+        self.assertRegex(hero, rf"four parallel tab snapshots in {t6_us} µs\b")
 
         cli_ratio = int(round(
             comp["tasks"]["T6_parallel_4tabs"]["agent_browser"]["p50_ms"]
@@ -279,7 +279,10 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertRegex(hero, rf"(?<![\d.,]){cli_ratio}x faster than Vercel's `agent-browser` CLI-to-CLI on four-tab snapshots\b")
         self.assertRegex(hero, rf"(?<![\d.,]){pipe_t6_ratio}x in persistent `pipe` mode\b")
         self.assertRegex(hero, rf"(?<![\d.,]){tok_pct}% fewer output tokens than Chrome DevTools MCP on click-and-diff\b")
-        self.assertRegex(hero, rf"(?<![\d.,]){snap_tok_pct}% `--interactive` compact snapshot vs full accessibility tree\b")
+        self.assertRegex(
+            hero,
+            rf"(?<![\d.,]){snap_tok_pct}% fewer on a single React snapshot\*\* \(`--interactive` compact snapshot vs full accessibility tree\)",
+        )
 
         def fmt_ms(v: float) -> str:
             return f"{v:.2f}"
@@ -572,6 +575,370 @@ class TestBuildAndSetup(unittest.TestCase):
         finally:
             if orig_use is not None:
                 os.environ["MAC_USE_SHARE_DIR"] = orig_use
+
+    def test_repo_invariants_and_context_budget(self) -> None:
+        # 1. src/safari-runtime.js must never call Array.from (sites like Goodreads monkey-patch it)
+        runtime_js = (REPO / "src" / "safari-runtime.js").read_text(encoding="utf-8")
+        self.assertEqual(_find_js_array_from_violations(runtime_js), [])
+        self.assertTrue(
+            _find_js_array_from_violations(runtime_js + "\nconst leaked = Array.from(nodes);\n"),
+            "Array.from guard must catch planted violations after regex literals in real safari-runtime.js",
+        )
+        self.assertTrue(
+            _find_js_array_from_violations('const q = s.replace(/"/g, "\\\\"");\nconst xs = Array.from(nodes);\n'),
+            "Array.from guard must not be blinded by quote characters inside regex literals",
+        )
+        self.assertTrue(
+            _find_js_array_from_violations('const xs = s.startsWith("//") ? Array.from(nodes) : [];\n'),
+            "Array.from guard must not be blinded by // inside string literals",
+        )
+        self.assertEqual(
+            _find_js_array_from_violations("// Never use Array.from\n/* Array.from */\ncopy(nodes); // avoid Array.from(nodes)\n"),
+            [],
+        )
+
+        # 2. src/safari-ctld.m must serialize all AESendMessage and *Locked calls on serial gAEQueue with off-queue sleeps
+        ctld_src = (REPO / "src" / "safari-ctld.m").read_text(encoding="utf-8")
+        self.assertEqual(_find_ae_queue_violations(ctld_src), [])
+        self.assertTrue(
+            any("lookupSafariPidLocked()" in v for v in _find_ae_queue_violations(
+                ctld_src + "\nstatic void leakedOffQueue(void) { lookupSafariPidLocked(); }\n"
+            )),
+            "gAEQueue guard must catch off-queue call to lookupSafariPidLocked (defined right after @end)",
+        )
+        patched_pid = ctld_src.replace(
+            "static pid_t lookupSafariPidLocked(void) {",
+            "static pid_t lookupSafariPidLocked(void) {\n    usleep(1000);",
+            1,
+        )
+        self.assertNotEqual(patched_pid, ctld_src)
+        self.assertTrue(
+            any("blocking usleep()" in v and "lookupSafariPidLocked" in v for v in _find_ae_queue_violations(patched_pid)),
+            "gAEQueue guard must catch blocking sleep inside lookupSafariPidLocked",
+        )
+        patched_helper = ctld_src.replace(
+            "static NSString *runtimeTabKey(int w, int t, NSString *url) {",
+            "static NSString *runtimeTabKey(int w, int t, NSString *url) {\n    usleep(1000);",
+            1,
+        )
+        self.assertNotEqual(patched_helper, ctld_src)
+        self.assertTrue(
+            any("blocking usleep()" in v and "runtimeTabKey" in v for v in _find_ae_queue_violations(patched_helper)),
+            "gAEQueue guard must catch blocking sleep in helpers called transitively on gAEQueue (e.g. runtimeTabKey)",
+        )
+
+        serial_hdr = 'gAEQueue = dispatch_queue_create("x", DISPATCH_QUEUE_SERIAL);\n'
+        long_pad = " " * 320
+        self.assertTrue(
+            any("DISPATCH_QUEUE_SERIAL" in v for v in _find_ae_queue_violations(
+                'gAEQueue = dispatch_queue_create("x", DISPATCH_QUEUE_CONCURRENT);\n'
+            )),
+            "gAEQueue guard must reject non-serial queue",
+        )
+        self.assertTrue(
+            any("AESendMessage" in v for v in _find_ae_queue_violations(
+                serial_hdr + "static void f(void) { AESendMessage(&e, &r, 0, 0); }\n"
+            )),
+            "gAEQueue guard must catch unguarded AESendMessage",
+        )
+        self.assertTrue(
+            any("AESendMessage" in v for v in _find_ae_queue_violations(
+                serial_hdr
+                + "static void f(void) {\n"
+                + "    dispatch_sync(gAEQueue, savedBlock);\n"
+                + "    if (1) { AESendMessage(&e, &r, 0, 0); }\n"
+                + "}\n"
+            )),
+            "pending_ae must reset at semicolon so later blocks are not treated as on gAEQueue",
+        )
+        self.assertTrue(
+            any("blocking usleep()" in v for v in _find_ae_queue_violations(
+                serial_hdr + f"void\n{long_pad}\naeLongHeaderLocked(void)\n{{\n    usleep(1000);\n}}\n"
+            )),
+            "gAEQueue guard must catch blocking sleep in non-static/multi-line *Locked helper",
+        )
+        self.assertTrue(
+            any("blocking usleep()" in v for v in _find_ae_queue_violations(
+                serial_hdr + "static void f(void) { dispatch_sync(gAEQueue, ^{ usleep(1000); }); }\n"
+            )),
+            "gAEQueue guard must catch blocking sleep inside dispatch_sync(gAEQueue, ...)",
+        )
+        self.assertTrue(
+            any("blocking usleep()" in v for v in _find_ae_queue_violations(
+                serial_hdr
+                + "static void f(void) {\n"
+                + "    aePipeline(1, 5.0, ^OSStatus(NSUInteger i, pid_t p, AppleEvent *e) { usleep(1000); return 0; },\n"
+                + "               ^(NSUInteger i, const AppleEvent *r, OSStatus err) {});\n"
+                + "}\n"
+            )),
+            "gAEQueue guard must catch blocking sleep inside aePipeline callbacks",
+        )
+        self.assertTrue(
+            any("aeLongHeaderLocked()" in v for v in _find_ae_queue_violations(
+                serial_hdr
+                + f"void\n{long_pad}\naeLongHeaderLocked(void)\n{{\n}}\n"
+                + "static void caller(void) { aeLongHeaderLocked(); }\n"
+            )),
+            "gAEQueue guard must catch off-queue call to non-static/multi-line *Locked helper",
+        )
+
+        # 3. Exact byte-budget ratchet on AGENTS.md (fails on growth and on slack so shrinks lower the ceiling)
+        agents_bytes = (REPO / "AGENTS.md").stat().st_size
+        self.assertLessEqual(
+            agents_bytes,
+            AGENTS_MD_BUDGET_BYTES,
+            f"AGENTS.md is {agents_bytes} B (budget {AGENTS_MD_BUDGET_BYTES} B); move rules to tests/code instead of adding prose",
+        )
+        self.assertEqual(
+            agents_bytes,
+            AGENTS_MD_BUDGET_BYTES,
+            f"AGENTS.md shrank to {agents_bytes} B (budget {AGENTS_MD_BUDGET_BYTES} B); lower AGENTS_MD_BUDGET_BYTES to {agents_bytes}",
+        )
+
+
+AGENTS_MD_BUDGET_BYTES = 1453
+
+
+def _strip_c_comments_and_strings(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif c == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            if i < n:
+                out.append("  ")
+                i += 2
+        elif c in ('"', "'"):
+            q = c
+            out.append(" ")
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    out.append("\n" if text[i + 1] == "\n" else "  ")
+                    i += 2
+                elif text[i] == q:
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _strip_js_comments(js_source: str) -> str:
+    # Preserve line numbers; strip /* */ blocks and per-line // comments outside quotes/regex literals
+    # so /"/g or "//" never blind later lines or code on the same line.
+    def _blank(match: re.Match[str]) -> str:
+        return "".join("\n" if ch == "\n" else " " for ch in match.group(0))
+
+    no_block = re.sub(r"/\*[\s\S]*?\*/", _blank, js_source)
+    out_lines: list[str] = []
+    for line in no_block.split("\n"):
+        i, n = 0, len(line)
+        in_str: str | None = None
+        in_regex = False
+        in_class = False
+        prev_sig = ""
+        cut = n
+        while i < n:
+            ch = line[i]
+            if in_str is not None:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                    prev_sig = ch
+            elif in_regex:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == "[":
+                    in_class = True
+                elif ch == "]":
+                    in_class = False
+                elif ch == "/" and not in_class:
+                    in_regex = False
+                    prev_sig = ")"
+            else:
+                if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                    cut = i
+                    break
+                if ch in ('"', "'", "`"):
+                    in_str = ch
+                elif ch == "/" and prev_sig in ("", "(", "[", "{", ",", "=", ":", ";", "!", "?", "&", "|", "^", "+", "-", "*", "%", "~", "<", ">"):
+                    in_regex = True
+                    in_class = False
+                elif not ch.isspace():
+                    prev_sig = ch
+            i += 1
+        out_lines.append(line[:cut] + (" " * (n - cut)))
+    return "\n".join(out_lines)
+
+
+def _find_js_array_from_violations(js_source: str) -> list[str]:
+    clean = _strip_js_comments(js_source)
+    hits: list[str] = []
+    for m in re.finditer(r"\bArray\s*\.\s*from\b", clean):
+        line_no = clean.count("\n", 0, m.start()) + 1
+        hits.append(f"line {line_no}: Array.from forbidden in safari-runtime.js (use indexed loops)")
+    return hits
+
+
+def _extract_top_level_fn_name(header: str) -> str | None:
+    # Strip preprocessor (#...) and ObjC directive (@end, @interface, ...) lines before locating (.
+    cleaned = re.sub(r"(?m)^[ \t]*(?:#[^\n]*|@\w+[^\n]*)$", "", header)
+    paren = cleaned.find("(")
+    if paren == -1:
+        return None
+    before = cleaned[:paren].strip()
+    if not before or before.startswith(("typedef", "struct", "enum", "union")):
+        return None
+    m = re.search(r"([A-Za-z_]\w*)\s*$", before)
+    return m.group(1) if m else None
+
+
+def _find_ae_queue_violations(objc_source: str) -> list[str]:
+    clean = _strip_c_comments_and_strings(objc_source)
+    violations: list[str] = []
+    if not re.search(r"\bgAEQueue\s*=\s*dispatch_queue_create\s*\([^;]*\bDISPATCH_QUEUE_SERIAL\b", clean):
+        violations.append("gAEQueue must be created with DISPATCH_QUEUE_SERIAL")
+
+    tokens = list(re.finditer(r"[A-Za-z_]\w*|\{|\}|\(|\)|;|\n", clean))
+
+    # First pass: collect all top-level function definitions and *Locked helpers (static or non-static, single or multi-line).
+    fn_defs: set[str] = set()
+    locked_fns: set[str] = set()
+    depth = 0
+    hdr_start = 0
+    for m in tokens:
+        tok = m.group(0)
+        if tok == "{":
+            if depth == 0:
+                fn = _extract_top_level_fn_name(clean[hdr_start : m.start()])
+                if fn:
+                    fn_defs.add(fn)
+                    if "Locked" in fn:
+                        locked_fns.add(fn)
+            depth += 1
+        elif tok == "}":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                hdr_start = m.end()
+        elif tok == ";" and depth == 0:
+            hdr_start = m.end()
+
+    # Second pass: verify direct AESendMessage/*Locked/sleep rules and build call graph for transitive on-queue sleeps.
+    fn_calls: dict[str, set[str]] = {f: set() for f in fn_defs}
+    fn_sleeps: dict[str, list[tuple[int, str]]] = {f: [] for f in fn_defs}
+    on_queue_roots: set[str] = set(locked_fns)
+
+    depth = 0
+    paren_depth = 0
+    hdr_start = 0
+    cur_fn: str | None = None
+    cur_locked = False
+    ae_depths: list[int] = []
+    pending_ae = False
+    pending_pipeline = False
+    pipeline_call_parens: list[int] = []
+    pipeline_cb_depths: list[int] = []
+    line_no = 1
+
+    for m in tokens:
+        tok = m.group(0)
+        if tok == "\n":
+            line_no += 1
+            continue
+        if tok == ";":
+            pending_ae = False
+            pending_pipeline = False
+            if depth == 0:
+                hdr_start = m.end()
+            continue
+        if tok == "(":
+            paren_depth += 1
+            if pending_pipeline:
+                pipeline_call_parens.append(paren_depth)
+                pending_pipeline = False
+            continue
+        if tok == ")":
+            if pipeline_call_parens and paren_depth == pipeline_call_parens[-1]:
+                pipeline_call_parens.pop()
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if tok == "{":
+            if depth == 0:
+                cur_fn = _extract_top_level_fn_name(clean[hdr_start : m.start()])
+                cur_locked = bool(cur_fn and "Locked" in cur_fn)
+            depth += 1
+            if pending_ae:
+                ae_depths.append(depth)
+                pending_ae = False
+            elif pipeline_call_parens:
+                pipeline_cb_depths.append(depth)
+            continue
+        if tok == "}":
+            if ae_depths and depth == ae_depths[-1]:
+                ae_depths.pop()
+            if pipeline_cb_depths and depth == pipeline_cb_depths[-1]:
+                pipeline_cb_depths.pop()
+            depth = max(0, depth - 1)
+            if depth == 0:
+                cur_fn = None
+                cur_locked = False
+                hdr_start = m.end()
+            continue
+
+        if tok in ("dispatch_sync", "dispatch_async") and re.match(r"\s*\(\s*gAEQueue\b", clean[m.end() : m.end() + 60]):
+            pending_ae = True
+        if tok in ("aePipeline", "aePipelineChunk") and depth > 0 and clean[m.end() : m.end() + 20].lstrip().startswith("("):
+            pending_pipeline = True
+
+        in_ae = cur_locked or bool(ae_depths)
+        in_ae_or_pipeline_cb = in_ae or bool(pipeline_cb_depths)
+        if clean[m.end() : m.end() + 20].lstrip().startswith("("):
+            if cur_fn in fn_calls and tok in fn_defs:
+                fn_calls[cur_fn].add(tok)
+            if cur_fn in fn_sleeps and tok in ("usleep", "nanosleep", "sleep") and not in_ae_or_pipeline_cb:
+                fn_sleeps[cur_fn].append((line_no, tok))
+            if in_ae_or_pipeline_cb and tok in fn_defs:
+                on_queue_roots.add(tok)
+
+            if tok == "AESendMessage" and not in_ae:
+                violations.append(f"line {line_no} ({cur_fn}): AESendMessage must run on serial gAEQueue")
+            elif tok in ("usleep", "nanosleep", "sleep") and in_ae_or_pipeline_cb:
+                violations.append(f"line {line_no} ({cur_fn}): blocking {tok}() must run off gAEQueue")
+            elif tok in locked_fns and not in_ae and depth > 0:
+                violations.append(f"line {line_no} ({cur_fn}): {tok}() must be called on gAEQueue")
+
+    # Third pass: flag blocking sleeps in helper functions reachable transitively from gAEQueue contexts.
+    reachable = set(on_queue_roots)
+    queue = list(on_queue_roots)
+    while queue:
+        fn = queue.pop()
+        for callee in fn_calls.get(fn, ()):
+            if callee not in reachable:
+                reachable.add(callee)
+                queue.append(callee)
+    for fn in sorted(reachable):
+        for sline, stok in fn_sleeps.get(fn, ()):
+            violations.append(f"line {sline} ({fn}): blocking {stok}() in helper reachable on gAEQueue")
+
+    return violations
 
 
 if __name__ == "__main__":

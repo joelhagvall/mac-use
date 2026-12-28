@@ -453,6 +453,24 @@ static void printText(const char *s, size_t n) {
     }
 }
 
+// Prints single-line sanitized text for compact listings (collapses ASCII/C1 controls and Unicode line breaks to single spaces).
+static void printCompactText(const char *s, size_t n, bool leadingSpace) {
+    bool pendingSpace = false, emitted = false;
+    for (size_t i = 0, used; i < n; i += used) {
+        uint32_t cp = utf8Next(s + i, n - i, &used);
+        if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;
+        if (cp <= 0x20 || (cp >= 0x7F && cp <= 0x9F) || cp == 0x2028 || cp == 0x2029) {
+            if (emitted) pendingSpace = true;
+            continue;
+        }
+        if (!emitted && leadingSpace) outChar(' ');
+        else if (pendingSpace) { outChar(' '); pendingSpace = false; }
+        char out[4];
+        outWrite(out, utf8Put(out, cp));
+        emitted = true;
+    }
+}
+
 // ---------------------------------------------------------------- sockets
 
 typedef struct {
@@ -1964,7 +1982,8 @@ static J *readTab(Conn *c, long long max, bool links, bool forms, bool buttons) 
             "if(window.__sctl&&window.__sctl.v===7&&window.__sctl.build===\"%s\"&&window.__sctl.read)return window.__sctl.read({max,links:false,forms:false,buttons:false});",
             gRuntimeBuild);
         bufStr(&js,
-            "if(document.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i],[role=\"textbox\" i],select'))return '__NEED_FULL__';"
+            "if(document.querySelector('[contenteditable=\"true\" i],[contenteditable=\"\"],[contenteditable=\"plaintext-only\" i],[role=\"textbox\" i],[role=\"searchbox\" i],[role=\"spinbutton\" i],select,iframe'))return '__NEED_FULL__';"
+            "if(document.documentElement){const tw=document.createTreeWalker(document.documentElement,1);for(let n=tw.currentNode;n;n=tw.nextNode()){if(n.shadowRoot)return '__NEED_FULL__';}}"
             "const fix=(s)=>{let o='',l=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF){if(i+1<s.length){const n=s.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF){i++;continue;}}o+=s.slice(l,i)+'\\uFFFD';l=i+1;}else if(c>=0xDC00&&c<=0xDFFF){o+=s.slice(l,i)+'\\uFFFD';l=i+1;}}return l?o+s.slice(l):s;};"
             "const cut=(s,m)=>{if(s.length<=m)return fix(s);let e=m;if(e>0){const c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}return fix(s.slice(0,e));};"
             "const raw=document.body?(document.body.innerText||''):'';"
@@ -2931,7 +2950,7 @@ static bool strInList(const char *s, const char *const *list) {
 static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *valued, const char **values) {
     static const char *const noFlags[] = {NULL};
     static const char *const fLaunch[] = {"--headless", "--profile", NULL};
-    static const char *const fTabs[] = {"--tsv", "--urls", NULL};
+    static const char *const fTabs[] = {"--tsv", "--urls", "--compact", NULL};
     static const char *const fRead[] = {"--max", "--max-text", "--compact", "--links", "--forms", "--buttons", NULL};
     static const char *const fReadAll[] = {"--max", "--max-text", "--compact", NULL};
     static const char *const fSnap[] = {"--max", "--max-text", "--max-refs", "--compact", "--diff", "--interactive", "--interactive-only", NULL};
@@ -3020,7 +3039,7 @@ static void printUsage(void) {
     const char *u =
         "Usage: chrome-ctl [--port 9222] <command> [args...]\n"
         "Commands: launch [--headless] [--profile DIR] [url], status, stop, pipe,\n"
-        "          tabs, read [--compact], read-all [--compact], snapshot [--compact] [--diff], snapshot-all [--compact],\n"
+        "          tabs [--compact], read [--compact], read-all [--compact], snapshot [--compact] [--diff], snapshot-all [--compact],\n"
         "          click [--snapshot], fill [--click Q] [--snapshot], press, scroll, batch [--snapshot], parallel, eval, wait,\n"
         "          open [--wait] [--fast] [--snapshot], navigate [--wait] [--fast] [--snapshot], close\n"
         "Options:  --settle immediate|adaptive, --wait-until STR, --timeout SEC\n"
@@ -3089,13 +3108,28 @@ static int showCompactActionSnap(const J *out, const char *lead) {
 
 static int cmdTabs(const Client *cl, const Args *a) {
     bool urls = flag(a, "--urls");
+    bool tsv = flag(a, "--tsv");
+    bool compact = flag(a, "--compact");
+    if (tsv && compact) { setErr("Cannot combine --tsv and --compact"); return usageFail(); }
     J *tabs = listTabs(cl, a->npos ? a->pos[0] : "");
     if (!tabs) return fail();
     if (gPipeMode && (!a->npos || !*a->pos[0])) {
         poolSyncTabs(tabs);
         if (gBrowserReady && gBrowserPort == cl->port) liveTabsSyncFromList(tabs);
     }
-    if (flag(a, "--tsv")) {
+    if (compact) {
+        for (J *t = tabs->first; t; t = t->next) {
+            J *url = jGet(t, "url"), *title = jGet(t, "title");
+            outStr(jGet(t, "window")->s); outChar(':'); outStr(jGet(t, "tab")->s);
+            if (jTruthy(jGet(t, "active"))) outChar('*');
+            outChar(' ');
+            printCompactText(jText(url), url->n, false);
+            if (!urls && title && title->n > 0) printCompactText(jText(title), title->n, true);
+            outChar('\n');
+        }
+        return 0;
+    }
+    if (tsv) {
         for (J *t = tabs->first; t; t = t->next) {
             J *url = jGet(t, "url"), *title = jGet(t, "title");
             outStr(jGet(t, "window")->s); outChar(':'); outStr(jGet(t, "tab")->s); outChar('\t');

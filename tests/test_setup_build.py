@@ -80,6 +80,43 @@ class TestBuildAndSetup(unittest.TestCase):
                 if name in CORE_DAEMONS:
                     self.assertTrue(os.access(p, os.X_OK), f"daemon not executable: {name}")
 
+            # Verify chrome-ctl readFd accepts exact MAX_MESSAGE_BYTES and rejects MAX_MESSAGE_BYTES + 1 without leaking.
+            lim_bin = tmp / "bin" / "chrome-ctl-lim"
+            c_res = subprocess.run(
+                [
+                    "clang", "-O1", "-Wall", "-Wextra", "-Werror",
+                    f'-DDEFAULT_SHARE_DIR="{REPO / "src"}"',
+                    '-DMAC_USE_VERSION="test"',
+                    "-DMAX_MESSAGE_BYTES=256",
+                    str(REPO / "src" / "chrome-ctl.c"),
+                    "-o", str(lim_bin),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(c_res.returncode, 0, c_res.stderr)
+            exact_payload = "[" + (" " * 254) + "]"
+            self.assertEqual(len(exact_payload), 256)
+            p_over = subprocess.run(
+                [str(lim_bin), "--port", "1", "batch", "active", "-"],
+                input=exact_payload + " ",
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_over.returncode, 2, p_over.stderr)
+            self.assertIn("Input exceeds maximum size", p_over.stderr)
+            p_exact = subprocess.run(
+                [str(lim_bin), "--port", "1", "batch", "active", "-"],
+                input="{" + (" " * 254) + "}",
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotIn("Input exceeds maximum size", p_exact.stderr)
+            self.assertIn("batch payload must be a JSON array", p_exact.stderr)
+
     def test_packaging_docs_and_privacy_hygiene(self) -> None:
         for rel in (
             "VERSION",

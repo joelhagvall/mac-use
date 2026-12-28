@@ -4,10 +4,22 @@
   if (window.__sctl && window.__sctl.v === 7 && window.__sctl.build === WANTED_BUILD) return 'ok';
 
   const SUBMIT_GUARD_RE = /(?:^|[^\p{L}\p{N}_])(submit|send(\s+application)?|apply\s+now|confirm|pay|purchase|checkout|check\s+out|place\s+(your\s+)?order|complete\s+(your\s+)?order|(make|complete)\s+(your\s+)?payment|order(\s+now)?|buy(\s+now)?|transfer(\s+funds)?|withdraw(\s+funds)?|publish|subscribe|delete|remove|destroy|bekräfta|skicka(\s+in)?|betala|(lägg|slutför|genomför)\s+(din\s+|ditt\s+)?(köp(et)?|beställning(en)?|betalning(en)?)|beställ|till\s+kassan|lägg\s+order|överför|publicera|prenumerera|radera|ta\s+bort|köp)(?=$|[^\p{L}\p{N}_])/iu;
-  const matchesSubmitGuard = (s) => Boolean(s && SUBMIT_GUARD_RE.test(String(s).normalize('NFC')));
+  const INVISIBLE_FORMAT_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+  const collapseWs = (s) => String(s).replace(/\s+/g, ' ').trim();
+  // Used only inside checkSubmitGuard: collapses non-BOM whitespace while trimming edges (.trim()) so empty BOM labels still fall back,
+  // and keeps internal U+FEFF intact for Del\uFEFFete matching without regressing global text/label/redaction lookups.
+  const WS_NO_BOM_RE = /[ \t\r\n\f\v\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/g;
+  const collapseWsKeepBom = (s) => String(s).replace(WS_NO_BOM_RE, ' ').trim();
+  const matchesSubmitGuard = (s) => {
+    if (!s) return false;
+    const nfc = String(s).normalize('NFC');
+    if (SUBMIT_GUARD_RE.test(nfc)) return true;
+    const stripped = nfc.replace(INVISIBLE_FORMAT_RE, '');
+    return stripped !== nfc && SUBMIT_GUARD_RE.test(stripped.normalize('NFC'));
+  };
   const SENSITIVE_FIELD_RE = /(?:passw|pwd|lösenord|losenord|secret|token|cvv|cvc|csc|pin\b|ssn|personnummer|credit[-_ ]?card|card[-_ ]?num|(?:^|[^a-z])cc[-_ ]?(?:num|number|no\b|exp|csc|cvv|cvc)|kortnummer|expir(?:y|ation)(?:[-_ ]?date)?|utgångsdatum|iban|kontonummer|bankkonto|bankid|passphrase|api[-_ ]?key|security[-_ ]?code|verification[-_ ]?code)/i;
   const SENSITIVE_AUTOCOMPLETE_RE = /\b(?:current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp|cc-exp-month|cc-exp-year|cc-name|cc-given-name|cc-family-name|cc-type)\b/i;
-  const ACTIVATABLE_ANCESTOR_SEL = 'button, a, label, [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], input[type="submit"], input[type="image"], input[type="button"], input[type="reset"]';
+  const ACTIVATABLE_ANCESTOR_SEL = 'button, a, label, summary, [role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], input[type="submit"], input[type="image"], input[type="button"], input[type="reset"]';
 
   const CONTENTEDITABLE_SEL = '[contenteditable="true" i], [contenteditable=""], [contenteditable="plaintext-only" i]';
 
@@ -159,16 +171,19 @@
   };
 
   // Includes controls disabled indirectly via an enclosing <fieldset disabled> (:disabled pseudo-class).
-  const isDisabledControl = (el) => {
+  const isNativelyDisabledControl = (el) => {
     if (!el) return false;
     if (el.disabled) return true;
-    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return true;
     const tag = (el.tagName || '').toUpperCase();
     if ((tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') && el.matches) {
       try { if (el.matches(':disabled')) return true; } catch (e) {}
     }
     return false;
   };
+
+  const isDisabledControl = (el) => (
+    isNativelyDisabledControl(el) || Boolean(el && el.getAttribute && el.getAttribute('aria-disabled') === 'true')
+  );
 
   const isOwnTextEntryRoot = (el) => {
     if (!el || el.nodeType !== 1) return false;
@@ -654,7 +669,7 @@
   // roots AND descendants inside them so aria-labelledby pointing at a sensitive textbox or its child span never leaks.
   // When skipEditableAncestors is true (aria-labelledby lookups), also skips containers nested inside EDITABLE_OR_TEXTBOX_SEL
   // so aria-labelledby pointing at a span inside a sensitive textbox or an <option> inside a <select> never leaks.
-  const extractLabelTextExcluding = (container, excludeEl, allowContainerRoot, forceSpaceMode, skipEditableAncestors) => {
+  const extractLabelTextExcluding = (container, excludeEl, allowContainerRoot, forceSpaceMode, skipEditableAncestors, preserveBom) => {
     if (!container) return '';
     if (!allowContainerRoot && container.nodeType === 1) {
       if (isContentEditableEl(container)) return '';
@@ -749,7 +764,7 @@
       if (isSep && !selfVisHidden) parts.push(' ');
     };
     visit(container, 0, false);
-    return parts.join('').replace(/\s+/g, ' ').trim();
+    return preserveBom ? collapseWsKeepBom(parts.join('')) : collapseWs(parts.join(''));
   };
 
   // Extract text of a non-sensitive contenteditable editor while skipping ONLY sensitive nested controls (preserves
@@ -797,7 +812,7 @@
     tag === 'METER' || tag === 'OUTPUT' || tag === 'PROGRESS'
   );
 
-  const getLabelForRaw = (el, root, labelMap, forceSpaceAll, forClassification, sensMemo) => {
+  const getLabelForRaw = (el, root, labelMap, forceSpaceAll, forClassification, sensMemo, preserveBom) => {
     const doc = el.ownerDocument || document;
     const rn = root || (el.getRootNode ? el.getRootNode() : doc);
     const scope = rn && rn.querySelector ? rn : doc;
@@ -815,7 +830,7 @@
         } catch (e) {}
       }
       if (lEl && (forClassification || !hasSensitiveAncestor(lEl, sensMemo))) {
-        label = extractLabelTextExcluding(lEl, el, false, forceSpaceAll);
+        label = extractLabelTextExcluding(lEl, el, false, forceSpaceAll, false, preserveBom);
       }
     }
     if (!label) {
@@ -828,7 +843,7 @@
       for (let i = 0; i < ids.length; i++) {
         const n = (scope.getElementById ? scope.getElementById(ids[i]) : null) || doc.getElementById(ids[i]);
         if (n && (forClassification || !hasSensitiveAncestor(n, sensMemo))) {
-          const nt = extractLabelTextExcluding(n, el, false, forceSpaceAll, !forClassification);
+          const nt = extractLabelTextExcluding(n, el, false, forceSpaceAll, !forClassification, preserveBom);
           if (nt) parts.push(nt);
         }
       }
@@ -837,13 +852,13 @@
     if (!label && el.closest && isLabelableTag(tag)) {
       const wrap = el.closest('label');
       if (wrap && (forClassification || !hasSensitiveAncestor(wrap, sensMemo))) {
-        label = extractLabelTextExcluding(wrap, el, false, forceSpaceAll);
+        label = extractLabelTextExcluding(wrap, el, false, forceSpaceAll, false, preserveBom);
       }
     }
     if (!label && el.getAttribute) {
       label = el.getAttribute('placeholder') || el.getAttribute('title') || '';
     }
-    return String(label).replace(/\s+/g, ' ').trim();
+    return preserveBom ? collapseWsKeepBom(label) : collapseWs(label);
   };
 
   const getLabelFor = (el, root, labelMap, sensMemo) => safeSlice(getLabelForRaw(el, root, labelMap, false, false, sensMemo), 120);
@@ -861,13 +876,13 @@
     if (!el) return '';
     if (isSensitiveInput(el) || hasSensitiveAncestor(el, sensMemo)) {
       const safe = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title'))) || '';
-      return String(safe).replace(/\s+/g, ' ').trim();
+      return collapseWs(safe);
     }
     if (isContentEditableEl(el) && (el.shadowRoot || (el.children && el.children.length > 0))) {
       const edTxt = extractEditorValueSafe(el);
       if (edTxt) return edTxt;
       const safeEd = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt'))) || '';
-      return String(safeEd).replace(/\s+/g, ' ').trim();
+      return collapseWs(safeEd);
     }
     const tag = (el.tagName || '').toUpperCase();
     const t = (el.type || '').toLowerCase();
@@ -875,14 +890,14 @@
       return extractLabelTextExcluding(el, null);
     }
     if (tag === 'INPUT' && (t === 'checkbox' || t === 'radio')) {
-      return getLabelForRaw(el) || String((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '').replace(/\s+/g, ' ').trim();
+      return getLabelForRaw(el) || collapseWs((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '');
     }
     if (tag === 'SELECT') {
-      return getLabelForRaw(el) || String((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '').replace(/\s+/g, ' ').trim();
+      return getLabelForRaw(el) || collapseWs((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '');
     }
     if (tag === 'INPUT' && t === 'image') {
       const imgTxt = (el.getAttribute && (el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title'))) || el.value || '';
-      return String(imgTxt).replace(/\s+/g, ' ').trim();
+      return collapseWs(imgTxt);
     }
     // Never leak nested or slotted sensitive input/select/contenteditable/textbox text through an outer interactive container.
     if (el.shadowRoot || (el.children && el.children.length > 0 && el.querySelector)) {
@@ -891,12 +906,12 @@
           const clean = extractLabelTextExcluding(el, null, true);
           if (clean) return clean;
           const safeAttr = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt'))) || '';
-          return String(safeAttr).replace(/\s+/g, ' ').trim();
+          return collapseWs(safeAttr);
         }
       } catch (e) {}
     }
     const raw = (el.innerText || el.value || (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt'))) || el.textContent || '');
-    return String(raw).replace(/\s+/g, ' ').trim();
+    return collapseWs(raw);
   };
 
   // H1: Walk the full composed event ancestor chain (following assignedSlot, parentElement, and shadow host;
@@ -944,43 +959,57 @@
           const sensAnc = hasSensitiveAncestor(cur);
           const ownTextRoot = isOwnTextEntryRoot(cur);
           const hasSh = Boolean(cur.shadowRoot || hasDescendantShadow(cur));
+          const typeAttr = (cur.getAttribute && (cur.getAttribute('type') || '').toLowerCase()) || '';
+          const inputType = (tag === 'INPUT' ? String(cur.type || '').toLowerCase() : '');
+          const isInputBtn = (inputType === 'button' || inputType === 'reset' || inputType === 'submit' || inputType === 'image');
           const fullTxt = getElText(cur);
           // Internal unredacted text check for non-text controls inside sensitive containers or Shadow hosts slotting into sensitive inputs;
           // returned label stays redacted when triggered only via rawGuardTxt.
           const rawGuardTxt = (!ownTextRoot && (sensAnc || hasSh))
-            ? String(cur.innerText || cur.value || (sensAnc ? cur.textContent : '') || '').replace(/\s+/g, ' ').trim()
+            ? collapseWs(cur.innerText || (isInputBtn ? cur.value : '') || (sensAnc ? cur.textContent : '') || '')
+            : '';
+          const bomTxt = (!ownTextRoot && !sensAnc)
+            ? (tag === 'INPUT' ? (isInputBtn ? collapseWsKeepBom(cur.value || '') : '') : extractLabelTextExcluding(cur, null, true, false, false, true))
+            : '';
+          const rawBomTxt = (!ownTextRoot && (sensAnc || hasSh))
+            ? collapseWsKeepBom(cur.innerText || (isInputBtn ? cur.value : '') || (sensAnc ? cur.textContent : '') || '')
             : '';
           const childSepTxt = (cur.children && cur.children.length > 0 && !ownTextRoot)
-            ? extractLabelTextExcluding(cur, null, true, 'children')
+            ? extractLabelTextExcluding(cur, null, true, 'children', false, true)
             : '';
           const sepTxt = (cur.children && cur.children.length > 0 && !ownTextRoot)
-            ? extractLabelTextExcluding(cur, null, true, true)
+            ? extractLabelTextExcluding(cur, null, true, true, false, true)
             : '';
           const fullAssoc = getLabelForRaw(cur);
-          const childSepAssoc = getLabelForRaw(cur, null, null, 'children');
-          const sepAssoc = getLabelForRaw(cur, null, null, true);
+          const bomAssoc = getLabelForRaw(cur, null, null, false, false, null, true);
+          const childSepAssoc = getLabelForRaw(cur, null, null, 'children', false, null, true);
+          const sepAssoc = getLabelForRaw(cur, null, null, true, false, null, true);
           const rawFullAssoc = getLabelForRaw(cur, null, null, false, true);
-          const rawChildSepAssoc = getLabelForRaw(cur, null, null, 'children', true);
-          const rawSepAssoc = getLabelForRaw(cur, null, null, true, true);
+          const rawBomAssoc = getLabelForRaw(cur, null, null, false, true, null, true);
+          const rawChildSepAssoc = getLabelForRaw(cur, null, null, 'children', true, null, true);
+          const rawSepAssoc = getLabelForRaw(cur, null, null, true, true, null, true);
           const altTxt = (cur.getAttribute && cur.getAttribute('alt')) || '';
-          const typeAttr = (cur.getAttribute && (cur.getAttribute('type') || '').toLowerCase()) || '';
           const explicitSubmit = (typeAttr === 'submit' || typeAttr === 'image');
           const isFormSubmit = Boolean((tag === 'BUTTON' || tag === 'INPUT') && (cur.type === 'submit' || cur.type === 'image') && (cur.form || cur.hasAttribute('form')));
           const safeHit = explicitSubmit || isFormSubmit ||
               matchesSubmitGuard(fullTxt) ||
+              matchesSubmitGuard(bomTxt) ||
               matchesSubmitGuard(childSepTxt) ||
               matchesSubmitGuard(sepTxt) ||
               matchesSubmitGuard(fullAssoc) ||
+              matchesSubmitGuard(bomAssoc) ||
               matchesSubmitGuard(childSepAssoc) ||
               matchesSubmitGuard(sepAssoc) ||
               matchesSubmitGuard(altTxt);
           const rawOnlyHit = !safeHit && (
               matchesSubmitGuard(rawGuardTxt) ||
+              matchesSubmitGuard(rawBomTxt) ||
               matchesSubmitGuard(rawFullAssoc) ||
+              matchesSubmitGuard(rawBomAssoc) ||
               matchesSubmitGuard(rawChildSepAssoc) ||
               matchesSubmitGuard(rawSepAssoc));
           if (safeHit || rawOnlyHit) {
-            const safeLbl = (sensAnc || rawOnlyHit) ? '[REDACTED]' : safeSlice(fullTxt || childSepTxt || sepTxt || fullAssoc || childSepAssoc || sepAssoc || altTxt || typeAttr || tag, 100);
+            const safeLbl = (sensAnc || rawOnlyHit) ? '[REDACTED]' : safeSlice(fullTxt || bomTxt || childSepTxt || sepTxt || fullAssoc || bomAssoc || childSepAssoc || sepAssoc || altTxt || typeAttr || tag, 100);
             return { ok: false, blocked: true, reason: 'SUBMIT_GUARD', label: safeLbl };
           }
           // Inspect icon-only descendants ONLY on the clicked element or an activatable ancestor (never unrelated wrappers queued via assignedSlot).
@@ -988,25 +1017,86 @@
           if (!scanDesc && cur.matches) {
             try { scanDesc = cur.matches(ACTIVATABLE_ANCESTOR_SEL); } catch (e) {}
           }
-          if (scanDesc && cur.children && cur.children.length > 0 && cur.querySelectorAll) {
+          if (scanDesc && (cur.shadowRoot || (cur.children && cur.children.length > 0))) {
             try {
-              const desc = cur.querySelectorAll('img[alt], [aria-label], [title], svg title');
-              for (let di = 0; di < desc.length && di < 64; di++) {
-                const dn = desc[di];
-                if (isOwnTextEntryRoot(dn) && isSensitiveInput(dn)) continue;
-                const dTag = (dn.tagName || '').toUpperCase();
-                const dAlt = (dn.getAttribute && dn.getAttribute('alt')) || '';
-                const dAria = (dn.getAttribute && dn.getAttribute('aria-label')) || '';
-                const dTitle = (dn.getAttribute && dn.getAttribute('title')) || '';
-                const dSvgTitle = dTag === 'TITLE' ? (dn.textContent || '') : '';
-                const hitLabel = matchesSubmitGuard(dAlt) ? dAlt
-                  : matchesSubmitGuard(dAria) ? dAria
-                  : matchesSubmitGuard(dTitle) ? dTitle
-                  : matchesSubmitGuard(dSvgTitle) ? dSvgTitle
-                  : '';
-                if (hitLabel) {
-                  const redactHit = sensAnc || isSensitiveInput(cur) || isSensitiveInput(dn) || hasSensitiveAncestor(dn);
-                  return { ok: false, blocked: true, reason: 'SUBMIT_GUARD', label: redactHit ? '[REDACTED]' : safeSlice(hitLabel, 100) };
+              const seenDesc = typeof Set === 'function' ? new Set() : null;
+              const win = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+              // Iterative DFS testing each icon candidate inline (no candidate/node cap; shadow depth capped at 24, seenDesc prevents cycles).
+              const stack = [{ node: cur, sd: 0, visHidden: false }];
+              while (stack.length > 0) {
+                const item = stack.pop();
+                const node = item.node;
+                if (!node || node.nodeType !== 1 || item.sd > 24) continue;
+                if (seenDesc) {
+                  if (seenDesc.has(node)) continue;
+                  seenDesc.add(node);
+                }
+                const nTag = (node.tagName || '').toUpperCase();
+                let selfVisHidden = item.visHidden;
+                if (node !== cur) {
+                  if (nTag !== 'TITLE') {
+                    let st = null;
+                    try { st = win.getComputedStyle(node); } catch (e) {}
+                    if (st) {
+                      if (st.display === 'none') continue;
+                      if (st.visibility === 'hidden' || st.visibility === 'collapse') selfVisHidden = true;
+                      else if (st.visibility === 'visible') selfVisHidden = false;
+                    } else if (node.hidden || (nTag === 'DIALOG' && !node.open)) {
+                      continue;
+                    }
+                  }
+                  if (!selfVisHidden && !(isOwnTextEntryRoot(node) && isSensitiveInput(node))) {
+                    const isSvgTitle = nTag === 'TITLE' && node.namespaceURI === 'http://www.w3.org/2000/svg';
+                    const dAlt = nTag === 'IMG' ? ((node.getAttribute && node.getAttribute('alt')) || '') : '';
+                    const dAria = (node.getAttribute && node.getAttribute('aria-label')) || '';
+                    const dTitle = (node.getAttribute && node.getAttribute('title')) || '';
+                    const dSvgTitle = isSvgTitle ? (node.textContent || '') : '';
+                    const hitLabel = matchesSubmitGuard(dAlt) ? dAlt
+                      : matchesSubmitGuard(dAria) ? dAria
+                      : matchesSubmitGuard(dTitle) ? dTitle
+                      : matchesSubmitGuard(dSvgTitle) ? dSvgTitle
+                      : '';
+                    if (hitLabel) {
+                      const redactHit = sensAnc || isSensitiveInput(cur) || isSensitiveInput(node) || hasSensitiveAncestor(node);
+                      return { ok: false, blocked: true, reason: 'SUBMIT_GUARD', label: redactHit ? '[REDACTED]' : safeSlice(hitLabel, 100) };
+                    }
+                  }
+                }
+                if (nTag === 'DETAILS' && !node.open) {
+                  const dKids = node.children;
+                  if (dKids) {
+                    for (let di = 0; di < dKids.length; di++) {
+                      if ((dKids[di].tagName || '').toUpperCase() === 'SUMMARY') {
+                        stack.push({ node: dKids[di], sd: item.sd, visHidden: selfVisHidden });
+                        break;
+                      }
+                    }
+                  }
+                  continue;
+                }
+                if (nTag === 'SLOT' && typeof node.assignedNodes === 'function') {
+                  const assigned = node.assignedNodes({ flatten: true });
+                  if (assigned && assigned.length > 0) {
+                    for (let ai = assigned.length - 1; ai >= 0; ai--) {
+                      if (assigned[ai] && assigned[ai].nodeType === 1) {
+                        stack.push({ node: assigned[ai], sd: item.sd, visHidden: selfVisHidden });
+                      }
+                    }
+                    continue;
+                  }
+                }
+                if (node.shadowRoot) {
+                  const srKids = node.shadowRoot.children;
+                  for (let si = srKids.length - 1; si >= 0; si--) {
+                    stack.push({ node: srKids[si], sd: item.sd + 1, visHidden: selfVisHidden });
+                  }
+                  continue;
+                }
+                const kids = node.children;
+                if (kids) {
+                  for (let ki = kids.length - 1; ki >= 0; ki--) {
+                    stack.push({ node: kids[ki], sd: item.sd, visHidden: selfVisHidden });
+                  }
                 }
               }
             } catch (e) {}
@@ -1395,11 +1485,19 @@
   INTERACTIVE_ROLES.spinbutton = 1;
   INTERACTIVE_ROLES.slider = 1;
 
+  const hasAnchorHref = (el) => el.hasAttribute('href') || (
+    el.namespaceURI === 'http://www.w3.org/2000/svg' && (
+      (el.hasAttributeNS && el.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')) ||
+      el.hasAttribute('xlink:href') ||
+      Boolean(el.href && typeof el.href.baseVal === 'string' && el.href.baseVal)
+    )
+  );
+
   // Fast O(1) check replacing CSS el.matches(INTERACTIVE_SEL) on every DOM node (~10x faster on large DOMs)
   const isInteractiveEl = (el) => {
     const tag = (el.tagName || '').toUpperCase();
     if (tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'SUMMARY') return true;
-    if (tag === 'A') return el.hasAttribute('href');
+    if (tag === 'A') return hasAnchorHref(el);
     if (tag === 'INPUT') return (el.type || '').toLowerCase() !== 'hidden';
     const role = el.getAttribute && el.getAttribute('role');
     if (role && INTERACTIVE_ROLES[role.toLowerCase()]) return true;
@@ -2052,7 +2150,7 @@
         if (isSensitiveBodyNode(el)) {
           sensCeNodes.push(el);
         }
-        if (links && links.length < 120 && tag === 'A' && el.hasAttribute('href')) {
+        if (links && links.length < 120 && tag === 'A' && hasAnchorHref(el)) {
           const t = safeSlice(getElText(el), 80);
           const h = getAnchorHref(el);
           if (t || h) links.push({ text: t, href: h });
@@ -2503,7 +2601,13 @@
       if (guard) return safeStringify(guard);
       if (k === 'Enter') {
         const tag = (el.tagName || '').toUpperCase();
-        const inForm = Boolean(el.form || (el.closest && el.closest('form')));
+        let inForm = Boolean(el.form || (el.closest && el.closest('form')));
+        if (!inForm) {
+          let anc = flatParentSameDoc(el);
+          for (let d = 0; anc && d < 64; d++, anc = flatParentSameDoc(anc)) {
+            if ((anc.tagName || '').toUpperCase() === 'FORM') { inForm = true; break; }
+          }
+        }
         if (inForm) {
           const inpType = String(el.type || '').toLowerCase();
           const isSubmittableInput = tag === 'INPUT' && inpType !== 'button' && inpType !== 'reset';
@@ -2521,6 +2625,10 @@
     }
     if (isInert(el, modalCtx)) {
       return safeStringify({ ok: false, error: 'INERT', selector: selector || '' });
+    }
+    const isActivationKey = k === 'Enter' || k === ' ' || k === 'Space' || k === 'Spacebar';
+    if (isNativelyDisabledControl(el) ? (k !== 'Escape' && k !== 'Tab') : (isActivationKey && isDisabledControl(el))) {
+      return safeStringify({ ok: false, error: 'DISABLED', selector: selector || '' });
     }
     if (selector) {
       try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}

@@ -36,7 +36,9 @@
 #define CDP_TIMEOUT_SEC 15.0
 #define READ_ALL_WORKERS 16
 #define JSON_MAX_DEPTH 1000
+#ifndef MAX_MESSAGE_BYTES
 #define MAX_MESSAGE_BYTES (1ull << 30)
+#endif
 #define LOAD_POLL_SEC 0.005
 #define WAIT_POLL_SEC 0.015
 
@@ -595,6 +597,7 @@ static char *connHeader(Conn *c) {
         char *end = n ? memmem(c->buf + c->off, n, "\r\n\r\n", 4) : NULL;
         if (end) {
             size_t len = (size_t)(end - (c->buf + c->off)) + 4;
+            if (memchr(c->buf + c->off, '\0', len)) { setErr("Invalid NUL byte in CDP HTTP header"); return NULL; }
             char *h = alloc(len + 1);
             memcpy(h, c->buf + c->off, len); h[len] = 0;
             c->off += len;
@@ -616,6 +619,29 @@ static const char *headerValue(const char *head, const char *name) {
     return NULL;
 }
 
+static bool parseContentLength(const char *head, bool *hasLen, size_t *outLen) {
+    *hasLen = false;
+    *outLen = 0;
+    for (const char *line = strstr(head, "\r\n"); line; line = strstr(line, "\r\n")) {
+        line += 2;
+        if (strncasecmp(line, "Content-Length", 14) || line[14] != ':') continue;
+        const char *p = line + 15;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p < '0' || *p > '9') { setErr("Invalid CDP Content-Length"); return false; }
+        errno = 0;
+        char *end = NULL;
+        unsigned long long v = strtoull(p, &end, 10);
+        if (errno == ERANGE || end == p) { setErr("Invalid CDP Content-Length"); return false; }
+        while (*end == ' ' || *end == '\t') end++;
+        if (end[0] != '\r' || end[1] != '\n') { setErr("Invalid CDP Content-Length"); return false; }
+        if (v > MAX_MESSAGE_BYTES) { setErr("CDP HTTP reply too large"); return false; }
+        if (*hasLen && *outLen != (size_t)v) { setErr("Conflicting CDP Content-Length"); return false; }
+        *hasLen = true;
+        *outLen = (size_t)v;
+    }
+    return true;
+}
+
 typedef struct { int port; double timeout; } Client;
 
 static J *httpJson(const Client *cl, const char *method, const char *path, bool wantJson) {
@@ -631,13 +657,10 @@ static J *httpJson(const Client *cl, const char *method, const char *path, bool 
     if (!head) goto done;
     int status = 0;
     if (sscanf(head, "HTTP/%*d.%*d %d", &status) != 1) { setErr("Not an HTTP endpoint: 127.0.0.1:%d", cl->port); goto done; }
-    const char *lenText = headerValue(head, "Content-Length");
-    size_t len;
-    if (lenText) {
-        unsigned long long v = strtoull(lenText, NULL, 10);
-        if (v > MAX_MESSAGE_BYTES) { setErr("CDP HTTP reply too large"); goto done; }
-        len = (size_t)v;
-    } else {
+    bool hasLen = false;
+    size_t len = 0;
+    if (!parseContentLength(head, &hasLen, &len)) goto done;
+    if (!hasLen) {
         int r;
         while ((r = connFill(&c, 1)) > 0) if (c.have > MAX_MESSAGE_BYTES) { setErr("CDP HTTP reply too large"); goto done; }
         if (r < 0) goto done;
@@ -713,8 +736,8 @@ static bool wsOpen(Conn *c, const char *url, double timeout) {
     return wsOpenDl(c, url, timeout, 0);
 }
 
-static bool wsSend(Conn *c, const char *text, size_t n) {
-    unsigned char hdr[14] = {0x81}, mask[4];
+static bool wsSendFrame(Conn *c, unsigned char opcode, const char *data, size_t n) {
+    unsigned char hdr[14] = {(unsigned char)(0x80 | (opcode & 0x0F))}, mask[4];
     size_t h = 2;
     if (n < 126) hdr[1] = (unsigned char)(0x80 | n);
     else {
@@ -727,36 +750,81 @@ static bool wsSend(Conn *c, const char *text, size_t n) {
     char stackBuf[2048];
     char *frame = (h + n <= sizeof stackBuf) ? stackBuf : must(malloc(h + n));
     memcpy(frame, hdr, h);
-    for (size_t i = 0; i < n; i++) frame[h + i] = (char)(text[i] ^ mask[i & 3]);
+    for (size_t i = 0; i < n; i++) frame[h + i] = (char)(data[i] ^ mask[i & 3]);
     bool ok = connSend(c, frame, h + n);
     if (frame != stackBuf) free(frame);
     return ok;
 }
 
+static bool wsSend(Conn *c, const char *text, size_t n) { return wsSendFrame(c, 0x1, text, n); }
+
 static bool wsRecv(Conn *c, Buf *msg) {
     msg->n = 0;
+    int fragState = 0; // 0 = idle, 1 = fragmented text, 2 = fragmented binary
     for (;;) {
         unsigned char *h = (unsigned char *)connTake(c, 2);
         if (!h) return false;
-        bool fin = h[0] & 0x80;
+        if (h[0] & 0x70) { setErr("CDP WebSocket set reserved RSV bits"); return false; }
+        bool fin = (h[0] & 0x80) != 0;
         int op = h[0] & 0x0F;
-        uint64_t len = h[1] & 0x7F;
+        uint64_t rawLen = h[1] & 0x7F;
         if (h[1] & 0x80) { setErr("CDP WebSocket sent a masked frame"); return false; }
-        if (len >= 126) {
-            int bytes = len == 126 ? 2 : 8;
+        uint64_t len = rawLen;
+        if (rawLen >= 126) {
+            int bytes = rawLen == 126 ? 2 : 8;
             if (!(h = (unsigned char *)connTake(c, (size_t)bytes))) return false;
             len = 0;
             for (int i = 0; i < bytes; i++) len = len << 8 | h[i];
+            if ((rawLen == 126 && len < 126) || (rawLen == 127 && (len < 65536 || (len >> 63)))) {
+                setErr("Invalid CDP WebSocket length encoding");
+                return false;
+            }
         }
-        if (len > MAX_MESSAGE_BYTES - msg->n) { setErr("CDP message too large"); return false; }
+        if (op != 0x0 && op != 0x1 && op != 0x2 && op != 0x8 && op != 0x9 && op != 0xA) {
+            setErr("Unsupported CDP WebSocket opcode: %d", op);
+            return false;
+        }
+        if (op >= 0x8 && (!fin || len > 125)) { setErr("Invalid CDP WebSocket control frame"); return false; }
+        if ((op == 0x1 || op == 0x2) && fragState != 0) {
+            setErr("Unexpected CDP WebSocket data frame during fragmented message");
+            return false;
+        }
+        if (op == 0x0 && fragState == 0) {
+            setErr("Unexpected CDP WebSocket continuation frame");
+            return false;
+        }
+        size_t curUsed = (op == 0x0 && fragState == 1) ? msg->n : 0;
+        if (len > MAX_MESSAGE_BYTES - curUsed) { setErr("CDP message too large"); return false; }
         char *data = connTake(c, (size_t)len);
         if (!data) return false;
         if (op == 0x8) { setErr("CDP WebSocket received close"); return false; }
-        if (op > 0x1) continue;
-        bufAdd(msg, data, (size_t)len);
-        if (fin) return true;
+        if (op == 0x9) {
+            // Best-effort RFC 6455 Pong reply without discarding already-buffered frames if peer half-closed.
+            if (!wsSendFrame(c, 0xA, data, (size_t)len)) gErr[0] = '\0';
+            continue;
+        }
+        if (op == 0xA) continue;
+        if (op == 0x1 || op == 0x2) {
+            msg->n = 0;
+            if (op == 0x1) {
+                bufAdd(msg, data, (size_t)len);
+                if (fin) return true;
+                fragState = 1;
+            } else {
+                fragState = fin ? 0 : 2;
+            }
+        } else {
+            if (fragState == 2) {
+                if (fin) fragState = 0;
+                continue;
+            }
+            bufAdd(msg, data, (size_t)len);
+            if (fin) return true;
+        }
     }
 }
+
+static bool parseInt(const char *s, long long *out);
 
 // Sends one CDP command and returns its `result`, skipping events. `params` is JSON text.
 static J *cdpCall(Conn *c, const char *method, const char *params, size_t paramsLen) {
@@ -774,7 +842,8 @@ static J *cdpCall(Conn *c, const char *method, const char *params, size_t params
             J *msg = jParse(b.p, b.n);
             if (!msg) break;
             J *mid = jGet(msg, "id");
-            if (!mid || mid->type != J_NUM || atoi(mid->s) != id) {
+            long long midVal = 0;
+            if (!mid || mid->type != J_NUM || !parseInt(mid->s, &midVal) || midVal != id) {
                 J *ev = jGet(msg, "method");
                 if (ev && ev->type == J_STR && !strcmp(ev->s, "Page.javascriptDialogOpening") &&
                     strcmp(method, "Page.handleJavaScriptDialog") != 0) {
@@ -848,10 +917,22 @@ static J *evalJs(Conn *c, const char *js, size_t n) {
 
 static bool readFd(int fd, Buf *b) {
     for (;;) {
-        bufReserve(b, 65536);
-        ssize_t r = read(fd, b->p + b->n, b->cap - b->n - 1);
+        if (b->n >= MAX_MESSAGE_BYTES) {
+            char extra;
+            ssize_t r;
+            do r = read(fd, &extra, 1); while (r < 0 && errno == EINTR);
+            if (r < 0) { setErrno(); free(b->p); *b = (Buf){0}; return false; }
+            if (r == 0) { bufReserve(b, 1); b->p[b->n] = 0; return true; }
+            setErr("Input exceeds maximum size");
+            free(b->p); *b = (Buf){0};
+            return false;
+        }
+        size_t rem = MAX_MESSAGE_BYTES - b->n;
+        size_t chunk = rem < 65536 ? rem : 65536;
+        bufReserve(b, chunk + 1);
+        ssize_t r = read(fd, b->p + b->n, chunk);
         if (r < 0 && errno == EINTR) continue;
-        if (r < 0) { setErrno(); return false; }
+        if (r < 0) { setErrno(); free(b->p); *b = (Buf){0}; return false; }
         if (r == 0) { b->p[b->n] = 0; return true; }
         b->n += (size_t)r;
     }
@@ -1509,7 +1590,8 @@ static bool browserEnsureReadyDl(const Client *cl, double deadline) {
             J *msg = jParse(frame.p, frame.n);
             if (msg) {
                 J *mid = jGet(msg, "id");
-                if (mid && mid->type == J_NUM && atoi(mid->s) == id) {
+                long long midVal = 0;
+                if (mid && mid->type == J_NUM && parseInt(mid->s, &midVal) && midVal == id) {
                     acked = (jGet(msg, "error") == NULL);
                     arenaReset(fm);
                     break;

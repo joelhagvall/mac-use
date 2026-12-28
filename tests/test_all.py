@@ -2443,16 +2443,21 @@ def test_chrome_hostile_replies():
     good_tab = tab(f"ws://127.0.0.1:{port}/devtools/1")
     state = {}
 
-    def read_request(c):
-        """One whole masked text frame; False when the client closes."""
+    def read_frame(c):
+        """One whole masked client frame -> (opcode, payload) or None on EOF/protocol violation."""
         take = lambda n: c.recv(n, socket.MSG_WAITALL)
         head = take(2)
-        if len(head) < 2 or head[0] & 15 != 1:
-            return False
+        if len(head) < 2 or (head[0] & 0xF0) != 0x80 or not (head[1] & 0x80):
+            return None
+        op = head[0] & 15
         n = head[1] & 127
         if n > 125:
             n = int.from_bytes(take(2 if n == 126 else 8), "big")
-        return len(take(n + 4)) == n + 4
+        rest = take(n + 4)
+        if len(rest) != n + 4:
+            return None
+        mask, data = rest[:4], rest[4:]
+        return op, bytes(b ^ mask[i & 3] for i, b in enumerate(data))
 
     def answer(c):
         req = b""
@@ -2465,8 +2470,24 @@ def test_chrome_hostile_replies():
         accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
         c.sendall(b"HTTP/1.1 101 OK\r\nSec-WebSocket-Accept: " + (state.get("accept") or accept) + b"\r\n\r\n")
         if not state.get("accept"):
+            if state.get("ping_pong"):
+                if not read_frame(c):
+                    return
+                c.sendall(frame(b"hi-ping", first=0x89))
+                pong = None
+                for _ in range(4):
+                    fr = read_frame(c)
+                    if not fr:
+                        break
+                    if fr[0] == 0xA:
+                        pong = fr
+                        break
+                state["pong"] = pong
+                c.sendall(frame(ok))
+                return
             for reply in state["ws"] if isinstance(state["ws"], list) else [state["ws"]]:
-                if not read_request(c):
+                fr = read_frame(c)
+                if not fr or fr[0] != 1:
                     return
                 state["asked"] = state.get("asked", 0) + 1
                 c.sendall(reply)
@@ -2491,10 +2512,32 @@ def test_chrome_hostile_replies():
         http_reply(b"[" * 200000), http_reply(b'{"a":' * 5000), b"X" * 200000,
         tab("ws://example.com:9222/x"), tab("ws://127.0.0.1.example.com:9222/x"), tab("ws://127.0.0.1:99999/x"), tab("wss://127.0.0.1:1/x"),
     ]
+    bad_cl_http = [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n[]", "Invalid CDP Content-Length"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n[]", "Invalid CDP Content-Length"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2abc\r\n\r\n[]", "Invalid CDP Content-Length"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2 abc\r\n\r\n[]", "Invalid CDP Content-Length"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\t3\r\n\r\n[]", "Invalid CDP Content-Length"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\rabc\r\n\r\n[]", "Invalid CDP Content-Length"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\nabc\r\n\r\n[]", "Invalid CDP Content-Length"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\x00abc\r\n\r\n[]", "Invalid NUL byte in CDP HTTP header"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n[]", "Conflicting CDP Content-Length"),
+    ]
     ok = b'{"id": 1, "result": {"result": {"value": "fine"}}}'
     bad_ws = [
         b"", frame(ok, length=200), frame(b"", length=2**62), frame(b"not json"), frame(ok, first=0x88), b"\x81\xfe" + ok,
         frame(b'{"id": 1, "error": {"message": "x"}}'), frame(b'{"id": 1, "result": {"exceptionDetails": {}}}'), frame(b"[1]"),
+    ]
+    bad_ws_proto = [
+        (frame(b"frag-ping", first=0x09) + frame(ok), "Invalid CDP WebSocket control frame"),
+        (frame(b"x" * 126, first=0x89) + frame(ok), "Invalid CDP WebSocket control frame"),
+        (frame(b"rsv-bits", first=0xC1) + frame(ok), "reserved RSV bits"),
+        (b"\x81\x7e\x00\x05hello" + frame(ok), "Invalid CDP WebSocket length encoding"),
+        (b"\x81\x7f\x00\x00\x00\x00\x00\x00\x00\x80" + (b"a" * 128) + frame(ok), "Invalid CDP WebSocket length encoding"),
+        (frame(b"rsv-data", first=0x83) + frame(ok), "Unsupported CDP WebSocket opcode"),
+        (frame(b"rsv-ctrl", first=0x8B) + frame(ok), "Unsupported CDP WebSocket opcode"),
+        (frame(b"orphan", first=0x80) + frame(ok), "Unexpected CDP WebSocket continuation frame"),
+        (frame(ok[:10], first=0x01) + frame(ok, first=0x81), "Unexpected CDP WebSocket data frame"),
     ]
     n = 0
     try:
@@ -2503,10 +2546,20 @@ def test_chrome_hostile_replies():
             p = cli.raw("eval", "active", "1")
             assert p.returncode == 2 and json.loads(p.stderr)["ok"] is False, (reply[:80], p)
             n += 1
+        for reply, want_err in bad_cl_http:
+            state = {"http": reply, "ws": frame(ok)}
+            p = cli.raw("tabs")
+            assert p.returncode == 2 and want_err in json.loads(p.stderr).get("error", ""), (reply[:80], want_err, p)
+            n += 1
         for reply in bad_ws:
             state = {"http": good_tab, "ws": reply}
             p = cli.raw("eval", "active", "1")
             assert p.returncode == 2 and json.loads(p.stderr)["ok"] is False, (reply[:80], p)
+            n += 1
+        for reply, want_err in bad_ws_proto:
+            state = {"http": good_tab, "ws": reply}
+            p = cli.raw("eval", "active", "1")
+            assert p.returncode == 2 and want_err in json.loads(p.stderr).get("error", ""), (want_err, p)
             n += 1
         # A page that needs the runtime costs three evaluations: plain read, inject, full read (no second probe)
         value = lambda i, v: frame(json.dumps({"id": i, "result": {"result": {"value": v}}}).encode())
@@ -2523,10 +2576,19 @@ def test_chrome_hostile_replies():
             assert t["url"] == "" and t["title"] == "", (bad, t)
         state = {"http": good_tab, "ws": frame(ok), "accept": b"wrong"}
         assert "rejected" in cli.raw("eval", "active", "1").stderr
-        # Events and split messages before the answer are fine
-        state = {"http": good_tab, "ws": frame(b'{"method": "Event"}') + frame(ok[:20], first=0x01) + frame(ok[20:], first=0x80)}
+        # Events, interleaved Ping, fragmented binary continuation, spoofed float id, and split text frames
+        for ws_seq in (
+            frame(b'{"method": "Event"}') + frame(ok[:20], first=0x01) + frame(b"ping", first=0x89) + frame(ok[20:], first=0x80),
+            frame(b"BIN1", first=0x02) + frame(b"BIN2", first=0x80) + frame(ok),
+            frame(b'{"id": 1.5, "result": {"result": {"value": "spoofed"}}}') + frame(ok),
+        ):
+            state = {"http": good_tab, "ws": ws_seq}
+            p = cli.raw("eval", "active", "1")
+            assert p.returncode == 0 and p.stdout == "fine\n", (ws_seq[:60], p)
+        # Verify wsRecv replies to Ping with a masked Pong echoing the payload (RFC 6455 §5.5.2)
+        state = {"http": good_tab, "ping_pong": True}
         p = cli.raw("eval", "active", "1")
-        assert p.returncode == 0 and p.stdout == "fine\n", p
+        assert p.returncode == 0 and p.stdout == "fine\n" and state.get("pong") == (0xA, b"hi-ping"), (state.get("pong"), p)
     finally:
         srv.close()
 
@@ -5778,12 +5840,42 @@ def test_messy_realworld_sites_and_compact_tokens():
       <a id="lnk_dup" href="https://example.org/docs">https://example.org/docs</a>
       <a id="lnk_blob" href="#">Blob Download</a>
       <a id="lnk_userinfo" href="http://user:pw@127.0.0.1:0/secret-path">Userinfo Link</a>
-      <svg width="260" height="20">
+      <svg width="340" height="20" xmlns:xlink="http://www.w3.org/1999/xlink">
         <a id="svg_lnk" href="/svg-target"><text x="2" y="15">SVG Link</text></a>
         <a id="svg_rel" href="next.html"><text x="62" y="15">SVG Rel</text></a>
         <a id="svg_root_hash" href="#top"><text x="122" y="15">SVG Root Hash</text></a>
         <a id="svg_nl" href="/svg-nl"><text x="192" y="15">SVG NL</text></a>
+        <a id="svg_xlink" xlink:href="/old-xlink-target"><text x="252" y="15">SVG XLink</text></a>
       </svg>
+      <a id="html_fake_xlink" xlink:href="/not-a-link">Fake XLink</a>
+      <button id="zwsp_del" type="button" onclick="window._zwHits=(window._zwHits||0)+1">Del&#8203;ete account</button>
+      <button id="shy_purchase" type="button" onclick="window._zwHits=(window._zwHits||0)+1">Pur&shy;chase now</button>
+      <button id="bom_del" type="button" onclick="window._zwHits=(window._zwHits||0)+1">Del&#xFEFF;ete item</button>
+      <input id="bom_btn_inp" type="button" value="Del&#xFEFF;ete" onclick="window._zwHits=(window._zwHits||0)+1" />
+      <label for="chk_sub_val">Newsletter</label><input id="chk_sub_val" type="checkbox" value="subscribe" onclick="window._chkSubHit=(window._chkSubHit||0)+1" />
+      <input id="rad_ord_val" type="radio" name="sort" value="order" aria-label="Sorting" onclick="window._radOrdHit=(window._radOrdHit||0)+1" />
+      <label for="chk_bom_lbl">Del&#xFEFF;ete</label><input id="chk_bom_lbl" type="checkbox" value="ok" onclick="window._zwHits=(window._zwHits||0)+1" />
+      <button id="bom_sib_btn" type="button" onclick="window._zwHits=(window._zwHits||0)+1"><span>Cancel</span><span>Del&#xFEFF;ete</span></button>
+      <button id="vs16_del_btn" type="button" onclick="window._zwHits=(window._zwHits||0)+1">Del&#xFE0F;ete</button>
+      <button id="pad65_icon_btn" type="button" onclick="window._zwHits=(window._zwHits||0)+1"></button>
+      <button id="bom_sep_del" type="button" onclick="window._zwHits=(window._zwHits||0)+1">Delete&#xFEFF;account</button>
+      <button id="bom_aria_del" type="button" aria-label="Delete&#xFEFF;account" onclick="window._zwHits=(window._zwHits||0)+1">Action</button>
+      <label for="bom_empty_lbl_btn">&#xFEFF;</label><button id="bom_empty_lbl_btn" type="button" aria-label="Delete" onclick="window._zwHits=(window._zwHits||0)+1">Neutral</button>
+      <button id="bom_save_btn" type="button" onclick="window._bomSaveHit=(window._bomSaveHit||0)+1">&#xFEFF;ExactBomSave</button>
+      <label for="bom_cc_inp">Credit&#xFEFF;card</label><input id="bom_cc_inp" type="text" value="4111-BOM-SECRET" />
+      <button id="deep10_icon_btn" type="button" onclick="window._zwHits=(window._zwHits||0)+1"><span><span><span><span><span><span><span><span><span><span><img alt="Delete deep" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/></span></span></span></span></span></span></span></span></span></span></button>
+      <button id="details_icon_btn" type="button" onclick="window._detIconHit=(window._detIconHit||0)+1">Keep<details><summary>Info</summary><img alt="Delete closed" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/></details></button>
+      <div id="slot_text_keep_host">Keep Text</div>
+      <button id="nfd_kop" type="button" onclick="window._zwHits=(window._zwHits||0)+1">Ko&#8203;&#776;p</button>
+      <button id="zwj_buy" type="button" onclick="window._zwHits=(window._zwHits||0)+1">B&#8205;uy now</button>
+      <div id="sh_img_guard" role="button" tabindex="0" onclick="window._zwHits=(window._zwHits||0)+1"></div>
+      <div id="slot_icon_host"><img alt="Delete slotted" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/></div>
+      <div id="sh_hidden_icon_keep" role="button" tabindex="0" onclick="window._keepIconHit=(window._keepIconHit||0)+1"></div>
+      <div id="mi_chk_del" role="menuitemcheckbox" aria-checked="false" aria-label="Delete everything" onclick="window._zwHits=(window._zwHits||0)+1"><span id="mi_chk_del_inner">Item</span></div>
+      <div role="tree"><div role="treeitem" aria-expanded="true"><span>repo</span><div role="group"><div id="ti_ci" role="treeitem" onclick="window._treeCiHit=(window._treeCiHit||0)+1">ci.yml</div><div role="treeitem">publish.yml</div></div></div></div>
+      <form id="sh_guard_form" onsubmit="event.preventDefault(); window._zwHits=(window._zwHits||0)+1"><div id="sh_form_inp_host"></div></form>
+      <button id="dis_press_btn" type="button" disabled>Disabled Press Btn</button>
+      <div id="aria_dis_btn" role="button" tabindex="0" aria-disabled="true" onkeydown="window._ariaDisKeys=(window._ariaDisKeys||[]); window._ariaDisKeys.push(event.key)">Aria Disabled Btn</div>
       <div id="slotted_sens_host"><input id="slotted_sens_inp" type="text" value="SLOTTED-SECRET-VAL" /></div>
       <div id="slotted_sens_btn" role="button">SLOTTED-BTN-SECRET</div>
       <div id="slotted_del_btn" role="button" onclick="window._sdelHit=(window._sdelHit||0)+1">Delete</div>
@@ -5815,6 +5907,19 @@ def test_messy_realworld_sites_and_compact_tokens():
         document.getElementById('lnk_userinfo').href = 'http://user:pw@' + location.host + '/secret-path';
         document.getElementById('svg_root_hash').setAttribute('href', location.origin + '#top');
         document.getElementById('svg_nl').setAttribute('href', '/svg-nl\\n@e99 button "spoof"');
+        const p65 = document.getElementById('pad65_icon_btn');
+        for (let pi = 0; pi < 65; pi++) { const sp = document.createElement('span'); sp.title = 'ok'; p65.appendChild(sp); }
+        const p65img = document.createElement('img'); p65img.alt = 'Delete padded'; p65img.width = 16; p65img.height = 16; p65img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'; p65.appendChild(p65img);
+        const sig = document.getElementById('sh_img_guard').attachShadow({ mode: 'open' });
+        sig.innerHTML = '<img alt="Checkout now" width="24" height="24" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/>';
+        const sich = document.getElementById('slot_icon_host').attachShadow({ mode: 'open' });
+        sich.innerHTML = '<button id="slot_icon_btn" type="button" onclick="window._zwHits=(window._zwHits||0)+1"><slot></slot></button>';
+        const shk = document.getElementById('sh_hidden_icon_keep').attachShadow({ mode: 'open' });
+        shk.innerHTML = '<img alt="Delete" style="display:none" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/><span>Keep Safe</span>';
+        const stkh = document.getElementById('slot_text_keep_host').attachShadow({ mode: 'open' });
+        stkh.innerHTML = '<button id="slot_text_keep_btn" type="button" onclick="window._slotTextKeepHit=(window._slotTextKeepHit||0)+1"><slot><img alt="Delete fallback" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/></slot></button>';
+        const sfh = document.getElementById('sh_form_inp_host').attachShadow({ mode: 'open' });
+        sfh.innerHTML = '<input id="sh_form_inp" type="text" value="shadow-form-val"/>';
         const csh = document.getElementById('collapsed_shost').attachShadow({ mode: 'open' });
         csh.innerHTML = '<button id="collapsed_shadow_btn" type="button">Collapsed Shadow Btn</button>';
 
@@ -5975,16 +6080,51 @@ def test_messy_realworld_sites_and_compact_tokens():
             assert "link#svg_rel" in snap_txt and "/next.html" in snap_txt, snap_txt
             assert "link#svg_root_hash" in snap_txt and " /#top" in snap_txt, snap_txt
             assert "link#svg_nl" in snap_txt and "/svg-nl@e99" in snap_txt and "\n@e99" not in snap_txt, snap_txt
+            assert "link#svg_xlink" in snap_txt and "/old-xlink-target" in snap_txt and "#html_fake_xlink" not in snap_txt, snap_txt
             assert "link#lnk_userinfo" in snap_txt and " /secret-path" in snap_txt and "user:pw@" not in snap_txt, snap_txt
-            # read --links must emit string URLs (never {} for SVGAnimatedString) (N2/C5)
+            # read --links must emit string URLs (never {} for SVGAnimatedString) and include SVG 1.1 xlink:href (N2/C5/N8)
             p_rl = cc("read", "/messy", "--links", "--max", "1000")
             assert p_rl.returncode == 0, p_rl.stderr
             rl_links = json.loads(p_rl.stdout).get("links", [])
             svg_l = next((x for x in rl_links if x.get("text") == "SVG Link"), None)
             svg_r = next((x for x in rl_links if x.get("text") == "SVG Rel"), None)
+            svg_x = next((x for x in rl_links if x.get("text") == "SVG XLink"), None)
             assert svg_l and isinstance(svg_l.get("href"), str) and svg_l["href"].endswith("/svg-target"), svg_l
             assert svg_r and isinstance(svg_r.get("href"), str) and svg_r["href"].endswith("/next.html"), svg_r
-            assert "SLOTTED-SECRET-VAL" not in snap_txt and "SLOTTED-BTN-SECRET" not in snap_txt and "NESTED-SHADOW-SECRET" not in snap_txt and "CE-SHADOW-SECRET" not in snap_txt and "DEEP10-SECRET-VAL" not in snap_txt, snap_txt
+            assert svg_x and isinstance(svg_x.get("href"), str) and svg_x["href"].endswith("/old-xlink-target"), svg_x
+            assert not any(x.get("text") == "Fake XLink" for x in rl_links), rl_links
+            # SUBMIT_GUARD hardening: invisible format chars (ZWSP/SHY/BOM/NFD+ZWSP/ZWJ), Shadow-DOM <img alt>, slotted <img alt>,
+            # neutral child inside guarded menuitemcheckbox, and press Enter on Shadow-DOM input inside <form>;
+            # hidden Shadow icon and nested treeitem sibling must NOT false-block; press DISABLED distinguishes native vs aria-disabled.
+            for gsel in ("#zwsp_del", "#shy_purchase", "#bom_del", "#bom_btn_inp", "#chk_bom_lbl", "#bom_sib_btn", "#vs16_del_btn", "#pad65_icon_btn", "#bom_sep_del", "#bom_aria_del", "#bom_empty_lbl_btn", "#nfd_kop", "#zwj_buy", "#sh_img_guard", "#slot_icon_btn", "#deep10_icon_btn", "#mi_chk_del_inner"):
+                pg = cc("click", "/messy", gsel, "--css")
+                assert pg.returncode == 3 and json.loads(pg.stdout).get("reason") == "SUBMIT_GUARD", (gsel, pg.stdout)
+            p_sf_ent = cc("press", "/messy", "Enter", "#sh_form_inp")
+            assert p_sf_ent.returncode == 3 and json.loads(p_sf_ent.stdout).get("reason") == "SUBMIT_GUARD", p_sf_ent.stdout
+            assert cc("eval", "/messy", "window._zwHits||0").stdout.strip() == "0"
+            assert cc("click", "/messy", "#chk_sub_val", "--css").returncode == 0
+            assert cc("eval", "/messy", "window._chkSubHit").stdout.strip() == "1"
+            assert cc("click", "/messy", "#rad_ord_val", "--css").returncode == 0
+            assert cc("eval", "/messy", "window._radOrdHit").stdout.strip() == "1"
+            assert cc("click", "/messy", "^ExactBomSave$").returncode == 0
+            assert cc("eval", "/messy", "window._bomSaveHit").stdout.strip() == "1"
+            assert cc("click", "/messy", "#sh_hidden_icon_keep", "--css").returncode == 0
+            assert cc("eval", "/messy", "window._keepIconHit").stdout.strip() == "1"
+            assert cc("click", "/messy", "#slot_text_keep_btn", "--css").returncode == 0
+            assert cc("eval", "/messy", "window._slotTextKeepHit").stdout.strip() == "1"
+            assert cc("click", "/messy", "#details_icon_btn", "--css").returncode == 0
+            assert cc("eval", "/messy", "window._detIconHit").stdout.strip() == "1"
+            assert cc("click", "/messy", "#ti_ci", "--css").returncode == 0
+            assert cc("eval", "/messy", "window._treeCiHit").stdout.strip() == "1"
+            p_dis_ent = cc("press", "/messy", "Enter", "#dis_press_btn")
+            assert p_dis_ent.returncode == 3 and json.loads(p_dis_ent.stdout).get("error") == "DISABLED", p_dis_ent.stdout
+            assert cc("press", "/messy", "Escape", "#dis_press_btn").returncode == 0
+            p_ad_ent = cc("press", "/messy", "Enter", "#aria_dis_btn")
+            assert p_ad_ent.returncode == 3 and json.loads(p_ad_ent.stdout).get("error") == "DISABLED", p_ad_ent.stdout
+            assert cc("press", "/messy", "ArrowDown", "#aria_dis_btn").returncode == 0
+            assert cc("eval", "/messy", "(window._ariaDisKeys||[]).join(',')").stdout.strip() == "ArrowDown"
+            assert "SLOTTED-SECRET-VAL" not in snap_txt and "SLOTTED-BTN-SECRET" not in snap_txt and "NESTED-SHADOW-SECRET" not in snap_txt and "CE-SHADOW-SECRET" not in snap_txt and "DEEP10-SECRET-VAL" not in snap_txt and "4111-BOM-SECRET" not in snap_txt, snap_txt
+            assert '#bom_cc_inp "Credit card" val="[REDACTED]"' in snap_txt, snap_txt
             assert '#slotted_sens_inp val="[REDACTED]"' in snap_txt, snap_txt
             # read --buttons must not leak slotted or nested-Shadow sensitive button text either (G20/C24/N15)
             p_rb = cc("read", "/messy", "--buttons", "--max", "1000")

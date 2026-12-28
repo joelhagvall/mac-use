@@ -78,6 +78,20 @@ def find_chrome_ctl() -> str:
     return chrome_bin
 
 
+def portable_bench_path(path: str | Path, env_dir: Path | None = None) -> str:
+    p = Path(path).resolve()
+    try:
+        return str(p.relative_to(REPO.resolve()))
+    except ValueError:
+        pass
+    if env_dir is not None:
+        try:
+            return "$BENCH_ENV_DIR/" + str(p.relative_to(env_dir.resolve()))
+        except ValueError:
+            pass
+    return p.name
+
+
 def bundle_react_app(env_dir: Path, out_path: Path) -> bytes:
     env = dict(os.environ, NODE_PATH=str(env_dir / "node_modules"))
     bun = shutil.which("bun")

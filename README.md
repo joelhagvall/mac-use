@@ -4,8 +4,8 @@ Fast native browser and desktop automation for AI agents on macOS.
 
 Written in C, Objective-C, and Swift. Automate your logged-in Safari tabs in the background without stealing focus, drive Chrome directly over Chrome DevTools Protocol (CDP), and control native macOS apps through Accessibility.
 
-- **340 µs React snapshots**, **440 µs synchronous click-and-diff**, and **four parallel tab snapshots in 710 µs** (Apple M4 Pro, persistent `pipe` mode).
-- **20x faster than Vercel's `agent-browser` CLI-to-CLI on four-tab snapshots** (parallel vs sequential batch), and **101x in persistent `pipe` mode**.
+- **460 µs React snapshots**, **680 µs synchronous click-and-diff**, and **four parallel tab snapshots in 890 µs** (Apple M4 Pro, persistent `pipe` mode).
+- **18x faster than Vercel's `agent-browser` CLI-to-CLI on four-tab snapshots** (parallel vs sequential batch), and **87x in persistent `pipe` mode**.
 - **96% fewer output tokens than Chrome DevTools MCP on click-and-diff** (delta vs full snapshot), and **56% fewer on a single React snapshot** (`--interactive` compact snapshot vs full accessibility tree).
 
 Benchmarked against 8 competing tools and 2 raw CDP baselines on the same Mac. Raw results and every case where another tool wins are included below.
@@ -82,28 +82,28 @@ Upfront tool context: `chrome-ctl --help` is **152 tokens** and the optional [`s
 
 | Tool | `T1` List 5 tabs | `T2` React 19 snap | `T3` Wiki full* | `T4` Form + 40 ms stream† | `T5` Toggle + snap† | `T6` 4 tabs parallel |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`chrome-ctl pipe`** (C) | 0.19 ms / 217 tok | **0.37 ms / 479 tok** | **7.30 ms** / 19,848 tok | **62.87 ms / 176 tok** (1) | **0.48 ms / 40 tok** (1) | 0.74 ms / 1,938 tok (1) |
-| **`chrome-ctl` CLI** (C) | 2.21 ms / 217 tok | 3.20 ms / 479 tok | 10.65 ms / 19,623 tok | 65.37 ms / **176 tok** (1) | 3.61 ms / **40 tok** (1) | 3.81 ms / 1,937 tok (1) |
-| Raw CDP (`same JS`‡) | - | 0.42 ms / 489 tok | 8.29 ms / 19,848 tok | - | - | **0.53 ms / 1,937 tok** (1) |
-| Raw CDP (`AXTree`) | 0.26 ms / 78 tok | 5.01 ms / 50,107 tok | 125.35 ms / 1,024,232 tok | - | 5.43 ms / 50,136 tok (2) | 10.52 ms / 200,409 tok (1) |
-| `browser-ai` (Go) | **0.14 ms** / 107 tok | 1.66 ms / 4,134 tok | 13.48 ms / 12,733 tok* | - | 33.08 ms / 4,135 tok (2) | 2.76 ms / 16,539 tok (1) |
-| Kitsuvo (`0.2.40`, WebKit) | 0.21 ms / 198 tok | 1.06 ms / 1,913 tok | 15.63 ms / 58,467 tok | 72.91 ms / 1,226 tok (1) | 2.76 ms / 871 tok (1) | 9.56 ms / 7,700 tok (4) |
-| Puppeteer (`26.3.0`) | 0.39 ms / 78 tok | 3.69 ms / 2,668 tok | 88.50 ms / 118,814 tok | 168.93 ms / 2,692 tok (1) | 16.62 ms / 2,671 tok (1) | 7.01 ms / 10,667 tok (1) |
-| Playwright (`1.66.1`) | 0.68 ms / 78 tok | 3.61 ms / 1,663 tok | 33.84 ms / 38,638 tok | 201.21 ms / 1,692 tok (1) | 33.36 ms / 1,665 tok (1) | 4.67 ms / 6,656 tok (1) |
-| PinchTab (`0.15.2`, Go) | 0.28 ms / 266 tok | 7.53 ms / 905 tok | 115.17 ms / 6,702 tok | - | 105.06 ms / 186 tok (2) | 11.97 ms / 3,622 tok (4) |
-| FGP Browser (`0.1.0`, Rust) | - | 8.92 ms / 2,847 tok | 112.51 ms / 120,407 tok | - | 50.22 ms / 2,862 tok (2) | - |
-| `agent-browser` (`0.45.1`) | 3.91 ms / 88 tok | 10.66 ms / 1,421 tok | 109.16 ms / 15,281 tok | 530.33 ms / 541 tok (1) | 66.71 ms / 193 tok (1) | 74.98 ms / 6,162 tok (1) |
-| Chrome DevTools MCP (`1.17.0`) | 0.37 ms / 87 tok | 4.37 ms / 1,099 tok | 100.14 ms / 61,953 tok | 682.09 ms / 1,153 tok (3) | 250.18 ms / 1,110 tok (1) | 8.31 ms / 4,591 tok (4) |
+| **`chrome-ctl pipe`** (C) | 0.20 ms / 81 tok | **0.44 ms / 479 tok** | **9.27 ms** / 18,256 tok | **63.56 ms / 176 tok** (1) | **0.56 ms / 40 tok** (1) | 0.88 ms / 1,938 tok (1) |
+| **`chrome-ctl` CLI** (C) | 2.51 ms / 81 tok | 3.38 ms / 479 tok | 12.95 ms / 18,030 tok | 65.75 ms / **176 tok** (1) | 3.92 ms / **40 tok** (1) | 4.20 ms / 1,937 tok (1) |
+| Raw CDP (`same JS`‡) | - | 0.49 ms / 489 tok | 10.20 ms / 18,256 tok | - | - | **0.68 ms / 1,937 tok** (1) |
+| Raw CDP (`AXTree`) | 0.26 ms / **78 tok** | 5.35 ms / 50,107 tok | 128.30 ms / 1,024,234 tok | - | 5.71 ms / 50,136 tok (2) | 11.69 ms / 200,409 tok (1) |
+| `browser-ai` (Go) | **0.14 ms** / 107 tok | 1.90 ms / 4,134 tok | 14.57 ms / 12,733 tok* | - | 33.21 ms / 4,135 tok (2) | 3.68 ms / 16,539 tok (1) |
+| Kitsuvo (`0.2.40`, WebKit) | 0.28 ms / 198 tok | 1.67 ms / 1,913 tok | 16.50 ms / 58,467 tok | 73.18 ms / 1,226 tok (1) | 2.94 ms / 871 tok (1) | 12.39 ms / 7,700 tok (4) |
+| Puppeteer (`26.3.0`) | 0.42 ms / **78 tok** | 3.96 ms / 2,668 tok | 91.85 ms / 118,814 tok | 164.39 ms / 2,692 tok (1) | 16.72 ms / 2,671 tok (1) | 7.42 ms / 10,667 tok (1) |
+| Playwright (`1.66.1`) | 0.63 ms / **78 tok** | 3.36 ms / 1,663 tok | 35.66 ms / 38,638 tok | 200.23 ms / 1,692 tok (1) | 33.32 ms / 1,665 tok (1) | 4.81 ms / 6,656 tok (1) |
+| PinchTab (`0.15.2`, Go) | 0.23 ms / 266 tok | 7.92 ms / 905 tok | 119.86 ms / **6,702 tok** | - | 104.81 ms / 186 tok (2) | 12.51 ms / 3,622 tok (4) |
+| FGP Browser (`0.1.0`, Rust) | - | 11.28 ms / 2,847 tok | 119.68 ms / 120,407 tok | - | 50.04 ms / 2,862 tok (2) | - |
+| `agent-browser` (`0.45.1`) | 4.67 ms / 88 tok | 10.97 ms / 1,421 tok | 112.45 ms / 15,281 tok | 519.31 ms / 541 tok (1) | 66.20 ms / 193 tok (1) | 76.18 ms / 6,162 tok (1) |
+| Chrome DevTools MCP (`1.17.0`) | 0.39 ms / 87 tok | 4.75 ms / 1,099 tok | 105.08 ms / 61,953 tok | 688.56 ms / 1,153 tok (3) | 248.31 ms / 1,110 tok (1) | 8.94 ms / 4,591 tok (4) |
 
 Numbers in parentheses are tool calls per workflow.
 
 - **Extra 100-run tasks (`T0`, `T3b`, `T4b`, `T5b`, `T5c`):**
-  - `T0` (`eval("1")` round-trip): `chrome-ctl pipe` `0.20 ms` (p99 `0.30 ms`) and `browser-ai` `0.20 ms` (p99 `0.30 ms`) vs Node Raw CDP `0.27 ms` vs Kitsuvo `0.43 ms`.
-  - `T3b` (Wikipedia capped at 150 refs): `chrome-ctl pipe` **`1.50 ms`** (2,793 tok) vs `raw_cdp_same_js` `1.56 ms` (2,793 tok) vs `chrome-ctl` CLI `4.52 ms`.
-  - `T4b` / `T5c` (default `--settle adaptive`, 20 ms quiet window with no explicit target text): `chrome-ctl pipe` runs `85.59 ms / 175 tok` on `T4b` and `29.22 ms / 40 tok` on `T5c`.
-  - `T5b` (instant sync toggle, 1-call `--settle immediate --snapshot --compact --diff` vs 2-call `raw_cdp_same_js`): `chrome-ctl pipe` **`0.48 ms / 40 tok`** (p99 `0.96 ms`) vs `raw_cdp_same_js` `0.73 ms / 66 tok` (p99 `9.71 ms`).
-- **‡ Extraction vs transport:** Running our same `src/safari-runtime.js` over a bare Node CDP WebSocket (`raw_cdp_same_js`) drops Raw CDP from `5.01 ms / 50,107 tok` (`AXTree`) to `0.42 ms / 489 tok`. On that same extractor, `chrome-ctl pipe` still beats Node on `T0`, `T2`, `T3`, `T3b`, `T5b`, and `H1`, ties within 95% CI on `H2`/`H3`, and trails on `T6` (because `chrome-ctl` checks `/json/list` for authoritative tab order).
-- **`*` `T3` page scope:** Every full-page tool spans top (`Jump to content`) to footer (`Cookie statement`). `chrome-ctl --interactive --max-refs 5000`, `agent-browser -i -c`, and PinchTab return interactive elements, while Raw CDP (`AXTree`), Kitsuvo, Puppeteer, Playwright, FGP Browser, and Chrome DevTools MCP include static text. `browser-ai` reads only the visible viewport (`T3c_wiki_viewport`, `13.48 ms / 12,733 tok`) and does not reach the footer.
+  - `T0` (`eval("1")` round-trip): `chrome-ctl pipe` `0.19 ms` (p99 `0.22 ms`) and `browser-ai` `0.19 ms` (p99 `0.37 ms`) vs Node Raw CDP `0.20 ms` vs Kitsuvo `0.64 ms`.
+  - `T3b` (Wikipedia capped at 150 refs): `chrome-ctl pipe` **`1.93 ms`** (2,482 tok) vs `raw_cdp_same_js` `2.00 ms` (2,482 tok) vs `chrome-ctl` CLI `5.69 ms`.
+  - `T4b` / `T5c` (default `--settle adaptive`, 20 ms quiet window with no explicit target text): `chrome-ctl pipe` runs `83.93 ms / 175 tok` on `T4b` and `27.73 ms / 40 tok` on `T5c`.
+  - `T5b` (instant sync toggle, 1-call `--settle immediate --snapshot --compact --diff` vs 2-call `raw_cdp_same_js`): `chrome-ctl pipe` **`0.56 ms / 40 tok`** (p99 `1.10 ms`) vs `raw_cdp_same_js` `0.85 ms / 66 tok` (p99 `6.61 ms`).
+- **‡ Extraction vs transport:** Running our same `src/safari-runtime.js` over a bare Node CDP WebSocket (`raw_cdp_same_js`) drops Raw CDP from `5.35 ms / 50,107 tok` (`AXTree`) to `0.49 ms / 489 tok`. On that same extractor, `chrome-ctl pipe` still beats Node on `T0`, `T2`, `T3`, `T3b`, `T5b`, `H1`, and `H2`, ties within 95% CI on `H3`, and trails on `T6` (because `chrome-ctl` checks `/json/list` for authoritative tab order).
+- **`*` `T3` page scope:** Every full-page tool spans top (`Jump to content`) to footer (`Cookie statement`). `chrome-ctl --interactive --max-refs 5000`, `agent-browser -i -c`, and PinchTab return interactive elements, while Raw CDP (`AXTree`), Kitsuvo, Puppeteer, Playwright, FGP Browser, and Chrome DevTools MCP include static text. `browser-ai` reads only the visible viewport (`T3c_wiki_viewport`, `14.57 ms / 12,733 tok`) and does not reach the footer.
 - **`†` Input and wait modes:** `chrome-ctl click` and `fill` dispatch synthetic DOM events inside the page (use `safari-ctl click-os` for OS pointer clicks), while Puppeteer uses CDP input dispatch. On `T4`, every tool waits for the same end state (`submitted:ORD-`); `chrome-ctl` uses `--wait-until submitted:ORD-`. On `T5`, `chrome-ctl` uses `--settle immediate` (click + microtask flush + diff in one CDP round-trip). Default `--settle adaptive` remains the safe default when you do not know the target text.
 
 ## 1,000-repetition tail-latency stability (`p50` / `p95` / `p99` / `p99.9`)
@@ -112,14 +112,14 @@ Run via `tests/bench_tail_1000.py --runs 1000` (1 warmup + 1,000 measured warm r
 
 | Task | `chrome-ctl pipe` (C) | Raw CDP (`same JS` / `AX`) | `browser-ai` (Go) | Kitsuvo (`0.2.40`) | Playwright (`1.66.1`) | Puppeteer (`26.3.0`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `T0` `eval("1")` | 0.15 / 0.20 / 0.24 / 0.29 | 0.17 / 0.25 / 0.31 / 3.03 | **0.14** / **0.18** / **0.21** / **0.25** | 0.36 / 0.61 / 0.81 / 1.43 | - | - |
-| `T1` List 5 tabs | 0.15 / 0.22 / 0.28 / 0.35 | 0.21 / 0.73 / 1.68 / 2.29 | **0.10** / **0.14** / **0.17** / **0.22** | 0.18 / 0.24 / 0.30 / 0.43 | 0.53 / 0.70 / 0.98 / 1.40 | 0.29 / 0.36 / 0.43 / 0.59 |
-| `T2` React 19 snap | **0.34** / 0.48 / **0.58** / **0.75** | 0.36 / **0.43** / 0.65 / 1.18 | 1.25 / 1.41 / 1.64 / 1.96 | 1.13 / 1.54 / 1.86 / 5.45 | 2.88 / 3.41 / 4.31 / 4.67 | 3.47 / 3.85 / 4.29 / 5.38 |
-| `T3b` Wiki 150-ref | **1.47** / **1.73** / **1.96** / **3.14** | 1.51 / 1.76 / 2.00 / 3.42 | - | - | - | - |
-| `T5b` Sync click+diff | **0.44** / **0.61** / **0.94** / **1.67** | 0.66 / 0.83 / 1.14 / 1.86 | - | 2.85 / 3.70 / 4.66 / 7.62 | - | - |
-| `T6` 4 tabs parallel | 0.71 / 0.85 / 1.11 / 2.06 | **0.49** / **0.64** / **0.81** / **1.84** | 2.19 / 2.36 / 2.46 / 2.54 | 8.83 / 13.09 / 14.66 / 16.37 | 4.06 / 4.78 / 5.33 / 6.54 | 7.24 / 7.72 / 8.28 / 10.16 |
+| `T0` `eval("1")` | **0.14** / **0.19** / 0.25 / 0.39 | 0.20 / 0.40 / 0.72 / 1.22 | **0.14** / 0.20 / **0.23** / **0.26** | 0.35 / 0.58 / 0.72 / 1.20 | - | - |
+| `T1` List 5 tabs | 0.13 / 0.21 / 0.26 / **0.32** | 0.30 / 1.25 / 2.56 / 4.35 | **0.09** / **0.16** / **0.18** / 0.34 | 0.16 / 0.22 / 0.28 / **0.32** | 0.56 / 0.86 / 1.34 / 2.81 | 0.30 / 0.48 / 0.66 / 0.78 |
+| `T2` React 19 snap | **0.46** / **0.66** / 0.87 / 4.03 | 0.50 / 0.74 / **0.85** / **1.69** | 1.33 / 1.58 / 1.86 / 2.08 | 0.97 / 1.45 / 2.52 / 4.14 | 3.67 / 5.15 / 6.32 / 7.83 | 4.42 / 5.11 / 6.31 / 10.33 |
+| `T3b` Wiki 150-ref | **2.16** / **2.55** / 3.57 / **4.42** | 2.31 / 2.78 / **3.36** / 6.10 | - | - | - | - |
+| `T5b` Sync click+diff | **0.68** / **1.03** / **1.32** / **1.78** | 0.95 / 1.48 / 2.55 / 4.60 | - | 2.77 / 3.87 / 5.18 / 7.02 | - | - |
+| `T6` 4 tabs parallel | 0.89 / **1.23** / **1.57** / 3.05 | **0.72** / 1.26 / 2.26 / 3.83 | 2.18 / 2.37 / 2.50 / **2.74** | 10.87 / 15.04 / 16.84 / 19.56 | 4.03 / 5.14 / 6.29 / 12.53 | 8.48 / 9.97 / 11.98 / 15.22 |
 
-Across 1,000 runs, even `chrome-ctl pipe`'s slowest React snapshot (`0.97 ms` max) stays under 1 ms. On sync click-and-diff (`T5b`), it beats Kitsuvo by 6.5x at `p50` (`0.44` vs `2.85 ms`), 5.0x at `p99` (`0.94` vs `4.66 ms`), and 21.8x fewer tokens (`40` vs `870`).
+Across 1,000 runs, `chrome-ctl pipe` stays sub-millisecond through `p99` on React snapshots (`0.87 ms`). On sync click-and-diff (`T5b`), it beats Kitsuvo by 4.1x at `p50` (`0.68` vs `2.77 ms`), 3.9x at `p99` (`1.32` vs `5.18 ms`), and 21.8x fewer tokens (`40` vs `870`).
 
 ## Additional 3-site holdout (50 runs, 10 runners)
 
@@ -127,16 +127,16 @@ Run via `tests/bench_holdout.py --runs 50` (**50/50 OK** across all 10 runners, 
 
 | Tool | `H1` Shadow DOM SPA (p50 [95% CI], p99) | `H2` Live Hacker News (p50 [95% CI], p99) | `H3` Live Python docs (p50 [95% CI], p99) |
 | --- | ---: | ---: | ---: |
-| **`chrome-ctl pipe`** (C) | **0.77 ms** `[0.76,0.78]` p99 1.10 / **1,707 tok** | **1.24 ms** `[1.21,1.27]` p99 2.77 / **2,913 tok** | **1.44 ms** `[1.43,1.48]` p99 2.06 / **2,832 tok** |
-| **`chrome-ctl` CLI** (C) | 3.50 ms `[3.40,3.59]` p99 3.92 / 1,748 tok | 3.96 ms `[3.87,4.04]` p99 5.11 / 2,962 tok | 4.29 ms `[4.21,4.36]` p99 4.94 / 2,872 tok |
-| Raw CDP (`same JS`) | 0.84 ms `[0.82,0.89]` p99 2.74 / 1,748 tok | 1.27 ms `[1.26,1.29]` p99 3.79 / 2,963 tok | 1.50 ms `[1.46,1.53]` p99 1.75 / 2,873 tok |
-| Kitsuvo (`0.2.40`, WebKit) | 2.18 ms `[2.01,2.45]` p99 3.07 / 6,825 tok | 2.61 ms `[2.47,2.69]` p99 3.45 / 6,984 tok | 5.35 ms `[5.26,5.53]` p99 7.18 / 14,771 tok |
-| `browser-ai` (Go)* | 2.28 ms `[2.25,2.31]` p99 3.32 / 5,246 tok | 4.75 ms `[4.68,4.81]` p99 5.93 / 17,034 tok | 6.15 ms `[6.09,6.24]` p99 8.41 / 8,830 tok |
-| Playwright (`1.66.1`) | 8.91 ms `[8.57,9.26]` p99 12.19 / 6,649 tok | 10.29 ms `[10.17,10.64]` p99 13.26 / 9,106 tok | 16.93 ms `[16.63,17.12]` p99 21.62 / 15,173 tok |
-| Puppeteer (`26.3.0`) | 11.70 ms `[11.37,11.95]` p99 14.55 / 10,701 tok | 11.99 ms `[11.82,12.25]` p99 14.30 / 15,882 tok | 39.70 ms `[39.26,40.81]` p99 42.70 / 49,169 tok |
-| Chrome DevTools MCP | 13.83 ms `[13.41,14.31]` p99 16.93 / 4,060 tok | 13.94 ms `[13.54,14.42]` p99 16.42 / 6,115 tok | 46.05 ms `[45.81,46.48]` p99 54.36 / 20,304 tok |
-| Raw CDP (`AXTree`) | 15.60 ms `[15.37,16.11]` p99 19.96 / 151,962 tok | 17.04 ms `[16.91,17.15]` p99 19.54 / 143,090 tok | 58.51 ms `[58.06,59.43]` p99 61.95 / 472,272 tok |
-| `agent-browser` (`0.45.1`) | 19.48 ms `[19.30,19.55]` p99 20.71 / 4,838 tok | 20.45 ms `[20.34,20.60]` p99 22.65 / 4,205 tok | 50.71 ms `[50.54,50.92]` p99 54.56 / 2,921 tok |
+| **`chrome-ctl pipe`** (C) | **1.05 ms** `[1.03,1.09]` p99 1.64 / **1,547 tok** | **1.72 ms** `[1.70,1.76]` p99 2.40 / **2,947 tok** | **1.98 ms** `[1.92,2.06]` p99 2.87 / **2,667 tok** |
+| **`chrome-ctl` CLI** (C) | 4.16 ms `[3.99,4.32]` p99 4.72 / 1,588 tok | 5.58 ms `[5.50,5.86]` p99 6.40 / 2,997 tok | 5.15 ms `[5.09,5.25]` p99 5.96 / 2,707 tok |
+| Raw CDP (`same JS`) | 1.13 ms `[1.09,1.18]` p99 1.60 / 1,588 tok | 1.84 ms `[1.79,1.90]` p99 2.44 / 2,997 tok | 2.01 ms `[1.98,2.04]` p99 3.30 / 2,708 tok |
+| Kitsuvo (`0.2.40`, WebKit) | 2.88 ms `[2.68,3.19]` p99 4.90 / 6,825 tok | 2.82 ms `[2.71,2.97]` p99 4.76 / 7,019 tok | 5.28 ms `[5.21,5.48]` p99 7.13 / 14,771 tok |
+| `browser-ai` (Go)* | 3.47 ms `[3.36,3.65]` p99 5.87 / 5,243 tok | 5.87 ms `[5.72,5.97]` p99 6.77 / 17,188 tok | 7.63 ms `[7.54,7.79]` p99 12.41 / 8,830 tok |
+| Playwright (`1.66.1`) | 9.45 ms `[9.35,9.62]` p99 11.57 / 6,649 tok | 11.75 ms `[11.60,11.90]` p99 14.31 / 9,147 tok | 18.42 ms `[17.97,18.62]` p99 22.65 / 15,173 tok |
+| Puppeteer (`26.3.0`) | 12.64 ms `[12.52,12.86]` p99 15.10 / 10,705 tok | 13.14 ms `[12.97,13.30]` p99 15.73 / 15,977 tok | 41.50 ms `[41.22,43.01]` p99 46.17 / 49,170 tok |
+| Chrome DevTools MCP | 14.85 ms `[14.68,15.35]` p99 18.55 / 4,060 tok | 17.14 ms `[15.91,18.46]` p99 42.74 / 6,162 tok | 49.86 ms `[49.27,50.68]` p99 66.33 / 20,304 tok |
+| Raw CDP (`AXTree`) | 16.94 ms `[16.73,17.12]` p99 24.76 / 151,965 tok | 18.62 ms `[18.54,18.77]` p99 21.03 / 143,668 tok | 61.31 ms `[60.14,61.84]` p99 71.83 / 472,268 tok |
+| `agent-browser` (`0.45.1`) | 20.99 ms `[20.88,21.23]` p99 22.89 / 4,838 tok | 25.58 ms `[25.48,25.83]` p99 27.43 / 4,311 tok | 53.75 ms `[52.92,56.59]` p99 101.67 / 2,922 tok |
 
 \*`browser-ai` reads only the visible light DOM, skipping nested Shadow DOM in `H1` and below-the-fold footers in `H2`/`H3`. Every other runner checks full-page and Shadow DOM markers.
 
@@ -144,10 +144,10 @@ Run via `tests/bench_holdout.py --runs 50` (**50/50 OK** across all 10 runners, 
 
 Raw JSON for the three tables above lives in [`competitors_100_ac.json`](benchmarks/results/competitors_100_ac.json), [`tail_1000_ac.json`](benchmarks/results/tail_1000_ac.json), and [`holdout_50_ac.json`](benchmarks/results/holdout_50_ac.json). Every warm latency (`p50`/`p95`/`p99`, plus `p99.9` at 1,000 runs) and output-token metric where another runner beats `chrome-ctl pipe`:
 
-- **Warm latency (`browser-ai`, Go):** wins minimal no-DOM RPCs on `T0` `eval("1")` (`0.14/0.18/0.21/0.25` vs `0.15/0.20/0.24/0.29 ms` at 1,000 runs) and `T1` list 5 tabs (`0.10/0.14/0.17/0.22` vs `0.15/0.22/0.28/0.35 ms` at 1,000 runs; `0.14/0.16/0.18` vs `0.19/0.23/0.25 ms` p50/p95/p99 at 100 runs). On DOM extraction (`T2` React, `T3` Wikipedia, `H1`-`H3`), `chrome-ctl pipe` is `1.8x-4.5x` faster and pierces Shadow DOM.
-- **Warm latency (Raw CDP `same JS`, Node running our `src/safari-runtime.js`):** wins `T6` 4 parallel tabs (`0.49/0.64/0.81/1.84` vs `0.71/0.85/1.11/2.06 ms` p50/p95/p99/p99.9 at 1,000 runs; `0.53/0.61/0.68` vs `0.74/0.86/1.00 ms` p50/p95/p99 at 100 runs, because `chrome-ctl` queries `/json/list` for authoritative tab order), plus warm tails on `T2` p95 (`0.43` vs `0.48 ms` at 1,000 runs), `T3` p99 (`9.15` vs `11.15 ms` at 100 runs), `T3b` p99 (`1.83` vs `1.92 ms` at 100 runs), `H2` p95 (`1.55` vs `1.93 ms`), and `H3` p95/p99 (`1.67/1.75` vs `1.80/2.06 ms`).
-- **Output tokens:** on `T1` list 5 tabs, `chrome-ctl pipe` emits `217` tokens (JSON with `window`, `tab`, `active`, `url`, `title`) vs Raw CDP / Puppeteer / Playwright (`78`), Chrome DevTools MCP (`87`), `agent-browser` (`88`), `browser-ai` (`107` at 100 runs / `78` at 1,000 runs), and Kitsuvo (`198`). On `T3` full Wikipedia, `chrome-ctl pipe` emits `19,848` interactive tokens vs PinchTab (`6,702`), `agent-browser` (`15,281`), and viewport-only `browser-ai` (`12,733`). On `T6`, Raw CDP `same JS` emits `1,937` vs `1,938` (100 runs) and `1,977` vs `1,978` (1,000 runs) without `chrome-ctl`'s `parallel` wrapper.
-- **Cold calls (`cold_ms`, excluded from warm tables):** on first-touch cold calls, `browser-ai` (`T1` at 100/1,000 runs, `T6` at 1,000 runs, `H2`), Raw CDP `same JS` (`T3b`/`T5b`/`T6` at 1,000 runs, `H1`-`H3`), Kitsuvo (`H1` `5.36` vs `6.91 ms`, `H2` `3.97` vs `10.40 ms`), and oneshot `chrome-ctl` CLI (`H1`-`H3`) beat `chrome-ctl pipe`'s initial socket-pool bootstrap (`6.91-10.40 ms` on `H1`-`H3`).
+- **Warm latency (`browser-ai`, Go):** wins minimal no-DOM RPCs on `T0` `eval("1")` p99/p99.9 (`0.23/0.26` vs `0.25/0.39 ms` at 1,000 runs; ties `p50` at `0.14 ms`) and `T1` list 5 tabs (`0.09/0.16/0.18` vs `0.13/0.21/0.26 ms` p50/p95/p99 at 1,000 runs; `0.14/0.19/0.23` vs `0.20/0.23/0.31 ms` p50/p95/p99 at 100 runs), plus `p99.9` on `T2` (`2.08` vs `4.03 ms`) and `T6` (`2.74` vs `3.05 ms`) at 1,000 runs. On DOM extraction (`T2` React, `T3` Wikipedia, `H1`-`H3`), `chrome-ctl pipe` is `1.6x-4.3x` faster at `p50` and pierces Shadow DOM.
+- **Warm latency (Raw CDP `same JS`, Node running our `src/safari-runtime.js`):** wins `T6` 4 parallel tabs (`0.72` vs `0.89 ms` p50 at 1,000 runs; `0.68/1.01/1.45` vs `0.88/1.06/1.78 ms` p50/p95/p99 at 100 runs, because `chrome-ctl` queries `/json/list` for authoritative tab order), plus warm tails on `T2` p99/p99.9 (`0.85/1.69` vs `0.87/4.03 ms` at 1,000 runs), `T3b` p99 (`2.34` vs `2.39 ms` at 100 runs; `3.36` vs `3.57 ms` at 1,000 runs), `H1` p95/p99 (`1.38/1.60` vs `1.44/1.64 ms`), and `H3` p95 (`2.21` vs `2.61 ms`).
+- **Output tokens:** on `T1` list 5 tabs, `chrome-ctl pipe` (`tabs --compact`) emits `81` tokens (`1:1* URL Title`) vs Raw CDP / Puppeteer / Playwright (`78`) and `browser-ai` (`78` at 1,000 runs / `107` at 100 runs), while beating Chrome DevTools MCP (`87`), `agent-browser` (`88`), Kitsuvo (`198`), and PinchTab (`266`). On `T3` full Wikipedia, `chrome-ctl pipe` emits `18,256` interactive tokens vs PinchTab (`6,702`), `agent-browser` (`15,281`), and viewport-only `browser-ai` (`12,733`). On `T6`, Raw CDP `same JS` emits `1,937` vs `1,938` (100 runs) and `1,977` vs `1,978` (1,000 runs) without `chrome-ctl`'s `parallel` wrapper.
+- **Cold calls (`cold_ms`, excluded from warm tables):** on first-touch cold calls, PinchTab (`T1` at 100 runs), `browser-ai` (`T1`/`T6` at 1,000 runs, `H1`), Raw CDP `same JS` (`T3b`/`T5b`/`T6` at 1,000 runs, `H1`-`H3`), Puppeteer (`T6` at 1,000 runs), Kitsuvo (`T1` at 1,000 runs, `H1` `5.55` vs `9.09 ms`, `H2` `4.15` vs `9.41 ms`, `H3` `6.54` vs `9.62 ms`), and oneshot `chrome-ctl` CLI (`H1`-`H3`) beat `chrome-ctl pipe`'s initial socket-pool bootstrap (`9.09-9.62 ms` on `H1`-`H3`).
 
 ## 10,000-workflow reliability
 

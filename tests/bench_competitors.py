@@ -44,6 +44,7 @@ from _bench_common import (  # noqa: E402
     est_tokens,
     find_chrome_ctl,
     free_port,
+    portable_bench_path,
     pct,
     start_react_server,
     wait_cdp_ready,
@@ -931,8 +932,8 @@ def main() -> int:
             "power_source": power_source,
             "shell_pri": shell_pri,
             "chrome_app": CHROME_APP,
-            "chrome_ctl": chrome_bin,
-            "agent_browser": ab_bin,
+            "chrome_ctl": portable_bench_path(chrome_bin, env_dir),
+            "agent_browser": portable_bench_path(ab_bin, env_dir),
             "token_formula": "ceil(utf8_bytes / 4)",
             "wiki_url": None if args.skip_wiki else WIKI_URL,
             "wiki_loaded": False,
@@ -1126,7 +1127,7 @@ def main() -> int:
             lats, bts, ok = [], [], 0
             for _ in range(runs):
                 t0 = time.perf_counter()
-                p = subprocess.run(cbase + ["tabs"], capture_output=True, text=True, timeout=10)
+                p = subprocess.run(cbase + ["tabs", "--compact"], capture_output=True, text=True, timeout=10)
                 lats.append((time.perf_counter() - t0) * 1000.0)
                 bts.append(len(p.stdout.encode()))
                 if p.returncode == 0 and "/tab/0" in p.stdout and "/tab/3" in p.stdout:
@@ -1136,7 +1137,7 @@ def main() -> int:
             lats, bts, ok = [], [], 0
             for _ in range(runs):
                 t0 = time.perf_counter()
-                r = pipe.call(["tabs"])
+                r = pipe.call(["tabs", "--compact"])
                 lats.append((time.perf_counter() - t0) * 1000.0)
                 out = str(r.get("stdout", ""))
                 bts.append(len(out.encode()))

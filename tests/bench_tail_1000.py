@@ -29,6 +29,7 @@ from _bench_common import (  # noqa: E402
     discover_bench_env,
     find_chrome_ctl,
     free_port,
+    portable_bench_path,
     start_react_server,
     wait_cdp_ready,
 )
@@ -125,7 +126,7 @@ def main() -> int:
             "power_source": power_source,
             "shell_pri": shell_pri,
             "chrome_app": CHROME_APP,
-            "chrome_ctl": chrome_bin,
+            "chrome_ctl": portable_bench_path(chrome_bin, env_dir),
             "kitsuvo_version": kitsuvo_version(kitsuvo_bin) if kitsuvo_bin else None,
             "token_formula": "ceil(utf8_bytes / 4)",
             "wiki_url": None if args.skip_wiki else WIKI_URL,
@@ -221,7 +222,7 @@ def main() -> int:
             t1: dict[str, Any] = {}
             tasks["T1_tabs"] = t1
             _has_tabs = lambda o: all(f"/tab/{j}" in o for j in range(4)) and (not wiki_open or "wikipedia.org" in o)
-            t1["chrome_ctl_pipe"] = measure_warm(runs, 1, lambda _: pipe.call(["tabs"]), lambda _, r: _check_pipe(r, _has_tabs))
+            t1["chrome_ctl_pipe"] = measure_warm(runs, 1, lambda _: pipe.call(["tabs", "--compact"]), lambda _, r: _check_pipe(r, _has_tabs))
             t1["raw_cdp"] = measure_warm(runs, 1, lambda _: raw.call({"op": "tabs"}), lambda _, r: _check_worker(r, _has_tabs))
             if pup is not None:
                 t1["puppeteer"] = measure_warm(runs, 1, lambda _: pup.call({"op": "tabs"}), lambda _, r: _check_worker(r, _has_tabs))

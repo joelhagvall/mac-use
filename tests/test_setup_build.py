@@ -386,29 +386,44 @@ class TestBuildAndSetup(unittest.TestCase):
 
         t0_t = tail["tasks"]["T0_eval_rtt"]
         t1_t, t1_c = tail["tasks"]["T1_tabs"], comp["tasks"]["T1_tabs"]
-        self.assertIn(f'`T0` `eval("1")` (`{p_tup(t0_t["browser_ai"])}` vs `{p_tup(t0_t["chrome_ctl_pipe"])} ms` at 1,000 runs)', lat_bai)
+        t2_t = tail["tasks"]["T2_snap_react"]
+        t3_c = comp["tasks"]["T3_snap_wiki_full"]
+        t3b_c, t3b_t = comp["tasks"]["T3b_wiki_budget150"], tail["tasks"]["T3b_wiki_150"]
+        t6_t, t6_c = tail["tasks"]["T6_parallel_4tabs"], comp["tasks"]["T6_parallel_4tabs"]
+        h1_h, h3_h = hold["tasks"]["H1_shadow_spa"], hold["tasks"]["H3_pydocs_live"]
+
         self.assertIn(
-            f"`T1` list 5 tabs (`{p_tup(t1_t['browser_ai'])}` vs `{p_tup(t1_t['chrome_ctl_pipe'])} ms` at 1,000 runs; "
+            f'`T0` `eval("1")` p99/p99.9 (`{p_tup(t0_t["browser_ai"], ("p99_ms", "p999_ms"))}` vs `{p_tup(t0_t["chrome_ctl_pipe"], ("p99_ms", "p999_ms"))} ms` at 1,000 runs',
+            lat_bai,
+        )
+        self.assertIn(
+            f"`T1` list 5 tabs (`{p_tup(t1_t['browser_ai'], ('p50_ms', 'p95_ms', 'p99_ms'))}` vs `{p_tup(t1_t['chrome_ctl_pipe'], ('p50_ms', 'p95_ms', 'p99_ms'))} ms` p50/p95/p99 at 1,000 runs; "
             f"`{p_tup(t1_c['browser_ai'], ('p50_ms', 'p95_ms', 'p99_ms'))}` vs `{p_tup(t1_c['chrome_ctl_pipe'], ('p50_ms', 'p95_ms', 'p99_ms'))} ms` p50/p95/p99 at 100 runs)",
             lat_bai,
         )
+        self.assertIn(f"`T2` (`{fmt_ms(t2_t['browser_ai']['p999_ms'])}` vs `{fmt_ms(t2_t['chrome_ctl_pipe']['p999_ms'])} ms`)", lat_bai)
+        self.assertIn(f"`T6` (`{fmt_ms(t6_t['browser_ai']['p999_ms'])}` vs `{fmt_ms(t6_t['chrome_ctl_pipe']['p999_ms'])} ms`)", lat_bai)
 
-        t6_t, t6_c = tail["tasks"]["T6_parallel_4tabs"], comp["tasks"]["T6_parallel_4tabs"]
-        t2_t = tail["tasks"]["T2_snap_react"]
-        t3_c = comp["tasks"]["T3_snap_wiki_full"]
-        t3b_c = comp["tasks"]["T3b_wiki_budget150"]
-        h2_h, h3_h = hold["tasks"]["H2_hn_live"], hold["tasks"]["H3_pydocs_live"]
         self.assertIn(
-            f"`T6` 4 parallel tabs (`{p_tup(t6_t['raw_cdp_same_js'])}` vs `{p_tup(t6_t['chrome_ctl_pipe'])} ms` p50/p95/p99/p99.9 at 1,000 runs; "
+            f"`T6` 4 parallel tabs (`{fmt_ms(t6_t['raw_cdp_same_js']['p50_ms'])}` vs `{fmt_ms(t6_t['chrome_ctl_pipe']['p50_ms'])} ms` p50 at 1,000 runs; "
             f"`{p_tup(t6_c['raw_cdp_same_js'], ('p50_ms', 'p95_ms', 'p99_ms'))}` vs `{p_tup(t6_c['chrome_ctl_pipe'], ('p50_ms', 'p95_ms', 'p99_ms'))} ms` p50/p95/p99 at 100 runs",
             lat_cdp,
         )
-        self.assertIn(f"`T2` p95 (`{fmt_ms(t2_t['raw_cdp_same_js']['p95_ms'])}` vs `{fmt_ms(t2_t['chrome_ctl_pipe']['p95_ms'])} ms` at 1,000 runs)", lat_cdp)
-        self.assertIn(f"`T3` p99 (`{fmt_ms(t3_c['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3_c['chrome_ctl_pipe']['p99_ms'])} ms` at 100 runs)", lat_cdp)
-        self.assertIn(f"`T3b` p99 (`{fmt_ms(t3b_c['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3b_c['chrome_ctl_pipe']['p99_ms'])} ms` at 100 runs)", lat_cdp)
-        self.assertIn(f"`H2` p95 (`{fmt_ms(h2_h['raw_cdp_same_js']['p95_ms'])}` vs `{fmt_ms(h2_h['chrome_ctl_pipe']['p95_ms'])} ms`)", lat_cdp)
         self.assertIn(
-            f"`H3` p95/p99 (`{p_tup(h3_h['raw_cdp_same_js'], ('p95_ms', 'p99_ms'))}` vs `{p_tup(h3_h['chrome_ctl_pipe'], ('p95_ms', 'p99_ms'))} ms`)",
+            f"`T2` p99/p99.9 (`{p_tup(t2_t['raw_cdp_same_js'], ('p99_ms', 'p999_ms'))}` vs `{p_tup(t2_t['chrome_ctl_pipe'], ('p99_ms', 'p999_ms'))} ms` at 1,000 runs)",
+            lat_cdp,
+        )
+        self.assertIn(
+            f"`T3b` p99 (`{fmt_ms(t3b_c['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3b_c['chrome_ctl_pipe']['p99_ms'])} ms` at 100 runs; "
+            f"`{fmt_ms(t3b_t['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3b_t['chrome_ctl_pipe']['p99_ms'])} ms` at 1,000 runs)",
+            lat_cdp,
+        )
+        self.assertIn(
+            f"`H1` p95/p99 (`{p_tup(h1_h['raw_cdp_same_js'], ('p95_ms', 'p99_ms'))}` vs `{p_tup(h1_h['chrome_ctl_pipe'], ('p95_ms', 'p99_ms'))} ms`)",
+            lat_cdp,
+        )
+        self.assertIn(
+            f"`H3` p95 (`{fmt_ms(h3_h['raw_cdp_same_js']['p95_ms'])}` vs `{fmt_ms(h3_h['chrome_ctl_pipe']['p95_ms'])} ms`)",
             lat_cdp,
         )
 
@@ -425,7 +440,7 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertIn(f"Chrome DevTools MCP (`{fmt_tok(t1_c['chrome_devtools_mcp']['tokens_est'])}`)", t1_sent)
         self.assertIn(f"`agent-browser` (`{fmt_tok(t1_c['agent_browser']['tokens_est'])}`)", t1_sent)
         self.assertIn(
-            f"`browser-ai` (`{fmt_tok(t1_c['browser_ai']['tokens_est'])}` at 100 runs / `{fmt_tok(t1_t['browser_ai']['tokens_est'])}` at 1,000 runs)",
+            f"`browser-ai` (`{fmt_tok(t1_t['browser_ai']['tokens_est'])}` at 1,000 runs / `{fmt_tok(t1_c['browser_ai']['tokens_est'])}` at 100 runs)",
             t1_sent,
         )
         self.assertIn(f"Kitsuvo (`{fmt_tok(t1_c['kitsuvo']['tokens_est'])}`)", t1_sent)
@@ -442,29 +457,27 @@ class TestBuildAndSetup(unittest.TestCase):
         doc_lat = {
             ("comp", "browser_ai", "T1_tabs", "p50_ms"), ("comp", "browser_ai", "T1_tabs", "p95_ms"),
             ("comp", "browser_ai", "T1_tabs", "p99_ms"), ("comp", "browser_ai", "T1_tabs", "p999_ms"),
-            ("comp", "raw_cdp_same_js", "T3_snap_wiki_full", "p99_ms"), ("comp", "raw_cdp_same_js", "T3_snap_wiki_full", "p999_ms"),
             ("comp", "raw_cdp_same_js", "T3b_wiki_budget150", "p99_ms"), ("comp", "raw_cdp_same_js", "T3b_wiki_budget150", "p999_ms"),
             ("comp", "raw_cdp_same_js", "T6_parallel_4tabs", "p50_ms"), ("comp", "raw_cdp_same_js", "T6_parallel_4tabs", "p95_ms"),
             ("comp", "raw_cdp_same_js", "T6_parallel_4tabs", "p99_ms"), ("comp", "raw_cdp_same_js", "T6_parallel_4tabs", "p999_ms"),
-            ("tail", "browser_ai", "T0_eval_rtt", "p50_ms"), ("tail", "browser_ai", "T0_eval_rtt", "p95_ms"),
             ("tail", "browser_ai", "T0_eval_rtt", "p99_ms"), ("tail", "browser_ai", "T0_eval_rtt", "p999_ms"),
             ("tail", "browser_ai", "T1_tabs", "p50_ms"), ("tail", "browser_ai", "T1_tabs", "p95_ms"),
-            ("tail", "browser_ai", "T1_tabs", "p99_ms"), ("tail", "browser_ai", "T1_tabs", "p999_ms"),
-            ("tail", "raw_cdp_same_js", "T2_snap_react", "p95_ms"),
-            ("tail", "raw_cdp_same_js", "T6_parallel_4tabs", "p50_ms"), ("tail", "raw_cdp_same_js", "T6_parallel_4tabs", "p95_ms"),
-            ("tail", "raw_cdp_same_js", "T6_parallel_4tabs", "p99_ms"), ("tail", "raw_cdp_same_js", "T6_parallel_4tabs", "p999_ms"),
-            ("hold", "raw_cdp_same_js", "H2_hn_live", "p95_ms"),
-            ("hold", "raw_cdp_same_js", "H3_pydocs_live", "p95_ms"), ("hold", "raw_cdp_same_js", "H3_pydocs_live", "p99_ms"),
-            ("hold", "raw_cdp_same_js", "H3_pydocs_live", "p999_ms"),
+            ("tail", "browser_ai", "T1_tabs", "p99_ms"),
+            ("tail", "raw_cdp_same_js", "T2_snap_react", "p99_ms"), ("tail", "raw_cdp_same_js", "T2_snap_react", "p999_ms"),
+            ("tail", "browser_ai", "T2_snap_react", "p999_ms"),
+            ("tail", "raw_cdp_same_js", "T3b_wiki_150", "p99_ms"),
+            ("tail", "raw_cdp_same_js", "T6_parallel_4tabs", "p50_ms"),
+            ("tail", "browser_ai", "T6_parallel_4tabs", "p999_ms"),
+            ("hold", "raw_cdp_same_js", "H1_shadow_spa", "p95_ms"),
+            ("hold", "raw_cdp_same_js", "H1_shadow_spa", "p99_ms"), ("hold", "raw_cdp_same_js", "H1_shadow_spa", "p999_ms"),
+            ("hold", "raw_cdp_same_js", "H3_pydocs_live", "p95_ms"),
         }
         doc_tok = {
             ("comp", "raw_cdp", "T1_tabs"), ("comp", "puppeteer", "T1_tabs"), ("comp", "playwright", "T1_tabs"),
-            ("comp", "chrome_devtools_mcp", "T1_tabs"), ("comp", "agent_browser", "T1_tabs"),
-            ("comp", "browser_ai", "T1_tabs"), ("comp", "kitsuvo", "T1_tabs"),
             ("comp", "pinchtab", "T3_snap_wiki_full"), ("comp", "agent_browser", "T3_snap_wiki_full"),
             ("comp", "raw_cdp_same_js", "T6_parallel_4tabs"),
             ("tail", "raw_cdp", "T1_tabs"), ("tail", "puppeteer", "T1_tabs"), ("tail", "playwright", "T1_tabs"),
-            ("tail", "browser_ai", "T1_tabs"), ("tail", "kitsuvo", "T1_tabs"),
+            ("tail", "browser_ai", "T1_tabs"),
             ("tail", "raw_cdp_same_js", "T6_parallel_4tabs"),
         }
         actual_lat = set()
@@ -487,10 +500,14 @@ class TestBuildAndSetup(unittest.TestCase):
 
         kh1, oh1 = hold["tasks"]["H1_shadow_spa"]["kitsuvo"]["cold_ms"], hold["tasks"]["H1_shadow_spa"]["chrome_ctl_pipe"]["cold_ms"]
         kh2, oh2 = hold["tasks"]["H2_hn_live"]["kitsuvo"]["cold_ms"], hold["tasks"]["H2_hn_live"]["chrome_ctl_pipe"]["cold_ms"]
+        kh3, oh3 = hold["tasks"]["H3_pydocs_live"]["kitsuvo"]["cold_ms"], hold["tasks"]["H3_pydocs_live"]["chrome_ctl_pipe"]["cold_ms"]
         self.assertLess(kh1, oh1)
         self.assertLess(kh2, oh2)
-        self.assertGreater(hold["tasks"]["H3_pydocs_live"]["kitsuvo"]["cold_ms"], hold["tasks"]["H3_pydocs_live"]["chrome_ctl_pipe"]["cold_ms"])
-        self.assertIn(f"Kitsuvo (`H1` `{fmt_ms(kh1)}` vs `{fmt_ms(oh1)} ms`, `H2` `{fmt_ms(kh2)}` vs `{fmt_ms(oh2)} ms`)", cold_bul)
+        self.assertLess(kh3, oh3)
+        self.assertIn(
+            f"Kitsuvo (`T1` at 1,000 runs, `H1` `{fmt_ms(kh1)}` vs `{fmt_ms(oh1)} ms`, `H2` `{fmt_ms(kh2)}` vs `{fmt_ms(oh2)} ms`, `H3` `{fmt_ms(kh3)}` vs `{fmt_ms(oh3)} ms`)",
+            cold_bul,
+        )
 
     def test_ci_workflows_and_strict_ci_chrome_guard(self) -> None:
         import sys

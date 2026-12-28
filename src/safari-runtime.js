@@ -191,17 +191,30 @@
   const isSensitiveBodyNode = (el) => {
     if (!el || el.nodeType !== 1) return false;
     const tag = (el.tagName || '').toUpperCase();
-    const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+    const rawRole = el.getAttribute && el.getAttribute('role');
+    const role = rawRole ? rawRole.toLowerCase() : '';
     const isCe = (el.isContentEditable || (el.hasAttribute && el.hasAttribute('contenteditable'))) && isContentEditableEl(el);
     return (isCe || isAriaTextRole(role) || tag === 'SELECT') && isSensitiveInput(el);
   };
 
-  const hasSensitiveAncestor = (el) => {
+  const hasSensitiveAncestor = (el, sensMemo) => {
     let anc = flatParentSameDoc(el);
+    const chain = sensMemo ? [] : null;
+    let found = false;
+    let complete = false;
     for (let d = 0; anc && d < 512; d++, anc = flatParentSameDoc(anc)) {
-      if (isSensitiveBodyNode(anc)) return true;
+      if (sensMemo) {
+        const cached = sensMemo.get(anc);
+        if (cached !== undefined) { found = cached; complete = true; break; }
+      }
+      if (chain) chain.push(anc);
+      if (isSensitiveBodyNode(anc)) { found = true; complete = true; break; }
     }
-    return false;
+    if (!anc) complete = true;
+    if (sensMemo && chain && complete) {
+      for (let i = 0; i < chain.length; i++) sensMemo.set(chain[i], found);
+    }
+    return found;
   };
 
   // Never use Array.from (sites like Goodreads monkey-patch it); use indexed loops everywhere.
@@ -352,7 +365,64 @@
     return true;
   };
 
-  const isVisible = (el) => {
+  const hasCollapsedClipAncestor = (el, win, clipMemo) => {
+    // Catch controls clipped completely invisible by collapsed overflow:hidden/clip ancestors across Shadow DOM.
+    // Memoize per-ancestor clip status in clipMemo (0 = clean chain to BODY, 1 = some ancestor clips) so large pages
+    // check each unique ancestor once instead of O(elements * depth).
+    let anc = flatParentSameDoc(el);
+    const chain = clipMemo ? [] : null;
+    let foundClip = false;
+    let complete = false;
+    for (let d = 0; anc && d < 64; d++, anc = flatParentSameDoc(anc)) {
+      if (clipMemo) {
+        const cached = clipMemo.get(anc);
+        if (cached === 0) { complete = true; break; }
+        if (cached === 1) { foundClip = true; complete = true; break; }
+      }
+      const atag = (anc.tagName || '').toUpperCase();
+      if (atag === 'BODY' || atag === 'HTML') { complete = true; break; }
+      if (chain) chain.push(anc);
+      if (anc.namespaceURI === 'http://www.w3.org/2000/svg') continue;
+      if ((anc.clientHeight === 0 && anc.scrollHeight > 0) || (anc.clientWidth === 0 && anc.scrollWidth > 0)) {
+        const ast = win.getComputedStyle(anc);
+        if (!ast || ast.display === 'inline' || ast.display === 'contents') continue;
+        const clipY = anc.clientHeight === 0 && anc.scrollHeight > 0 && (ast.overflowY === 'hidden' || ast.overflowY === 'clip');
+        const clipX = anc.clientWidth === 0 && anc.scrollWidth > 0 && (ast.overflowX === 'hidden' || ast.overflowX === 'clip');
+        if (clipY || clipX) {
+          if (!clipMemo) {
+            if (isClippedByAncestor(el, anc, ast, win)) return true;
+          } else {
+            foundClip = true;
+            complete = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!anc) complete = true;
+    if (clipMemo && chain && complete) {
+      const val = foundClip ? 1 : 0;
+      for (let i = 0; i < chain.length; i++) clipMemo.set(chain[i], val);
+    }
+    if (!foundClip) return false;
+    // Rare path when a collapsed overflow:hidden|clip ancestor exists: run exact per-element containing-block escape check.
+    let cur = flatParentSameDoc(el);
+    for (let d = 0; cur && d < 64; d++, cur = flatParentSameDoc(cur)) {
+      const ctag = (cur.tagName || '').toUpperCase();
+      if (ctag === 'BODY' || ctag === 'HTML') break;
+      if (cur.namespaceURI === 'http://www.w3.org/2000/svg') continue;
+      if ((cur.clientHeight === 0 && cur.scrollHeight > 0) || (cur.clientWidth === 0 && cur.scrollWidth > 0)) {
+        const cst = win.getComputedStyle(cur);
+        if (!cst || cst.display === 'inline' || cst.display === 'contents') continue;
+        const clipY = cur.clientHeight === 0 && cur.scrollHeight > 0 && (cst.overflowY === 'hidden' || cst.overflowY === 'clip');
+        const clipX = cur.clientWidth === 0 && cur.scrollWidth > 0 && (cst.overflowX === 'hidden' || cst.overflowX === 'clip');
+        if ((clipY || clipX) && isClippedByAncestor(el, cur, cst, win)) return true;
+      }
+    }
+    return false;
+  };
+
+  const isVisible = (el, clipMemo) => {
     if (!el || !el.isConnected) return false;
     try {
       const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
@@ -388,21 +458,7 @@
         }
         if (!hasBox) return false;
       }
-      // Catch controls clipped completely invisible by collapsed overflow:hidden/clip ancestors across Shadow DOM.
-      // Gate getComputedStyle behind client===0 && scroll>0 so inline/SVG/normal ancestors incur zero style lookups.
-      let anc = flatParentSameDoc(el);
-      for (let d = 0; anc && d < 64; d++, anc = flatParentSameDoc(anc)) {
-        const atag = (anc.tagName || '').toUpperCase();
-        if (atag === 'BODY' || atag === 'HTML') break;
-        if (anc.namespaceURI === 'http://www.w3.org/2000/svg') continue;
-        if ((anc.clientHeight === 0 && anc.scrollHeight > 0) || (anc.clientWidth === 0 && anc.scrollWidth > 0)) {
-          const ast = win.getComputedStyle(anc);
-          if (!ast || ast.display === 'inline' || ast.display === 'contents') continue;
-          const clipY = anc.clientHeight === 0 && anc.scrollHeight > 0 && (ast.overflowY === 'hidden' || ast.overflowY === 'clip');
-          const clipX = anc.clientWidth === 0 && anc.scrollWidth > 0 && (ast.overflowX === 'hidden' || ast.overflowX === 'clip');
-          if ((clipY || clipX) && isClippedByAncestor(el, anc, ast, win)) return false;
-        }
-      }
+      if (hasCollapsedClipAncestor(el, win, clipMemo)) return false;
       return true;
     } catch (e) {
       return el.offsetParent !== null;
@@ -439,6 +495,66 @@
     return cur;
   };
 
+  const resolveModalsForDoc = (modals, doc) => {
+    if (modals.length <= 1) return modals;
+    const focused = getDeepActiveElementForDoc(doc);
+    if (focused) {
+      let best = null;
+      for (let i = 0; i < modals.length; i++) {
+        if (composedContains(modals[i], focused)) {
+          if (!best || composedContains(best, modals[i])) best = modals[i];
+        }
+      }
+      if (best) return [best];
+    }
+    // When focus left the modal (e.g. blur()), probe top-layer hit-testing (::backdrop covers everything below the topmost modal).
+    if (typeof doc.elementFromPoint === 'function') {
+      const probePts = [[1, 1]];
+      for (let i = 0; i < modals.length; i++) {
+        const mr = modals[i].getBoundingClientRect();
+        if (mr.width > 0 && mr.height > 0) {
+          probePts.push([mr.left + mr.width / 2, mr.top + mr.height / 2]);
+        }
+      }
+      for (let pi = 0; pi < probePts.length; pi++) {
+        let hit = null;
+        try { hit = doc.elementFromPoint(probePts[pi][0], probePts[pi][1]); } catch (e) {}
+        let sd = 0;
+        while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && sd++ < 8) {
+          const inner = hit.shadowRoot.elementFromPoint(probePts[pi][0], probePts[pi][1]);
+          if (!inner || inner === hit) break;
+          hit = inner;
+        }
+        if (!hit) continue;
+        let bestHit = null;
+        for (let i = 0; i < modals.length; i++) {
+          if (composedContains(modals[i], hit)) {
+            if (!bestHit || composedContains(bestHit, modals[i])) bestHit = modals[i];
+          }
+        }
+        if (bestHit) return [bestHit];
+      }
+    }
+    return modals;
+  };
+
+  // Fast light-DOM-only modal context for snapshot() first pass (avoids a full extra DOM walk when no Shadow/iframe modal is open).
+  const createLightModalContext = () => {
+    const byDoc = new Map();
+    const inertMemo = typeof WeakMap === 'function' ? new WeakMap() : null;
+    try {
+      const dlgs = document.querySelectorAll('dialog[open]');
+      if (dlgs && dlgs.length > 0) {
+        const modals = [];
+        for (let i = 0; i < dlgs.length; i++) {
+          try { if (dlgs[i].matches && dlgs[i].matches(':modal')) modals.push(dlgs[i]); } catch (e) {}
+        }
+        if (modals.length > 0) byDoc.set(document, resolveModalsForDoc(modals, document));
+      }
+    } catch (e) {}
+    return { byDoc, inertMemo };
+  };
+
   // Discover active open <dialog:modal> element(s) per Document across light DOM, open Shadow DOM, and same-origin iframes.
   // When stacked modals exist in a document (including reverse DOM order), prefer the modal containing deep focus;
   // if none contains focus, keep all open modals active so a top-layer modal is never locked out.
@@ -459,63 +575,39 @@
     }, 0, { inShadow: false, inFrame: false });
     const byDoc = new Map();
     rawByDoc.forEach((modals, doc) => {
-      if (modals.length <= 1) {
-        byDoc.set(doc, modals);
-        return;
-      }
-      const focused = getDeepActiveElementForDoc(doc);
-      if (focused) {
-        let best = null;
-        for (let i = 0; i < modals.length; i++) {
-          if (composedContains(modals[i], focused)) {
-            if (!best || composedContains(best, modals[i])) best = modals[i];
-          }
-        }
-        if (best) {
-          byDoc.set(doc, [best]);
-          return;
-        }
-      }
-      // When focus left the modal (e.g. blur()), probe top-layer hit-testing (::backdrop covers everything below the topmost modal).
-      if (typeof doc.elementFromPoint === 'function') {
-        const probePts = [[1, 1]];
-        for (let i = 0; i < modals.length; i++) {
-          const mr = modals[i].getBoundingClientRect();
-          if (mr.width > 0 && mr.height > 0) {
-            probePts.push([mr.left + mr.width / 2, mr.top + mr.height / 2]);
-          }
-        }
-        for (let pi = 0; pi < probePts.length; pi++) {
-          let hit = null;
-          try { hit = doc.elementFromPoint(probePts[pi][0], probePts[pi][1]); } catch (e) {}
-          let sd = 0;
-          while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && sd++ < 8) {
-            const inner = hit.shadowRoot.elementFromPoint(probePts[pi][0], probePts[pi][1]);
-            if (!inner || inner === hit) break;
-            hit = inner;
-          }
-          if (!hit) continue;
-          let bestHit = null;
-          for (let i = 0; i < modals.length; i++) {
-            if (composedContains(modals[i], hit)) {
-              if (!bestHit || composedContains(bestHit, modals[i])) bestHit = modals[i];
-            }
-          }
-          if (bestHit) {
-            byDoc.set(doc, [bestHit]);
-            return;
-          }
-        }
-      }
-      byDoc.set(doc, modals);
+      byDoc.set(doc, resolveModalsForDoc(modals, doc));
     });
-    return { byDoc };
+    return { byDoc, inertMemo: typeof WeakMap === 'function' ? new WeakMap() : null };
   };
 
   // HTML inert attribute + top-layer <dialog>.showModal() occlusion across Shadow DOM (<slot>) and iframes.
   const isInert = (el, modalCtx) => {
     if (!el || el.nodeType !== 1) return false;
     const ctx = modalCtx || createModalContext();
+    if (ctx.byDoc.size === 0) {
+      const memo = ctx.inertMemo;
+      let cur = el;
+      const chain = memo ? [] : null;
+      let res = false;
+      let complete = false;
+      for (let guard = 0; cur && guard < 512; guard++, cur = flatParent(cur)) {
+        if (memo) {
+          const cached = memo.get(cur);
+          if (cached !== undefined) { res = cached; complete = true; break; }
+        }
+        if (chain) chain.push(cur);
+        if (cur.inert === true || (cur.hasAttribute && cur.hasAttribute('inert'))) {
+          res = true;
+          complete = true;
+          break;
+        }
+      }
+      if (!cur) complete = true;
+      if (memo && chain && complete) {
+        for (let i = 0; i < chain.length; i++) memo.set(chain[i], res);
+      }
+      return res;
+    }
     let cur = el;
     let guard = 0;
     let escapedInertDoc = null;
@@ -709,7 +801,7 @@
     tag === 'METER' || tag === 'OUTPUT' || tag === 'PROGRESS'
   );
 
-  const getLabelForRaw = (el, root, labelMap, forceSpaceAll, forClassification) => {
+  const getLabelForRaw = (el, root, labelMap, forceSpaceAll, forClassification, sensMemo) => {
     const doc = el.ownerDocument || document;
     const rn = root || (el.getRootNode ? el.getRootNode() : doc);
     const scope = rn && rn.querySelector ? rn : doc;
@@ -726,7 +818,7 @@
             || (scope !== doc ? doc.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null);
         } catch (e) {}
       }
-      if (lEl && (forClassification || !hasSensitiveAncestor(lEl))) {
+      if (lEl && (forClassification || !hasSensitiveAncestor(lEl, sensMemo))) {
         label = extractLabelTextExcluding(lEl, el, false, forceSpaceAll);
       }
     }
@@ -739,7 +831,7 @@
       const parts = [];
       for (let i = 0; i < ids.length; i++) {
         const n = (scope.getElementById ? scope.getElementById(ids[i]) : null) || doc.getElementById(ids[i]);
-        if (n && (forClassification || !hasSensitiveAncestor(n))) {
+        if (n && (forClassification || !hasSensitiveAncestor(n, sensMemo))) {
           const nt = extractLabelTextExcluding(n, el, false, forceSpaceAll, !forClassification);
           if (nt) parts.push(nt);
         }
@@ -748,7 +840,7 @@
     }
     if (!label && el.closest && isLabelableTag(tag)) {
       const wrap = el.closest('label');
-      if (wrap && (forClassification || !hasSensitiveAncestor(wrap))) {
+      if (wrap && (forClassification || !hasSensitiveAncestor(wrap, sensMemo))) {
         label = extractLabelTextExcluding(wrap, el, false, forceSpaceAll);
       }
     }
@@ -758,7 +850,7 @@
     return String(label).replace(/\s+/g, ' ').trim();
   };
 
-  const getLabelFor = (el, root, labelMap) => safeSlice(getLabelForRaw(el, root, labelMap), 120);
+  const getLabelFor = (el, root, labelMap, sensMemo) => safeSlice(getLabelForRaw(el, root, labelMap, false, false, sensMemo), 120);
 
   const hasDescendantShadow = (el) => {
     if (!el || !el.children || el.children.length === 0 || !el.getElementsByTagName) return false;
@@ -769,9 +861,9 @@
     return false;
   };
 
-  const getElText = (el) => {
+  const getElText = (el, sensMemo) => {
     if (!el) return '';
-    if (isSensitiveInput(el) || hasSensitiveAncestor(el)) {
+    if (isSensitiveInput(el) || hasSensitiveAncestor(el, sensMemo)) {
       const safe = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title'))) || '';
       return String(safe).replace(/\s+/g, ' ').trim();
     }
@@ -1425,23 +1517,31 @@
 
   const compactQuote = (s) => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\s+/g, ' ').trim() + '"';
 
-  const compactHref = (href) => {
+  const compactHref = (href, pageOrigin, pageBase) => {
     if (!href) return '';
-    if (/^\s*javascript:/i.test(href)) return '';
-    try {
-      const u = new URL(href, location.href);
+    if (typeof href !== 'string') href = typeof href.baseVal === 'string' ? href.baseVal : String(href);
+    if (!href) return '';
+    const c0 = href.charCodeAt(0);
+    if ((c0 === 106 || c0 === 74 || c0 <= 32) && /^\s*javascript:/i.test(href)) return '';
+    if (pageOrigin === undefined) {
+      const proto = location.protocol;
       const orig = location.origin;
-      if ((u.protocol === 'http:' || u.protocol === 'https:') && orig && orig !== 'null' && u.origin === orig) {
-        if (u.pathname === location.pathname && u.search === location.search && u.hash) {
-          return u.hash;
+      pageOrigin = ((proto === 'http:' || proto === 'https:') && orig && orig !== 'null') ? orig : '';
+      pageBase = pageOrigin ? (pageOrigin + location.pathname + location.search) : '';
+    }
+    if (pageOrigin && href.startsWith(pageOrigin)) {
+      const next = href.charCodeAt(pageOrigin.length);
+      if (next === 47 || next === 63 || next === 35 || next !== next) {
+        if (pageBase && href.startsWith(pageBase) && href.charCodeAt(pageBase.length) === 35) {
+          return href.slice(pageBase.length);
         }
-        return u.pathname + u.search + u.hash;
+        return href.slice(pageOrigin.length) || '/';
       }
-    } catch (e) {}
+    }
     return href;
   };
 
-  const formatRefCompact = (e) => {
+  const formatRefCompact = (e, pageOrigin, pageBase) => {
     let s = e.ref + ' ' + e.role;
     if (e.type && e.type !== e.role && e.type !== 'text') s += '(' + e.type + ')';
     if (e.id) s += '#' + e.id;
@@ -1450,7 +1550,7 @@
     if (primary) s += ' ' + compactQuote(primary);
     if (e.label && e.text && e.label.toLowerCase() !== e.text.toLowerCase()) s += ' lbl=' + compactQuote(e.label);
     if (e.href) {
-      const ch = compactHref(e.href);
+      const ch = compactHref(e.href, pageOrigin, pageBase);
       if (ch && ch !== primary && e.href !== primary) s += ' ' + ch;
     }
     if (e.checked === true) s += ' [x]';
@@ -1527,16 +1627,20 @@
     const prevStore = window.__sctlRefs || null;
     const prevGen = (prevStore && prevStore.gen) ? prevStore.gen : 0;
     const reuseRefs = Boolean(wantDiff && prevStore && prevStore.doc === document && prevStore.byEl);
-    let refSeq = Number(window.__sctlRefSeq || 0);
-    const store = { gen: prevGen + 1, doc: document, byId: Object.create(null), byEl: typeof WeakMap === 'function' ? new WeakMap() : null };
-    const refs = [];
-    const crossOriginFrames = [];
-    const sensCeNodes = [];
-    const modalCtx = createModalContext();
-    const labelMap = new Map();
-    const deferredLabelRefs = [];
+    const startRefSeq = Number(window.__sctlRefSeq || 0);
+    let refSeq = startRefSeq;
+    let store = { gen: prevGen + 1, doc: document, byId: Object.create(null), byEl: typeof WeakMap === 'function' ? new WeakMap() : null };
+    let refs = [];
+    let crossOriginFrames = [];
+    let sensCeNodes = [];
+    let modalCtx = createLightModalContext();
+    let labelMap = new Map();
+    let deferredLabelRefs = [];
+    const clipMemo = typeof WeakMap === 'function' ? new WeakMap() : null;
+    const sensMemo = typeof WeakMap === 'function' ? new WeakMap() : null;
     let hasShadowOrFrame = false;
     let truncatedRefs = false;
+    let foundDeepModal = false;
 
     const recordLabelFor = (labelEl, root) => {
       const f = labelEl.htmlFor || (labelEl.getAttribute && labelEl.getAttribute('for'));
@@ -1550,7 +1654,7 @@
       const tagUpper = (el.tagName || '').toUpperCase();
       const tag = tagUpper.toLowerCase();
       const isFile = tag === 'input' && el.type === 'file';
-      if (!isFile && !isVisible(el)) return;
+      if (!isFile && !isVisible(el, clipMemo)) return;
       if (store.byEl && store.byEl.has(el)) return;
       if (refs.length >= maxRefs) {
         truncatedRefs = true;
@@ -1571,8 +1675,8 @@
         || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'select' ? 'combobox' : tag === 'textarea' ? 'textbox' : (el.type || tag));
       const text = (tag === 'input' || tag === 'textarea' || tag === 'select')
         ? ''
-        : safeSlice(getElText(el), 90);
-      const label = safeSlice(getLabelFor(el, root, labelMap), 90);
+        : safeSlice(getElText(el, sensMemo), 90);
+      const label = safeSlice(getLabelFor(el, root, labelMap, sensMemo), 90);
       const entry = { ref: refId, role, tag };
       if (el.type && tag === 'input') entry.type = el.type;
       if (text) entry.text = text;
@@ -1582,7 +1686,10 @@
         if (!label && isLabelableTag(tagUpper)) deferredLabelRefs.push({ entry, el, root, text });
       }
       if (el.name) entry.name = el.name;
-      if (tag === 'a' && el.href) entry.href = el.href;
+      if (tag === 'a' && el.href) {
+        const h = typeof el.href === 'string' ? el.href : (typeof el.href.baseVal === 'string' ? el.href.baseVal : '');
+        if (h) entry.href = h;
+      }
       if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
         entry.checked = Boolean(el.checked);
       } else if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
@@ -1622,38 +1729,59 @@
       refs.push(entry);
     };
 
-    walkElements(document, (el, meta, root) => {
-      const tagUpper = (el.tagName || '').toUpperCase();
-      if (meta.inShadow || el.shadowRoot) hasShadowOrFrame = true;
-      else if (meta.inFrame && tagUpper === 'BODY' && el.firstChild) hasShadowOrFrame = true;
-      if (tagUpper === 'LABEL') {
-        recordLabelFor(el, root);
-      }
-      if (!interactiveOnly && isSensitiveBodyNode(el)) {
-        sensCeNodes.push(el);
-      }
-      if (truncatedRefs) return true; // keep walking for crossOriginFrames & sensCeNodes without touching layout!
-      if (!isInteractiveEl(el)) return true;
-      if (isInert(el, modalCtx)) return true;
-      pushInteractiveRef(el, meta, root);
-      return true;
-    }, 0, { inShadow: false, inFrame: false }, (iframeEl) => {
-      if (crossOriginFrames.length >= 20 || !isVisible(iframeEl)) return;
-      const r = iframeEl.getBoundingClientRect();
-      const off = frameOffsetFor(iframeEl);
-      crossOriginFrames.push({
-        src: safeSlice(iframeEl.getAttribute('src') || '', 200),
-        title: safeSlice(iframeEl.title || '', 80),
-        name: safeSlice(iframeEl.name || '', 60),
-        id: iframeEl.id || '',
-        rect: { x: Math.round(r.left + off.ox), y: Math.round(r.top + off.oy), width: Math.round(r.width), height: Math.round(r.height) },
+    const runWalk = (detectDeepModals) => {
+      walkElements(document, (el, meta, root) => {
+        const tagUpper = (el.tagName || '').toUpperCase();
+        if (meta.inShadow || el.shadowRoot) hasShadowOrFrame = true;
+        else if (meta.inFrame && tagUpper === 'BODY' && el.firstChild) hasShadowOrFrame = true;
+        if (detectDeepModals && (meta.inShadow || meta.inFrame) && tagUpper === 'DIALOG' && el.open) {
+          try { if (el.matches && el.matches(':modal')) foundDeepModal = true; } catch (e) {}
+        }
+        if (tagUpper === 'LABEL') {
+          recordLabelFor(el, root);
+        }
+        if (!interactiveOnly && isSensitiveBodyNode(el)) {
+          sensCeNodes.push(el);
+        }
+        if (truncatedRefs) return true; // keep walking for crossOriginFrames, deep modals & sensCeNodes without touching layout!
+        if (!isInteractiveEl(el)) return true;
+        if (isInert(el, modalCtx)) return true;
+        pushInteractiveRef(el, meta, root);
+        return true;
+      }, 0, { inShadow: false, inFrame: false }, (iframeEl) => {
+        if (crossOriginFrames.length >= 20 || !isVisible(iframeEl, clipMemo)) return;
+        const r = iframeEl.getBoundingClientRect();
+        const off = frameOffsetFor(iframeEl);
+        crossOriginFrames.push({
+          src: safeSlice(iframeEl.getAttribute('src') || '', 200),
+          title: safeSlice(iframeEl.title || '', 80),
+          name: safeSlice(iframeEl.name || '', 60),
+          id: iframeEl.id || '',
+          rect: { x: Math.round(r.left + off.ox), y: Math.round(r.top + off.oy), width: Math.round(r.width), height: Math.round(r.height) },
+        });
       });
-    });
+    };
+
+    runWalk(true);
+    if (foundDeepModal) {
+      // Rare path: an open <dialog:modal> inside Shadow DOM or a same-origin iframe was found;
+      // re-walk once with the full modal context so maxRefs, stacked modals, and labelMap stay exact.
+      refSeq = startRefSeq;
+      store = { gen: prevGen + 1, doc: document, byId: Object.create(null), byEl: typeof WeakMap === 'function' ? new WeakMap() : null };
+      refs = [];
+      crossOriginFrames = [];
+      sensCeNodes = [];
+      labelMap = new Map();
+      deferredLabelRefs = [];
+      truncatedRefs = false;
+      modalCtx = createModalContext();
+      runWalk(false);
+    }
 
     // Resolve any forward-referenced <label for="id"> discovered later in DOM order (O(1) map lookup!)
     for (let i = 0; i < deferredLabelRefs.length; i++) {
       const d = deferredLabelRefs[i];
-      const lbl = safeSlice(getLabelFor(d.el, d.root, labelMap), 90);
+      const lbl = safeSlice(getLabelFor(d.el, d.root, labelMap, sensMemo), 90);
       if (lbl && lbl !== d.text) d.entry.label = lbl;
       if (d.entry.value && d.entry.value !== '[REDACTED]' && lbl && SENSITIVE_FIELD_RE.test(lbl)) {
         d.entry.value = '[REDACTED]';
@@ -1757,10 +1885,14 @@
           lines.push('# DIFF ' + safeTitle + ' | ' + location.href + ' [gen=' + store.gen + truncFlags + '] unchanged');
         } else {
           lines.push('# DIFF ' + safeTitle + ' | ' + location.href + ' [gen=' + store.gen + ' +' + addedRefs.length + ' ~' + changedRefs.length + ' -' + removedRefs.length + truncFlags + ']');
-          for (let i = 0; i < addedRefs.length; i++) lines.push('+ ' + formatRefCompact(addedRefs[i]));
+          const proto = location.protocol;
+          const orig = location.origin;
+          const pageOrigin = ((proto === 'http:' || proto === 'https:') && orig && orig !== 'null') ? orig : '';
+          const pageBase = pageOrigin ? (pageOrigin + location.pathname + location.search) : '';
+          for (let i = 0; i < addedRefs.length; i++) lines.push('+ ' + formatRefCompact(addedRefs[i], pageOrigin, pageBase));
           for (let i = 0; i < changedRefs.length; i++) {
             const c = changedRefs[i];
-            let ln = '~ ' + formatRefCompact(c);
+            let ln = '~ ' + formatRefCompact(c, pageOrigin, pageBase);
             if (c.prevValue !== undefined) ln += ' (was ' + compactQuote(c.prevValue) + ')';
             lines.push(ln);
           }
@@ -1817,9 +1949,13 @@
     }
 
     if (wantCompact) {
+      const proto = location.protocol;
+      const orig = location.origin;
+      const pageOrigin = ((proto === 'http:' || proto === 'https:') && orig && orig !== 'null') ? orig : '';
+      const pageBase = pageOrigin ? (pageOrigin + location.pathname + location.search) : '';
       const lines = ['# ' + safeTitle + ' | ' + location.href + ' [gen=' + store.gen + ' refs=' + refs.length + truncFlags + ']'];
       for (let i = 0; i < refs.length; i++) {
-        lines.push(formatRefCompact(refs[i]));
+        lines.push(formatRefCompact(refs[i], pageOrigin, pageBase));
       }
       if (crossOriginFrames.length > 0) {
         for (let i = 0; i < crossOriginFrames.length; i++) {

@@ -5777,6 +5777,7 @@ def test_messy_realworld_sites_and_compact_tokens():
       <a id="lnk_js" href="javascript:void(0)">JS Action</a>
       <a id="lnk_dup" href="https://example.org/docs">https://example.org/docs</a>
       <a id="lnk_blob" href="#">Blob Download</a>
+      <svg width="80" height="20"><a id="svg_lnk" href="/svg-target"><text x="2" y="15">SVG Link</text></a></svg>
       <div id="slotted_sens_host"><input id="slotted_sens_inp" type="text" value="SLOTTED-SECRET-VAL" /></div>
       <div id="slotted_sens_btn" role="button">SLOTTED-BTN-SECRET</div>
       <div id="slotted_del_btn" role="button" onclick="window._sdelHit=(window._sdelHit||0)+1">Delete</div>
@@ -5961,6 +5962,7 @@ def test_messy_realworld_sites_and_compact_tokens():
             assert snap_txt.count("https://example.org/docs") == 1, snap_txt
             blob_url = cc("eval", "/messy", "window._blobUrl").stdout.strip()
             assert blob_url.startswith(f"blob:http://127.0.0.1:{hport}/") and blob_url in snap_txt, (blob_url, snap_txt)
+            assert "link#svg_lnk" in snap_txt and "/svg-target" in snap_txt, snap_txt
             assert "SLOTTED-SECRET-VAL" not in snap_txt and "SLOTTED-BTN-SECRET" not in snap_txt and "NESTED-SHADOW-SECRET" not in snap_txt and "CE-SHADOW-SECRET" not in snap_txt and "DEEP10-SECRET-VAL" not in snap_txt, snap_txt
             assert '#slotted_sens_inp val="[REDACTED]"' in snap_txt, snap_txt
             # read --buttons must not leak slotted or nested-Shadow sensitive button text either (G20/C24/N15)

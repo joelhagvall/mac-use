@@ -32,6 +32,7 @@ from _bench_common import (  # noqa: E402
     discover_bench_env,
     find_chrome_ctl,
     free_port,
+    portable_bench_path,
     wait_cdp_ready,
 )
 from bench_competitors import (  # noqa: E402
@@ -195,7 +196,7 @@ def main() -> int:
             "power_source": power_source,
             "shell_pri": shell_pri,
             "chrome_app": CHROME_APP,
-            "chrome_ctl": chrome_bin,
+            "chrome_ctl": portable_bench_path(chrome_bin, env_dir),
             "kitsuvo_version": kitsuvo_version(kitsuvo_bin) if kitsuvo_bin else None,
             "token_formula": "ceil(utf8_bytes / 4)",
             "hn_url": None if args.skip_live else HN_URL,

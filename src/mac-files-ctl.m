@@ -17,8 +17,23 @@ static void fail(NSString *msg, int code) {
     exit(code);
 }
 
-static NSString *expandPath(const char *raw) {
+static NSString *utf8Arg(const char *raw, NSString *label) {
     NSString *s = [NSString stringWithUTF8String:raw];
+    if (!s) fail([NSString stringWithFormat:@"%@ is not valid UTF-8", label], 1);
+    return s;
+}
+
+static NSString *validateTagArg(const char *raw) {
+    NSString *t = utf8Arg(raw, @"Tag");
+    if ([[t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0) {
+        fail(@"Tag cannot be empty", 1);
+    }
+    return t;
+}
+
+static NSString *expandPath(const char *raw) {
+    NSString *s = utf8Arg(raw, @"Path");
+    if (s.length == 0) fail(@"Path cannot be empty", 1);
     if ([s hasPrefix:@"~"]) return [s stringByExpandingTildeInPath];
     if ([s hasPrefix:@"/"]) return s;
     return [[[NSFileManager defaultManager] currentDirectoryPath] stringByAppendingPathComponent:s];
@@ -73,7 +88,7 @@ int main(int argc, char **argv) {
                 return 0;
             }
         }
-        NSString *cmd = [NSString stringWithUTF8String:argv[1]];
+        NSString *cmd = utf8Arg(argv[1], @"Command");
         if ([cmd isEqualToString:@"help"]) {
             printUsage();
             return 0;
@@ -111,7 +126,7 @@ int main(int argc, char **argv) {
             for (int i = 2; i < argc; i++) {
                 if (!stopFlags && strcmp(argv[i], "--") == 0) { stopFlags = YES; continue; }
                 if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
-                if (!tag) tag = [NSString stringWithUTF8String:argv[i]];
+                if (!tag) tag = validateTagArg(argv[i]);
                 else {
                     NSString *p = expandPath(argv[i]);
                     if (![fm fileExistsAtPath:p]) fail([NSString stringWithFormat:@"Path does not exist: %@", p], 1);
@@ -120,11 +135,16 @@ int main(int argc, char **argv) {
             }
             if (!tag || paths.count == 0) fail(@"Usage: mac-files-ctl tags-add <tag> <path...>", 1);
             NSMutableArray *out = [NSMutableArray array];
+            NSString *tagLower = tag.lowercaseString;
             for (NSString *p in paths) {
                 NSURL *u = [NSURL fileURLWithPath:p];
                 NSMutableArray *tags = [readTagsOrFail(u) mutableCopy];
                 NSArray *finalTags = tags;
-                if (![tags containsObject:tag]) {
+                BOOL exists = NO;
+                for (NSString *existing in tags) {
+                    if ([existing.lowercaseString isEqualToString:tagLower]) { exists = YES; break; }
+                }
+                if (!exists) {
                     [tags addObject:tag];
                     finalTags = writeTagsVerified(u, tags);
                 }
@@ -141,7 +161,7 @@ int main(int argc, char **argv) {
             for (int i = 2; i < argc; i++) {
                 if (!stopFlags && strcmp(argv[i], "--") == 0) { stopFlags = YES; continue; }
                 if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
-                if (!tag) tag = [NSString stringWithUTF8String:argv[i]];
+                if (!tag) tag = utf8Arg(argv[i], @"Tag");
                 else {
                     NSString *p = expandPath(argv[i]);
                     if (![fm fileExistsAtPath:p]) fail([NSString stringWithFormat:@"Path does not exist: %@", p], 1);
@@ -171,7 +191,7 @@ int main(int argc, char **argv) {
                 if (!stopFlags && strcmp(argv[i], "--") == 0) { stopFlags = YES; continue; }
                 if (!stopFlags && strcmp(argv[i], "--missing") == 0) invert = YES;
                 else if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
-                else if (!tag) tag = [NSString stringWithUTF8String:argv[i]];
+                else if (!tag) tag = utf8Arg(argv[i], @"Tag");
                 else if (!dir) dir = expandPath(argv[i]);
                 else fail([NSString stringWithFormat:@"Unexpected argument: %s", argv[i]], 1);
             }
@@ -242,12 +262,21 @@ int main(int argc, char **argv) {
             NSTask *t = [NSTask new];
             t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
             t.arguments = @[@"-l", @"JavaScript", @"-e", jxa];
+            t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+            NSPipe *errPipe = [NSPipe pipe];
+            t.standardError = errPipe;
             NSError *launchErr = nil;
             if (![t launchAndReturnError:&launchErr]) {
                 fail([NSString stringWithFormat:@"Failed to launch osascript: %@", launchErr.localizedDescription], 1);
             }
+            // Drain stderr pipe BEFORE waitUntilExit to avoid pipe-buffer deadlock.
+            NSData *ed = [errPipe.fileHandleForReading readDataToEndOfFile];
             [t waitUntilExit];
             if (t.terminationStatus != 0 || ![fm fileExistsAtPath:outp]) {
+                NSString *detail = [[[NSString alloc] initWithData:ed encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+                if (detail.length > 0) {
+                    fail([NSString stringWithFormat:@"Export failed for %@ -> %@: %@", inp, outp, detail], 1);
+                }
                 fail([NSString stringWithFormat:@"Export failed for %@ -> %@", inp, outp], 1);
             }
             NSDictionary *attrs = [fm attributesOfItemAtPath:outp error:nil];

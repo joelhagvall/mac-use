@@ -150,10 +150,10 @@ int main(int argc, char **argv) {
                     id titleObj = p[@"title"];
                     if ([msgObj isKindOfClass:[NSString class]] && [(NSString *)msgObj length] > 0) {
                         [message setString:truncateUnicodeSafe((NSString *)msgObj, 140)];
-                    } else if ([ev isEqualToString:@"Notification"]) {
+                    } else if (message.length == 0 && [ev isEqualToString:@"Notification"]) {
                         NSString *nt = ([titleObj isKindOfClass:[NSString class]] && [(NSString *)titleObj length] > 0) ? (NSString *)titleObj : @"Needs your attention";
                         [message setString:truncateUnicodeSafe(nt, 140)];
-                    } else {
+                    } else if (message.length == 0) {
                         [message setString:@"Done, waiting for you"];
                     }
                 } else if (message.length == 0) {
@@ -204,6 +204,7 @@ int main(int argc, char **argv) {
             NSTask *t = [NSTask new];
             t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
             t.arguments = @[@"-l", @"JavaScript", @"-e", jxa];
+            t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
             NSPipe *errPipe = [NSPipe pipe];
             t.standardError = errPipe;
             NSError *launchErr = nil;
@@ -212,9 +213,10 @@ int main(int argc, char **argv) {
                 fputs(es.UTF8String, stderr);
                 return 1;
             }
+            // Drain stderr pipe BEFORE waitUntilExit to avoid pipe-buffer deadlock.
+            NSData *ed = [errPipe.fileHandleForReading readDataToEndOfFile];
             [t waitUntilExit];
             if (t.terminationStatus != 0) {
-                NSData *ed = [errPipe.fileHandleForReading readDataToEndOfFile];
                 NSString *msg = [[[NSString alloc] initWithData:ed encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"Notification failed";
                 NSString *es = [jsonStrChecked(@{@"ok": @NO, @"error": msg, @"exitCode": @(t.terminationStatus)}, nil) ?: @"{\"ok\":false,\"error\":\"Notification failed\"}" stringByAppendingString:@"\n"];
                 fputs(es.UTF8String, stderr);

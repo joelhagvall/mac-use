@@ -40,6 +40,12 @@ static NSString *resolvePayload(NSString *spec) {
     return spec ?: @"";
 }
 
+static NSString *utf8Arg(const char *raw, NSString *label) {
+    NSString *s = [NSString stringWithUTF8String:raw];
+    if (!s) fail([NSString stringWithFormat:@"%@ is not valid UTF-8", label], 1);
+    return s;
+}
+
 static NSString *stripHtml(NSString *html) {
     NSString *s = html ?: @"";
     NSRegularExpression *r1 = [NSRegularExpression regularExpressionWithPattern:@"<(style|script)[\\s\\S]*?</\\1>" options:NSRegularExpressionCaseInsensitive error:nil];
@@ -48,10 +54,14 @@ static NSString *stripHtml(NSString *html) {
     s = [r2 stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@"\n"];
     NSRegularExpression *r3 = [NSRegularExpression regularExpressionWithPattern:@"<[^>]+>" options:0 error:nil];
     s = [r3 stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
-    s = [[[[s stringByReplacingOccurrencesOfString:@"&nbsp;" withString:@" "]
-             stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"]
-            stringByReplacingOccurrencesOfString:@"&lt;" withString:@"<"]
-           stringByReplacingOccurrencesOfString:@"&gt;" withString:@">"];
+    // Decode &amp; LAST so &amp;lt; becomes &lt; instead of double-unescaping into <.
+    s = [[[[[[[s stringByReplacingOccurrencesOfString:@"&nbsp;" withString:@" "]
+               stringByReplacingOccurrencesOfString:@"&lt;" withString:@"<"]
+              stringByReplacingOccurrencesOfString:@"&gt;" withString:@">"]
+             stringByReplacingOccurrencesOfString:@"&quot;" withString:@"\""]
+            stringByReplacingOccurrencesOfString:@"&#39;" withString:@"'"]
+           stringByReplacingOccurrencesOfString:@"&apos;" withString:@"'"]
+          stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"];
     NSRegularExpression *r4 = [NSRegularExpression regularExpressionWithPattern:@"\\n{2,}" options:0 error:nil];
     s = [r4 stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@"\n"];
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -92,7 +102,7 @@ int main(int argc, char **argv) {
                 return 0;
             }
         }
-        NSString *cmd = [NSString stringWithUTF8String:argv[1]];
+        NSString *cmd = utf8Arg(argv[1], @"Command");
         if ([cmd isEqualToString:@"help"]) {
             printUsage();
             return 0;
@@ -102,7 +112,10 @@ int main(int argc, char **argv) {
             puts(jsonStr(@{@"ok": @YES, @"tool": @"clip-ctl", @"version": @MAC_USE_VERSION}, YES).UTF8String);
             return 0;
         }
-        NSPasteboard *board = [NSPasteboard generalPasteboard];
+        const char *pbEnv = getenv("CLIP_CTL_PASTEBOARD");
+        NSPasteboard *board = (pbEnv && *pbEnv)
+            ? [NSPasteboard pasteboardWithName:utf8Arg(pbEnv, @"CLIP_CTL_PASTEBOARD")]
+            : [NSPasteboard generalPasteboard];
 
         if ([cmd isEqualToString:@"info"]) {
             if (argc > 2) fail([NSString stringWithFormat:@"Unknown flag: %s", argv[2]], 1);
@@ -169,7 +182,7 @@ int main(int argc, char **argv) {
                 if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') {
                     fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
                 } else if (!rawPath) {
-                    rawPath = [NSString stringWithUTF8String:argv[i]];
+                    rawPath = utf8Arg(argv[i], @"Image path");
                 } else {
                     fail([NSString stringWithFormat:@"Unexpected argument: %s", argv[i]], 1);
                 }
@@ -205,9 +218,16 @@ int main(int argc, char **argv) {
                 if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') {
                     fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
                 }
-                NSString *p = [[NSString stringWithUTF8String:argv[i]] stringByExpandingTildeInPath];
-                if (![fm fileExistsAtPath:p]) fail([NSString stringWithFormat:@"Path does not exist: %@", p], 1);
-                [urls addObject:[NSURL fileURLWithPath:p]];
+                NSString *raw = utf8Arg(argv[i], @"File path");
+                if (raw.length == 0) fail(@"File path cannot be empty", 1);
+                NSString *expanded = [raw stringByExpandingTildeInPath];
+                // Check filesystem existence BEFORE standardizing so nonexistent/../real is rejected cleanly.
+                if (![fm fileExistsAtPath:expanded]) fail([NSString stringWithFormat:@"Path does not exist: %@", expanded], 1);
+                NSString *abs = [expanded hasPrefix:@"/"] ? expanded : [fm.currentDirectoryPath stringByAppendingPathComponent:expanded];
+                NSURL *base = [NSURL fileURLWithPath:abs];
+                NSURL *u = base.URLByStandardizingPath ?: base;
+                NSString *p = u.path ?: abs;
+                [urls addObject:u];
                 [resolved addObject:p];
             }
             if (urls.count == 0) fail(@"Usage: clip-ctl set-files <path1> [path2 ...]", 1);
@@ -225,7 +245,7 @@ int main(int argc, char **argv) {
                 if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') {
                     fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
                 } else if (!rawOut) {
-                    rawOut = [NSString stringWithUTF8String:argv[i]];
+                    rawOut = utf8Arg(argv[i], @"Output path");
                 } else {
                     fail([NSString stringWithFormat:@"Unexpected argument: %s", argv[i]], 1);
                 }
@@ -249,12 +269,15 @@ int main(int argc, char **argv) {
         }
 
         if ([cmd isEqualToString:@"get"]) {
-            BOOL wantHtml = NO, wantFiles = NO;
+            BOOL wantHtml = NO, wantText = NO, wantFiles = NO;
             for (int i = 2; i < argc; i++) {
                 if (strcmp(argv[i], "--html") == 0) wantHtml = YES;
                 else if (strcmp(argv[i], "--files") == 0) wantFiles = YES;
-                else if (strcmp(argv[i], "--text") == 0) {}
+                else if (strcmp(argv[i], "--text") == 0) wantText = YES;
                 else fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
+            }
+            if ((wantHtml ? 1 : 0) + (wantText ? 1 : 0) + (wantFiles ? 1 : 0) > 1) {
+                fail(@"Only one of --html, --text, or --files may be specified", 1);
             }
             if (wantHtml) {
                 NSString *s = [board stringForType:NSPasteboardTypeHTML];

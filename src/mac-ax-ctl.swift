@@ -1332,6 +1332,31 @@ func captureSuccessorStateId(
     return nextRec.id
 }
 
+func escapeCompactField(_ s: String) -> String {
+    var out = ""
+    out.reserveCapacity(s.count)
+    var prevSpace = false
+    for scalar in s.unicodeScalars {
+        let v = scalar.value
+        if v <= 0x1F || (v >= 0x7F && v <= 0x9F) || v == 0x2028 || v == 0x2029 {
+            if !prevSpace {
+                out.append(" ")
+                prevSpace = true
+            }
+            continue
+        }
+        prevSpace = false
+        if scalar == "\\" {
+            out.append("\\\\")
+        } else if scalar == "\"" {
+            out.append("\\\"")
+        } else {
+            out.unicodeScalars.append(scalar)
+        }
+    }
+    return out
+}
+
 struct ControlSnap: Equatable {
     let key: String
     let index: Int
@@ -1343,12 +1368,12 @@ struct ControlSnap: Equatable {
     let enabled: Bool?
 
     func toCompactLine() -> String {
-        let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+        let shortRole = escapeCompactField(role.hasPrefix("AX") ? String(role.dropFirst(2)) : role)
         var s = "[\(index)] \(shortRole)"
-        if !id.isEmpty { s += "#\(id)" }
-        if !name.isEmpty { s += " \"\(name.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: " "))\"" }
-        if !desc.isEmpty && desc != name { s += " desc=\"\(desc.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: " "))\"" }
-        if !val.isEmpty { s += " val=\"\(val.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: " "))\"" }
+        if !id.isEmpty { s += "#\(escapeCompactField(id))" }
+        if !name.isEmpty { s += " \"\(escapeCompactField(name))\"" }
+        if !desc.isEmpty && desc != name { s += " desc=\"\(escapeCompactField(desc))\"" }
+        if !val.isEmpty { s += " val=\"\(escapeCompactField(val))\"" }
         if enabled == false { s += " disabled" }
         return s
     }
@@ -1461,9 +1486,9 @@ final class InspectDiffCache: @unchecked Sendable {
 let gInspectDiffCache = InspectDiffCache()
 
 func formatCompactInspect(_ out: [String: Any], controls: [ControlSnap], diff: (hasBase: Bool, added: [ControlSnap], changed: [(ControlSnap, ControlSnap)], removed: [ControlSnap])?) -> String {
-    let app = out["app"] as? String ?? ""
+    let app = escapeCompactField(out["app"] as? String ?? "")
     let pid = out["pid"] as? Int ?? 0
-    let win = (out["window"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
+    let win = escapeCompactField(out["window"] as? String ?? "")
     let statePart = (out["stateId"] as? String).map { " state:\($0)" } ?? ""
     let truncPart = (out["truncated"] as? Bool == true) ? " truncated" : ""
     if let d = diff, d.hasBase {
@@ -1474,8 +1499,8 @@ func formatCompactInspect(_ out: [String: Any], controls: [ControlSnap], diff: (
         for c in d.added { lines.append("+ \(c.toCompactLine())") }
         for (old, cur) in d.changed {
             var delta = "~ \(cur.toCompactLine())"
-            if old.val != cur.val { delta += " (was val=\"\(old.val)\")" }
-            else if old.desc != cur.desc { delta += " (was desc=\"\(old.desc)\")" }
+            if old.val != cur.val { delta += " (was val=\"\(escapeCompactField(old.val))\")" }
+            else if old.desc != cur.desc { delta += " (was desc=\"\(escapeCompactField(old.desc))\")" }
             else if old.enabled != cur.enabled { delta += " (was enabled=\(String(describing: old.enabled)))" }
             lines.append(delta)
         }
@@ -1491,19 +1516,84 @@ func formatCompactInspect(_ out: [String: Any], controls: [ControlSnap], diff: (
     return lines.joined(separator: "\n") + "\n"
 }
 
-func isChromiumOrElectronBundle(_ bidRaw: String) -> Bool {
-    let bid = bidRaw.lowercased()
-    let exact: Set<String> = [
+final class ChromiumBundleCache: @unchecked Sendable {
+    private static let exactBundles: Set<String> = [
         "com.google.chrome", "com.google.chrome.canary", "com.google.chrome.beta",
         "com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.todesktop.230313mzl4w4u92",
         "com.tinyspeck.slackmacgap", "com.hnc.discord", "com.brave.browser",
         "com.microsoft.edgemac", "company.thebrowser.browser", "com.spotify.client",
         "com.linear", "md.obsidian", "com.figma.desktop"
     ]
-    if exact.contains(bid) { return true }
-    let prefixes = ["org.chromium.", "com.electron.", "com.github.electron", "com.google.chrome."]
-    return prefixes.contains { bid.hasPrefix($0) }
+    private static let bundlePrefixes = ["org.chromium.", "com.electron.", "com.github.electron", "com.google.chrome."]
+
+    private let lock = NSLock()
+    private var byPath: [String: Bool] = [:]
+
+    func isChromiumOrElectron(_ app: NSRunningApplication?) -> Bool {
+        guard let app = app else { return false }
+        let bid = (app.bundleIdentifier ?? "").lowercased()
+        if Self.exactBundles.contains(bid) { return true }
+        if Self.bundlePrefixes.contains(where: { bid.hasPrefix($0) }) { return true }
+        guard let bPath = app.bundleURL?.path, !bPath.isEmpty else { return false }
+        lock.lock()
+        if let cached = byPath[bPath] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let fm = FileManager.default
+        let fwDir = (bPath as NSString).appendingPathComponent("Contents/Frameworks")
+        let detected = [
+            "Electron Framework.framework",
+            "Chromium Embedded Framework.framework",
+            "Google Chrome Framework.framework"
+        ].contains { fm.fileExists(atPath: (fwDir as NSString).appendingPathComponent($0)) }
+        lock.lock()
+        if byPath.count > 256 { byPath.removeAll() }
+        byPath[bPath] = detected
+        lock.unlock()
+        return detected
+    }
 }
+
+let gChromiumBundleCache = ChromiumBundleCache()
+
+func isChromiumOrElectronApp(_ app: NSRunningApplication?) -> Bool {
+    return gChromiumBundleCache.isChromiumOrElectron(app)
+}
+
+// Remember Chromium/Electron windows where hydration was already tried and remained .missing
+// (e.g. native dialogs/palettes), so repeated inspect / click --inspect calls do not burn 400 ms each.
+struct HydrationWindowKey: Hashable {
+    let pid: pid_t
+    let window: AXUIElement
+}
+
+final class HydrationAttemptCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var triedMissing: Set<HydrationWindowKey> = []
+
+    func wasTriedMissing(pid: pid_t, window: AXUIElement) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return triedMissing.contains(HydrationWindowKey(pid: pid, window: window))
+    }
+
+    func markTriedMissing(pid: pid_t, window: AXUIElement) {
+        lock.lock()
+        if triedMissing.count > 256 { triedMissing.removeAll() }
+        triedMissing.insert(HydrationWindowKey(pid: pid, window: window))
+        lock.unlock()
+    }
+
+    func clear(pid: pid_t, window: AXUIElement) {
+        lock.lock()
+        triedMissing.remove(HydrationWindowKey(pid: pid, window: window))
+        lock.unlock()
+    }
+}
+
+let gHydrationAttemptCache = HydrationAttemptCache()
 
 enum WebAreaState { case missing, empty, populated }
 
@@ -1532,9 +1622,8 @@ func webAreaState(in window: AXUIElement) -> WebAreaState {
 }
 
 func maybeEnableEnhancedAX(_ axApp: AXUIElement, resolved: ResolvedApp, force: Bool) -> Bool {
-    if !force {
-        let bid = resolved.runningApp?.bundleIdentifier ?? ""
-        if !isChromiumOrElectronBundle(bid) { return false }
+    if !force && !isChromiumOrElectronApp(resolved.runningApp) {
+        return false
     }
     let e1 = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     let e2 = AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
@@ -1567,6 +1656,7 @@ func observeWindow(
     let axApp = AXUIElementCreateApplication(resolved.pid)
     AXUIElementSetMessagingTimeout(axApp, 1.0)
     let explicitAxEnabled = options.enableAx ? maybeEnableEnhancedAX(axApp, resolved: resolved, force: true) : false
+    var attemptedHydrationInCall = false
 
     func scanOnce() throws -> (epoch: UInt64?, window: AXUIElement, title: String, result: ScanResult) {
         let epoch = gStateStore.beginObservation(for: resolved.pid)
@@ -1578,6 +1668,14 @@ func observeWindow(
         } else {
             (win, title) = try pickWindow(appElement: axApp, appName: resolved.name, windowFilter: windowFilter)
         }
+        // Read initial webAreaState BEFORE the first scanWindow so a Chromium AXWebArea
+        // populating mid-scan cannot bypass hydration and return a stale window-chrome scan.
+        let isChromium = isChromiumOrElectronApp(resolved.runningApp)
+        let shouldHydrate = !attemptedHydrationInCall && (explicitAxEnabled || (!options.enableAx && isChromium))
+        let initialWebState: WebAreaState? = shouldHydrate ? webAreaState(in: win) : nil
+        if initialWebState == .populated {
+            gHydrationAttemptCache.clear(pid: resolved.pid, window: win)
+        }
         var res = scanWindow(
             window: win,
             allPanes: options.allPanes,
@@ -1586,25 +1684,43 @@ func observeWindow(
             allRoles: options.allRoles,
             pruneAbove: options.allRows ? nil : kInspectPruneAbove
         )
-        // Auto-activate AXManualAccessibility / AXEnhancedUserInterface for Chromium/Electron apps
-        // or explicit --enable-ax when the window needs tree hydration; poll up to 150 ms.
-        let bid = resolved.runningApp?.bundleIdentifier ?? ""
-        let isChromium = isChromiumOrElectronBundle(bid)
-        let shouldHydrate = explicitAxEnabled || (!options.enableAx && isChromium)
-        let initialWebState = shouldHydrate ? webAreaState(in: win) : .populated
         let chromeSubroles: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
         let onlyChrome = !res.controls.isEmpty && res.controls.allSatisfy { chromeSubroles.contains($0.subrole) }
-        let needsHydration = isChromium
+        let skipCachedMissing = !options.enableAx && initialWebState == .missing && gHydrationAttemptCache.wasTriedMissing(pid: resolved.pid, window: win)
+        let needsHydration = shouldHydrate && !skipCachedMissing && (isChromium
             ? (res.controls.isEmpty || initialWebState != .populated)
-            : (res.controls.isEmpty || initialWebState == .empty || onlyChrome)
-        if shouldHydrate && needsHydration {
+            : (res.controls.isEmpty || initialWebState == .empty || onlyChrome))
+        if needsHydration {
+            attemptedHydrationInCall = true
             let enabledNow = explicitAxEnabled || maybeEnableEnhancedAX(axApp, resolved: resolved, force: true)
             if enabledNow {
                 let beforeCount = res.controls.count
-                let dl = nowMs() + 150.0
+                let dl = nowMs() + 400.0
+                var finalWebState = initialWebState ?? .missing
                 while nowMs() < dl {
                     usleep(25_000)
-                    let retry = scanWindow(
+                    let retryWebState = webAreaState(in: win)
+                    finalWebState = retryWebState
+                    if isChromium {
+                        // Break on .populated and perform a single post-loop scanWindow.
+                        if retryWebState == .populated { break }
+                    } else {
+                        let retry = scanWindow(
+                            window: win,
+                            allPanes: options.allPanes,
+                            maxNodes: options.maxNodes,
+                            limit: options.limit,
+                            allRoles: options.allRoles,
+                            pruneAbove: options.allRows ? nil : kInspectPruneAbove
+                        )
+                        res = retry
+                        if retryWebState == .populated || (!retry.controls.isEmpty && retry.controls.count > beforeCount && retryWebState != .empty) {
+                            break
+                        }
+                    }
+                }
+                if isChromium {
+                    res = scanWindow(
                         window: win,
                         allPanes: options.allPanes,
                         maxNodes: options.maxNodes,
@@ -1612,11 +1728,11 @@ func observeWindow(
                         allRoles: options.allRoles,
                         pruneAbove: options.allRows ? nil : kInspectPruneAbove
                     )
-                    res = retry
-                    let retryWebState = webAreaState(in: win)
-                    if retryWebState == .populated || (!retry.controls.isEmpty && retry.controls.count > beforeCount && retryWebState != .empty) {
-                        break
-                    }
+                }
+                if finalWebState == .missing {
+                    gHydrationAttemptCache.markTriedMissing(pid: resolved.pid, window: win)
+                } else if finalWebState == .populated {
+                    gHydrationAttemptCache.clear(pid: resolved.pid, window: win)
                 }
             }
         }
@@ -2656,6 +2772,9 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxRet
                 }
                 i += 1
             }
+            if compactInspect && !inspectAfter {
+                try fail("--compact requires --inspect on click", code: 1)
+            }
             if pattern == nil && idFilter == nil {
                 try fail("Usage: mac-ax-ctl click <AppName|pid:N> <regex> (or pass --id <axId>)")
             }
@@ -2786,6 +2905,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxRet
                 var options = InspectOptions()
                 options.allPanes = allPanes
                 options.compact = compactInspect
+                options.maxNodes = maxNodes
                 do {
                     let obs = try observeWindow(resolved: resolved, window: backgroundWindow, windowFilter: nil, options: options, isDaemon: isDaemon, settleMs: 600)
                     out["observation"] = obs.compactText ?? obs.dict
@@ -3079,27 +3199,43 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxRet
             let leftSpec = args[1]
             let rightSpec = args[2]
             let t0 = nowMs()
-            guard let screen = NSScreen.main else {
+            let screenGeom: (visible: CGRect, primaryH: CGFloat)? = {
+                let readGeom = { () -> (CGRect, CGFloat)? in
+                    let screens = NSScreen.screens
+                    guard let screen = NSScreen.main ?? screens.first else { return nil }
+                    let primary = screens.first(where: { $0.frame.origin == .zero }) ?? screens.first ?? screen
+                    return (screen.visibleFrame, primary.frame.size.height)
+                }
+                return Thread.isMainThread ? readGeom() : DispatchQueue.main.sync(execute: readGeom)
+            }()
+            guard let geom = screenGeom else {
                 try fail("No main screen available", code: 2)
             }
-            let visible = screen.visibleFrame
-            let fullH = screen.frame.size.height
+            let visible = geom.visible
+            // Quartz/AX global Y=0 is at the top of the primary display (origin == .zero), not screen.frame.
+            let primaryH = geom.primaryH
             let x0 = Int(visible.origin.x.rounded())
-            let y0 = Int((fullH - visible.origin.y - visible.size.height).rounded())
+            let y0 = Int((primaryH - (visible.origin.y + visible.size.height)).rounded())
             let w = Int(visible.size.width.rounded())
             let h = Int(visible.size.height.rounded())
             let half = w / 2
 
-            func place(_ spec: String, x: Int, y: Int, width: Int, height: Int) throws -> [String: Any] {
-                let resolved = try resolveApp(spec)
+            // Resolve both apps AND pick both windows up front so a failing right target never leaves left half-tiled.
+            let leftResolved = try resolveApp(leftSpec)
+            let rightResolved = try resolveApp(rightSpec)
+            let leftAxApp = AXUIElementCreateApplication(leftResolved.pid)
+            AXUIElementSetMessagingTimeout(leftAxApp, 1.0)
+            let (leftWin, leftTitle) = try pickWindow(appElement: leftAxApp, appName: leftResolved.name, windowFilter: nil)
+            let rightAxApp = AXUIElementCreateApplication(rightResolved.pid)
+            AXUIElementSetMessagingTimeout(rightAxApp, 1.0)
+            let (rightWin, rightTitle) = try pickWindow(appElement: rightAxApp, appName: rightResolved.name, windowFilter: nil)
+
+            func place(_ resolved: ResolvedApp, axApp: AXUIElement, win: AXUIElement, title: String, x: Int, y: Int, width: Int, height: Int) throws -> [String: Any] {
                 return try withOsInputLock {
                     return try gStateStore.withPidMutationLock(resolved.pid) {
-                        let axApp = AXUIElementCreateApplication(resolved.pid)
-                        AXUIElementSetMessagingTimeout(axApp, 1.0)
                         _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
                         _ = resolved.runningApp?.activate(options: [])
                         let appName = resolved.name
-                        let (win, title) = try pickWindow(appElement: axApp, appName: appName, windowFilter: nil)
                         var pt = CGPoint(x: x, y: y)
                         var sz = CGSize(width: width, height: height)
                         guard let posVal = AXValueCreate(.cgPoint, &pt),
@@ -3138,8 +3274,8 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1) -> AxRet
                 }
             }
 
-            let left = try place(leftSpec, x: x0, y: y0, width: half, height: h)
-            let right = try place(rightSpec, x: x0 + half, y: y0, width: w - half, height: h)
+            let left = try place(leftResolved, axApp: leftAxApp, win: leftWin, title: leftTitle, x: x0, y: y0, width: half, height: h)
+            let right = try place(rightResolved, axApp: rightAxApp, win: rightWin, title: rightTitle, x: x0 + half, y: y0, width: w - half, height: h)
             try printJSON([
                 "ok": true,
                 "ms": Int((nowMs() - t0).rounded()),
@@ -3802,7 +3938,20 @@ func runDaemon() -> Never {
             setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-            clientSem.wait()
+            var acquired = false
+            while !acquired {
+                gState.lock.lock()
+                let exiting = gState.shouldExit
+                gState.lock.unlock()
+                if exiting {
+                    Darwin.close(cfd)
+                    break
+                }
+                if clientSem.wait(timeout: .now() + 0.2) == .success {
+                    acquired = true
+                }
+            }
+            if !acquired { break }
             gState.lock.lock()
             gState.lastActivity = ProcessInfo.processInfo.systemUptime
             gState.lock.unlock()

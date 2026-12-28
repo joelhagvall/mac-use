@@ -687,8 +687,41 @@ static char *pipe_parse_json_str(const char **p, const char *end, size_t *out_le
         }
         if (c < 0x20) { free(out); return NULL; }
         if (c != '\\') {
-            char ch = (char)c;
-            if (pipe_append_bytes(&out, &len, &cap, &ch, 1) != 0) { free(out); return NULL; }
+            if (c < 0x80) {
+                char ch = (char)c;
+                if (pipe_append_bytes(&out, &len, &cap, &ch, 1) != 0) { free(out); return NULL; }
+                continue;
+            }
+            // Validate raw UTF-8 sequence (RFC 3629: no overlongs, no raw UTF-8 surrogates, <= U+10FFFF).
+            size_t seq_len = 0;
+            if (c >= 0xC2 && c <= 0xDF) {
+                if (end - *p < 1) { free(out); return NULL; }
+                unsigned char b1 = (unsigned char)(*p)[0];
+                if ((b1 & 0xC0) != 0x80) { free(out); return NULL; }
+                seq_len = 1;
+            } else if (c >= 0xE0 && c <= 0xEF) {
+                if (end - *p < 2) { free(out); return NULL; }
+                unsigned char b1 = (unsigned char)(*p)[0], b2 = (unsigned char)(*p)[1];
+                if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { free(out); return NULL; }
+                if (c == 0xE0 && b1 < 0xA0) { free(out); return NULL; }
+                if (c == 0xED && b1 >= 0xA0) { free(out); return NULL; } // raw UTF-8 surrogate
+                seq_len = 2;
+            } else if (c >= 0xF0 && c <= 0xF4) {
+                if (end - *p < 3) { free(out); return NULL; }
+                unsigned char b1 = (unsigned char)(*p)[0], b2 = (unsigned char)(*p)[1], b3 = (unsigned char)(*p)[2];
+                if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) { free(out); return NULL; }
+                if (c == 0xF0 && b1 < 0x90) { free(out); return NULL; }
+                if (c == 0xF4 && b1 > 0x8F) { free(out); return NULL; }
+                seq_len = 3;
+            } else {
+                free(out);
+                return NULL;
+            }
+            char seq[4];
+            seq[0] = (char)c;
+            memcpy(seq + 1, *p, seq_len);
+            *p += seq_len;
+            if (pipe_append_bytes(&out, &len, &cap, seq, seq_len + 1) != 0) { free(out); return NULL; }
             continue;
         }
         if (*p >= end) { free(out); return NULL; }
@@ -717,6 +750,8 @@ static char *pipe_parse_json_str(const char **p, const char *end, size_t *out_le
                         *p = save;
                     }
                 }
+                // Lone UTF-16 surrogates cannot be encoded as valid UTF-8; replace with U+FFFD.
+                if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
                 if (pipe_put_utf8(&out, &len, &cap, cp) != 0) { free(out); return NULL; }
                 continue;
             }
@@ -849,6 +884,24 @@ static int pipe_parse_line(const char *line, size_t line_len, char ***out_argv, 
         return -1;
     }
     return -1;
+}
+
+static char *format_offline_status_json(const char *sock_path, int pretty, size_t *out_len) {
+    char *j = NULL;
+    size_t jlen = 0, jcap = 0;
+    const char *pfx = pretty
+        ? "{\n  \"ok\" : true,\n  \"running\" : false,\n  \"socket\" : "
+        : "{\"ok\":true,\"running\":false,\"socket\":";
+    const char *sfx = pretty ? "\n}\n" : "}\n";
+    if (pipe_append_bytes(&j, &jlen, &jcap, pfx, strlen(pfx)) == 0 &&
+        pipe_append_json_escaped(&j, &jlen, &jcap, sock_path, strlen(sock_path)) == 0 &&
+        pipe_append_bytes(&j, &jlen, &jcap, sfx, strlen(sfx)) == 0) {
+        *out_len = jlen;
+        return j;
+    }
+    free(j);
+    *out_len = 0;
+    return NULL;
 }
 
 static void pipe_write_reply(int32_t exit_code, const char *sout, size_t sout_len, const char *serr, size_t serr_len) {
@@ -1063,13 +1116,20 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
                 close(sock_fd); sock_fd = -1;
             }
         } else if (sr != SEND_OK && !auto_start) {
-            char buf[512];
             if (pargc >= 2 && strcmp(pargv[1], "stop") == 0) {
-                snprintf(buf, sizeof(buf), "{\"ok\":true,\"stopped\":false}\n");
+                const char *stopped = "{\"ok\":true,\"stopped\":false}\n";
+                pipe_write_reply(0, stopped, strlen(stopped), "", 0);
             } else {
-                snprintf(buf, sizeof(buf), "{\"ok\":true,\"running\":false,\"socket\":\"%s\"}\n", sock_path);
+                size_t jlen = 0;
+                char *j = format_offline_status_json(sock_path, 0, &jlen);
+                if (j) {
+                    pipe_write_reply(0, j, jlen, "", 0);
+                    free(j);
+                } else {
+                    const char *fb = "{\"ok\":true,\"running\":false}\n";
+                    pipe_write_reply(0, fb, strlen(fb), "", 0);
+                }
             }
-            pipe_write_reply(0, buf, strlen(buf), "", 0);
         } else {
             const char *msg = (sr == SEND_ERR_IO && !is_readonly_cmd(pargc, pargv))
                 ? "{\"ok\":false,\"error\":\"Daemon connection lost after request was sent; refusing to replay non-idempotent command\"}\n"
@@ -1249,13 +1309,20 @@ int main(int argc, char **argv) {
 
     // Handle daemon status/stop when not running
     if (sr != SEND_OK && !auto_start) {
-        char buf[512];
         if (clean_argc >= 2 && strcmp(clean_argv[1], "stop") == 0) {
-            snprintf(buf, sizeof(buf), "{\n  \"ok\" : true,\n  \"stopped\" : false\n}\n");
+            const char *stopped = "{\n  \"ok\" : true,\n  \"stopped\" : false\n}\n";
+            (void)write_all(STDOUT_FILENO, stopped, strlen(stopped));
         } else {
-            snprintf(buf, sizeof(buf), "{\n  \"ok\" : true,\n  \"running\" : false,\n  \"socket\" : \"%s\"\n}\n", sock_path);
+            size_t jlen = 0;
+            char *j = format_offline_status_json(sock_path, 1, &jlen);
+            if (j) {
+                (void)write_all(STDOUT_FILENO, j, jlen);
+                free(j);
+            } else {
+                const char *fb = "{\n  \"ok\" : true,\n  \"running\" : false\n}\n";
+                (void)write_all(STDOUT_FILENO, fb, strlen(fb));
+            }
         }
-        (void)write_all(STDOUT_FILENO, buf, strlen(buf));
         free(frame); free(stdin_buf); free(clean_argv);
         return 0;
     }

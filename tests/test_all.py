@@ -235,9 +235,48 @@ def test_ax_errors():
     assert p4.returncode == 1
     p5, _ = run([AX_BIN, "type"])
     assert p5.returncode == 1
+    p_cc, _ = run([AX_BIN, "click", "NoSuchAppEver99999", "foo", "--compact"])
+    assert p_cc.returncode == 1 and "requires --inspect" in p_cc.stderr, (p_cc.returncode, p_cc.stderr)
+    # Offline daemon status (oneshot AND pipe) must emit valid JSON even when SOCK_DIR contains quotes/backslashes
+    with tempfile.TemporaryDirectory(prefix="ax-q-") as td_q:
+        qdir = os.path.join(td_q, 'a"b\\c')
+        qenv = {**os.environ, "MAC_AX_CTL_SOCK_DIR": qdir}
+        p_qd = subprocess.run([AX_BIN, "daemon", "status"], env=qenv, capture_output=True, text=True, timeout=10)
+        assert p_qd.returncode == 0, (p_qd.returncode, p_qd.stderr)
+        qd_obj = json.loads(p_qd.stdout)
+        assert qd_obj.get("ok") is True and qd_obj.get("running") is False and qdir in qd_obj.get("socket", ""), qd_obj
+        p_qp = subprocess.run([AX_BIN, "pipe"], input='["daemon","status"]\n', env=qenv, capture_output=True, text=True, timeout=10)
+        assert p_qp.returncode == 0, (p_qp.returncode, p_qp.stderr)
+        qp_row = json.loads(p_qp.stdout.strip())
+        qp_obj = json.loads(qp_row["stdout"])
+        assert qp_row["exit"] == 0 and qp_obj.get("running") is False and qdir in qp_obj.get("socket", ""), (qp_row, qp_obj)
+    # Pipe mode must replace lone UTF-16 surrogates (\uD800, \uDC00, \uD800\u0041) with U+FFFD AND reject raw invalid UTF-8 locally without dropping the socket
+    with tempfile.TemporaryDirectory(prefix="ax-sur-") as td_s:
+        os.chmod(td_s, 0o700)
+        env_s = {**os.environ, "MAC_AX_CTL_SOCK_DIR": td_s}
+        try:
+            pipe_in = (
+                b'["doctor"]\n'
+                b'["inspect","\\uD800"]\n'
+                b'["inspect","\\uDC00"]\n'
+                b'["inspect","\\uD800\\u0041"]\n'
+                b'["inspect","\xff"]\n'
+                b'["inspect","\xed\xa0\x80"]\n'
+                b'["doctor"]\n'
+            )
+            p_sur = subprocess.run([AX_BIN, "pipe"], input=pipe_in, env=env_s, capture_output=True, timeout=15)
+            assert p_sur.returncode == 0, p_sur.stderr
+            slines = [json.loads(ln) for ln in p_sur.stdout.decode("utf-8").splitlines() if ln.strip()]
+            assert len(slines) == 7 and slines[0]["exit"] == 0 and slines[6]["exit"] == 0, slines
+            for idx in (1, 2, 3):
+                assert "Daemon request failed" not in slines[idx]["stderr"] and slines[idx]["exit"] == 2, (idx, slines[idx])
+            for idx in (4, 5):
+                assert slines[idx]["exit"] == 1 and "Invalid pipe NDJSON" in slines[idx]["stderr"], (idx, slines[idx])
+        finally:
+            subprocess.run([AX_BIN, "daemon", "stop"], env=env_s, capture_output=True, timeout=5)
     p6, _ = run([AX_BIN, "--help"])
     assert p6.returncode == 0 and "click-xy" in p6.stdout and "drag-xy" in p6.stdout and "move-xy" in p6.stdout
-    return "rc=2 missing app, rc=1 bad cmd + CGEvent arg validation + help"
+    return "rc=2 missing app, rc=1 bad cmd + CGEvent/click-compact/sock-quote/surrogate + help"
 
 
 def ensure_ax_fixture():
@@ -3165,6 +3204,36 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
             p_d2, _ = run([AX_BIN, "inspect", app, "--all-panes", "--compact", "--diff"])
             assert p_d2.returncode == 0 and "~ " in p_d2.stdout and "DiffCheck" in p_d2.stdout, p_d2.stdout
 
+            # Multiline/CRLF/C0/C1/U+2028/U+2029/quote/backslash values must be sanitized in compact + diff (including was val=...)
+            evil_ax = 'line1 \\ "q"\x01\r\n+ [99] Button "FAKE"\u0085\u009b\u2028\u2029end'
+            p_set_evil, _ = run([AX_BIN, "set", app, "--id", "subject", evil_ax, "--all-panes", "--no-verify"])
+            assert p_set_evil.returncode == 0, p_set_evil.stderr
+            p_de1, _ = run([AX_BIN, "inspect", app, "--all-panes", "--compact", "--diff"])
+            p_set_clean, _ = run([AX_BIN, "set", app, "--id", "subject", "DiffClean", "--all-panes"])
+            assert p_set_clean.returncode == 0, p_set_clean.stderr
+            p_de2, _ = run([AX_BIN, "inspect", app, "--all-panes", "--compact", "--diff"])
+            assert p_de1.returncode == 0 and p_de2.returncode == 0, (p_de1.stderr, p_de2.stderr)
+            want_sanitized = 'line1 \\\\ \\"q\\" + [99] Button \\"FAKE\\" end'
+            for dout in (p_de1.stdout, p_de2.stdout):
+                assert "\r" not in dout and "\x01" not in dout and "\u0085" not in dout and "\u009b" not in dout and "\u2028" not in dout and "\u2029" not in dout, repr(dout)
+                assert not any(ln.startswith("+ [99]") for ln in dout.splitlines()), repr(dout)
+                assert len(dout.splitlines()) == 2, repr(dout)
+            assert f'val="{want_sanitized}"' in p_de1.stdout, repr(p_de1.stdout)
+            assert f'(was val="{want_sanitized}")' in p_de2.stdout, repr(p_de2.stdout)
+
+            # tile with missing right app must fail before moving left fixture window; click --inspect forwards --max-nodes
+            insp_full = json.loads(run([AX_BIN, "inspect", app, "--all-panes"])[0].stdout)
+            bounds_before = insp_full["windowBounds"]
+            p_tile_bad, _ = run([AX_BIN, "tile", app, "NoSuchAppEver99999"])
+            assert p_tile_bad.returncode == 2, (p_tile_bad.returncode, p_tile_bad.stderr)
+            bounds_after = json.loads(run([AX_BIN, "inspect", app, "--all-panes"])[0].stdout)["windowBounds"]
+            assert bounds_before == bounds_after, (bounds_before, bounds_after)
+            cap_nodes = max(1, int(insp_full["scannedNodes"]) - 1)
+            p_cmn, _ = run([AX_BIN, "click", app, "^Tax$", "--all-panes", "--no-activate", "--inspect", "--max-nodes", str(cap_nodes)])
+            assert p_cmn.returncode == 0, p_cmn.stderr
+            cmn_obs = json.loads(p_cmn.stdout).get("observation", {})
+            assert cmn_obs.get("scannedNodes") == cap_nodes and cmn_obs.get("truncated") is True, (cap_nodes, cmn_obs)
+
             # G9: Renaming window keeps same AXUIElement diff baseline -> still unchanged!
             ack = Path(journal + ".ack")
             if ack.exists(): ack.unlink()
@@ -5236,7 +5305,7 @@ def test_cli_hygiene_and_version_contract():
         [FILES_BIN, "export", "/tmp/a.pages", "/tmp/b.pdf", "--bogus"],
         [FILES_BIN, "unknown-cmd"],
     ):
-        p_bad, _ = run(bad_cmd)
+        p_bad, _ = run(bad_cmd, env={**os.environ, "CLIP_CTL_PASTEBOARD": "mac-use-test-pasteboard"} if bad_cmd[0] == CLIP_BIN else None)
         assert p_bad.returncode == 1, (bad_cmd, p_bad.returncode, p_bad.stdout, p_bad.stderr)
         err = json.loads(p_bad.stderr)
         assert err.get("ok") is False, (bad_cmd, err)
@@ -5293,10 +5362,19 @@ def test_v011_adversarial_regressions():
     )
     assert p_n_hook_bad_utf8.returncode == 1 and json.loads(p_n_hook_bad_utf8.stderr.decode("utf-8")).get("ok") is False
 
-    # 2. clip-ctl set-html - and --text reject invalid UTF-8 with exit 1 BEFORE touching pasteboard
+    # --hook must preserve explicit positional message when stdin JSON omits message
+    p_n_hook_pos, _ = run(
+        [NOTIFY_BIN, "--hook", "--dry-run", "Custom msg"],
+        input_text='{"hook_event_name":"Stop","cwd":"/tmp/myproj"}',
+    )
+    assert p_n_hook_pos.returncode == 0 and json.loads(p_n_hook_pos.stdout).get("message") == "Custom msg", p_n_hook_pos.stdout
+
+    # 2. clip-ctl checks run against one constant isolated named NSPasteboard so the user's real general clipboard is never touched
+    clip_iso_env = {**os.environ, "CLIP_CTL_PASTEBOARD": "mac-use-test-pasteboard"}
     p_clip_bad = subprocess.run(
         [CLIP_BIN, "set-html", "-"],
         input=b"\xff\xfe",
+        env=clip_iso_env,
         capture_output=True,
         timeout=10,
     )
@@ -5304,17 +5382,65 @@ def test_v011_adversarial_regressions():
     assert json.loads(p_clip_bad.stderr.decode("utf-8")).get("ok") is False
     p_clip_bad_txt = subprocess.run(
         [os.fsencode(CLIP_BIN), b"set-html", b"<b>x</b>", b"--text", b"\xff\xfe"],
+        env=clip_iso_env,
         capture_output=True,
         timeout=10,
     )
     assert p_clip_bad_txt.returncode == 1 and json.loads(p_clip_bad_txt.stderr.decode("utf-8")).get("ok") is False
+    for bad_clip_args in (
+        [os.fsencode(CLIP_BIN), b"set-image", b"\xff\xfe"],
+        [os.fsencode(CLIP_BIN), b"set-files", b"\xff\xfe"],
+        [os.fsencode(CLIP_BIN), b"save-image", b"\xff\xfe"],
+    ):
+        p_cb = subprocess.run(bad_clip_args, env=clip_iso_env, capture_output=True, timeout=10)
+        assert p_cb.returncode == 1 and b"UTF-8" in p_cb.stderr and b"(null)" not in p_cb.stderr, (bad_clip_args, p_cb.returncode, p_cb.stderr)
+    for bad_get in ([CLIP_BIN, "get", "--html", "--files"], [CLIP_BIN, "get", "--html", "--text"]):
+        p_cg = subprocess.run(bad_get, env=clip_iso_env, capture_output=True, text=True, timeout=10)
+        assert p_cg.returncode == 1 and json.loads(p_cg.stderr).get("ok") is False, (bad_get, p_cg.returncode, p_cg.stderr)
+    p_ent = subprocess.run([CLIP_BIN, "set-html", "<p>&amp;lt;b&amp;gt; &quot;hi&quot; &#39;ok&#39; &apos;yes&apos;</p>"], env=clip_iso_env, capture_output=True, text=True, timeout=10)
+    assert p_ent.returncode == 0, p_ent.stderr
+    p_ent_get = subprocess.run([CLIP_BIN, "get", "--text"], env=clip_iso_env, capture_output=True, text=True, timeout=10)
+    assert p_ent_get.returncode == 0 and p_ent_get.stdout == '&lt;b&gt; "hi" \'ok\' \'yes\'', repr(p_ent_get.stdout)
+    p_rel_f = subprocess.run([CLIP_BIN, "set-files", "./README.md"], env=clip_iso_env, capture_output=True, text=True, timeout=10)
+    assert p_rel_f.returncode == 0, p_rel_f.stderr
+    rel_files = json.loads(p_rel_f.stdout).get("files", [])
+    assert len(rel_files) == 1 and os.path.isabs(rel_files[0]) and rel_files[0].endswith("/README.md"), rel_files
+    p_get_f = subprocess.run([CLIP_BIN, "get", "--files"], env=clip_iso_env, capture_output=True, text=True, timeout=10)
+    assert p_get_f.returncode == 0 and json.loads(p_get_f.stdout) == rel_files, (p_get_f.stdout, rel_files)
+    for bad_sf in ("", "nonexistent_dir_xyz/../README.md"):
+        p_bsf = subprocess.run([CLIP_BIN, "set-files", bad_sf], env=clip_iso_env, capture_output=True, text=True, timeout=10)
+        assert p_bsf.returncode == 1 and json.loads(p_bsf.stderr).get("ok") is False, (bad_sf, p_bsf.returncode, p_bsf.stderr)
 
-    # 3. mac-files-ctl tags-rm is case-insensitive (matches tags-find)
+    # 3. mac-files-ctl tags-rm & tags-add are case-insensitive, empty paths & invalid UTF-8 are rejected cleanly
     with tempfile.TemporaryDirectory(prefix="mac-files-tags-") as td_tags:
         f_tag = Path(td_tags) / "sample.txt"
         f_tag.write_text("hello", encoding="utf-8")
+        for bad_mf in (
+            [os.fsencode(FILES_BIN), b"tags-get", b"\xff\xfe"],
+            [os.fsencode(FILES_BIN), b"tags-add", b"\xff", os.fsencode(str(f_tag))],
+            [os.fsencode(FILES_BIN), b"tags-rm", b"\xff", os.fsencode(str(f_tag))],
+            [os.fsencode(FILES_BIN), b"tags-find", b"\xff", os.fsencode(td_tags)],
+            [os.fsencode(FILES_BIN), b"export", b"\xff.numbers", b"/tmp/out.pdf"],
+        ):
+            p_mb = subprocess.run(bad_mf, capture_output=True, timeout=10)
+            assert p_mb.returncode == 1 and b"UTF-8" in p_mb.stderr, (bad_mf, p_mb.returncode, p_mb.stderr)
+        for empty_path_cmd in (
+            [FILES_BIN, "tags-get", ""],
+            [FILES_BIN, "tags-add", "Red", ""],
+            [FILES_BIN, "tags-rm", "Red", ""],
+        ):
+            p_ep, _ = run(empty_path_cmd)
+            assert p_ep.returncode == 1 and "Path cannot be empty" in p_ep.stderr, (empty_path_cmd, p_ep.returncode, p_ep.stderr)
+        for empty_cmd in (
+            [FILES_BIN, "tags-add", "", str(f_tag)],
+            [FILES_BIN, "tags-add", "   ", str(f_tag)],
+        ):
+            p_em, _ = run(empty_cmd)
+            assert p_em.returncode == 1 and "cannot be empty" in p_em.stderr, (empty_cmd, p_em.returncode, p_em.stderr)
         p_ta, _ = run([FILES_BIN, "tags-add", "Red", str(f_tag)])
         assert p_ta.returncode == 0, p_ta.stderr
+        p_ta2, _ = run([FILES_BIN, "tags-add", "red", str(f_tag)])
+        assert p_ta2.returncode == 0 and json.loads(p_ta2.stdout)["files"][0]["tags"] == ["Red"], p_ta2.stdout
         p_tr, _ = run([FILES_BIN, "tags-rm", "red", str(f_tag)])
         assert p_tr.returncode == 0, p_tr.stderr
         p_tg, _ = run([FILES_BIN, "tags-get", str(f_tag)])

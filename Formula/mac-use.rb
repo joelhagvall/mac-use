@@ -12,6 +12,7 @@ class MacUse < Formula
     ENV["BUILD_DIR"] = buildpath/"build"
     ENV["BIN_DIR"] = bin
     ENV["SHARE_DIR"] = pkgshare
+    ENV["MAC_USE_VERSION"] = version.to_s unless head?
     ENV["INSTALL"] = "1"
     system "bash", "build.sh"
   end

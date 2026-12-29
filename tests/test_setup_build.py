@@ -132,8 +132,14 @@ class TestBuildAndSetup(unittest.TestCase):
             "README.md",
             "AGENTS.md",
             "Formula/mac-use.rb",
+            "assets/logo-light.svg",
+            "assets/logo-dark.svg",
+            "assets/icon.svg",
         ):
             self.assertTrue((REPO / rel).is_file(), f"missing {rel}")
+        import xml.etree.ElementTree as ET
+        for svg_rel in ("assets/logo-light.svg", "assets/logo-dark.svg", "assets/icon.svg"):
+            ET.fromstring((REPO / svg_rel).read_text(encoding="utf-8"))
         self.assertFalse((REPO / "SKILL.md").exists(), "SKILL.md must live in skills/mac-use/SKILL.md, not repo root")
         ver_str = (REPO / "VERSION").read_text(encoding="utf-8").strip()
         self.assertRegex(ver_str, r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$", f"invalid VERSION: {ver_str!r}")

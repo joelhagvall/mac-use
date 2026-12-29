@@ -1,4 +1,10 @@
-# mac-use
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="mac-use" src="assets/logo-light.svg" width="260">
+  </picture>
+</h1>
 
 Fast native browser and desktop automation for AI agents on macOS.
 

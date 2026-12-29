@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="#09090b" role="img" aria-labelledby="t d">
+  <title id="t">mac-use</title>
+  <desc id="d">A hollow mouse pointer rests beside a solid terminal cursor.</desc>
+  <path d="M0 6A6 6 0 0 1 6 0L122 0A6 6 0 0 1 128 6L128 122A6 6 0 0 1 122 128L6 128A6 6 0 0 1 0 122Z"/>
+  <path fill="#fafafa" fill-rule="evenodd" d="M32 28L82.91 78.91L53.09 78.91L32 100ZM40 47.31L63.6 70.91L49.77 70.91L40 80.69ZM68 88L100 88L100 100L68 100Z"/>
+</svg>

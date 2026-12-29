@@ -32,6 +32,7 @@ RUNTIME_JS = os.environ.get("SAFARI_CTL_RUNTIME", str(REPO_ROOT / "src" / "safar
 CLIP_BIN = os.environ.get("CLIP_BIN", str(BUILD_DIR / "clip-ctl"))
 FILES_BIN = os.environ.get("FILES_BIN", str(BUILD_DIR / "mac-files-ctl"))
 NOTIFY_BIN = os.environ.get("NOTIFY_BIN", str(BUILD_DIR / "mac-notify"))
+MCP_BIN = os.environ.get("MAC_USE_MCP_BIN", str(BUILD_DIR / "mac-use-mcp"))
 CHROME_CTL_BIN = os.environ.get("CHROME_CTL_BIN", str(BUILD_DIR / "chrome-ctl"))
 AX_FIXTURE_SRC = REPO_ROOT / "tests" / "ax-fixture.swift"
 AX_FIXTURE_BIN = BUILD_DIR / "ax-fixture"
@@ -5344,6 +5345,7 @@ def test_cli_hygiene_and_version_contract():
         ("clip-ctl", CLIP_BIN),
         ("mac-files-ctl", FILES_BIN),
         ("mac-notify", NOTIFY_BIN),
+        ("mac-use-mcp", MCP_BIN),
     ]
     for name, bin_path in tools:
         p_ver, _ = run([bin_path, "--version"])
@@ -5443,6 +5445,9 @@ def test_cli_hygiene_and_version_contract():
         [CLIP_BIN, "set-html", "--bogus"],
         [CLIP_BIN, "unknown-cmd"],
         [FILES_BIN, "tags-add", "--bogus", "/tmp"],
+        [MCP_BIN, "--bogus"],
+        [MCP_BIN, "--version", "--bogus"],
+        [MCP_BIN, "--timeout", "0"],
         [FILES_BIN, "tags-rm", "--bogus", "/tmp"],
         [FILES_BIN, "tags-find", "Red", "/tmp", "--bogus-flag"],
         [FILES_BIN, "export", "/tmp/a.pages", "/tmp/b.pdf", "--bogus"],
@@ -9047,6 +9052,97 @@ def test_v019_ax_batch_and_click_diff():
             assert p_bad_ed2.returncode == 1 and "empty" in (p_bad_ed2.stdout + p_bad_ed2.stderr).lower(), (p_bad_ed2.returncode, p_bad_ed2.stdout, p_bad_ed2.stderr)
             p_chk_unch = run_cmd([AX_BIN, "get", f"pid:{pid}", "--id", "subject", "--field", "auto", "--all-panes", "--compact"], timeout=10)
             assert p_chk_unch.returncode == 0 and p_chk_unch.stdout.strip() == "Shipped-v2!", p_chk_unch.stdout
+
+            # 7. v0.1.12 live AX fixture tests (G15/G12/G13/C12/G14): --done-when pass/fail, stdin '-' after --checkpoint through daemon,
+            # mid-batch failure -> inspect-resume (secret redacted) -> resume without re-running Step 0, and warm daemon MAC_USE_STATE_DIR isolation
+            ax_sd1 = os.path.join(td, "ax-state-1")
+            ax_sd2 = os.path.join(td, "ax-state-2")
+            env_sd1 = dict(os.environ, MAC_USE_STATE_DIR=ax_sd1)
+            env_sd2 = dict(os.environ, MAC_USE_STATE_DIR=ax_sd2)
+            # G12: daemon stdin '-' with --checkpoint and --done-when BEFORE '-'
+            p_ax_dw = run([AX_BIN, "batch", f"pid:{pid}", "--all-panes", "--no-activate", "--checkpoint", "ax-ok",
+                           "--done-when", '{"id":"output","value":"AxDone quote 84","timeout":3}', "--compact", "-"],
+                          input_text=json.dumps([
+                              {"op": "set", "id": "subject", "value": "AxDone"},
+                              {"op": "click", "id": "quote"},
+                          ]), env=env_sd1, timeout=15)[0]
+            assert p_ax_dw.returncode == 0 and "[done-when ok]" in p_ax_dw.stdout, (p_ax_dw.returncode, p_ax_dw.stdout, p_ax_dw.stderr)
+            # G13: warm daemon isolates MAC_USE_STATE_DIR per client (sd1 sees ax-ok, sd2 does NOT)
+            assert run([AX_BIN, "inspect-resume", "ax-ok"], env=env_sd1, timeout=10)[0].returncode == 0
+            assert run([AX_BIN, "inspect-resume", "ax-ok"], env=env_sd2, timeout=10)[0].returncode == 2
+            # Mid-batch failure -> inspect-resume redacts replace/doneWhen -> G15: fix state & resume skips Step 0!
+            p_ax_mid = run([AX_BIN, "batch", f"pid:{pid}", json.dumps([
+                {"op": "set", "id": "subject", "value": "ResumedOnce"},
+                {"op": "edit", "id": "subject", "replace": "SecretMissingNeedle", "with": "ReadyVal"},
+                {"op": "click", "id": "quote"},
+            ]), "--all-panes", "--no-activate", "--checkpoint", "ax-mid",
+                "--done-when", '{"id":"output","value":"ReadyVal quote 84","timeout":2}'], env=env_sd1, timeout=15)[0]
+            assert p_ax_mid.returncode == 3 and "SecretMissingNeedle" not in p_ax_mid.stdout, (p_ax_mid.returncode, p_ax_mid.stdout)
+            p_ax_ir = run([AX_BIN, "inspect-resume", "ax-mid"], env=env_sd1, timeout=10)[0]
+            assert p_ax_ir.returncode == 0 and "SecretMissingNeedle" not in p_ax_ir.stdout and "ReadyVal quote 84" not in p_ax_ir.stdout, p_ax_ir.stdout
+            ir_ax_j = json.loads(p_ax_ir.stdout)
+            assert ir_ax_j["completedSteps"] == 1 and ir_ax_j["nextAction"] == "resume" and "doneWhenKeys" in ir_ax_j, ir_ax_j
+            # G15: Make Step 1 satisfiable (changing subject to contain SecretMissingNeedle), then resume -> Step 0 MUST NOT reset subject back to "ResumedOnce"!
+            assert run([AX_BIN, "set", f"pid:{pid}", "SecretMissingNeedle", "--id", "subject", "--all-panes"], env=env_sd1, timeout=10)[0].returncode == 0
+            p_ax_res = run([AX_BIN, "resume", "ax-mid", "--compact"], env=env_sd1, timeout=15)[0]
+            assert p_ax_res.returncode == 0 and "resume ok" in p_ax_res.stdout and "[done-when ok]" in p_ax_res.stdout, (p_ax_res.returncode, p_ax_res.stdout, p_ax_res.stderr)
+            p_ax_sub = run_cmd([AX_BIN, "get", f"pid:{pid}", "--id", "subject", "--all-panes", "--compact"], timeout=10)
+            assert p_ax_sub.stdout.strip() == "ReadyVal", p_ax_sub.stdout
+
+            # C8/G7: Resuming when target app is not running MUST leave checkpoint status='failed' (NOT 'running'!)
+            missing_cp = os.path.join(ax_sd1, "checkpoints", "ax-missing-app.json")
+            Path(missing_cp).write_text(json.dumps({
+                "version": 1, "tool": "mac-ax-ctl", "checkpointId": "missing-app", "status": "failed",
+                "app": "NonExistentApp99999", "allPanes": True, "noActivate": True,
+                "totalSteps": 1, "completedSteps": 0, "nextAction": "resume",
+                "completedReceipt": [], "remainingSteps": [{"op": "click", "id": "quote"}],
+            }), encoding="utf-8")
+            os.chmod(missing_cp, 0o600)
+            assert run([AX_BIN, "resume", "missing-app"], env=env_sd1, timeout=10)[0].returncode == 2
+            ir_miss = json.loads(run([AX_BIN, "inspect-resume", "missing-app"], env=env_sd1, timeout=10)[0].stdout)
+            assert ir_miss["status"] == "failed" and ir_miss["nextAction"] == "resume", ir_miss
+
+            # G13/C17/C18: Warm daemon client WITHOUT MAC_USE_STATE_DIR (fresh HOME with NO ~/.cache yet!) works for BOTH write + inspect in one-shot and pipe mode!
+            alt_home = os.path.join(td, "alt-home-fresh")
+            os.makedirs(alt_home, exist_ok=True)
+            env_no_sd = {k: v for k, v in os.environ.items() if k != "MAC_USE_STATE_DIR"}
+            env_no_sd["HOME"] = alt_home
+            assert run([AX_BIN, "inspect-resume", "ax-ok"], env=env_no_sd, timeout=10)[0].returncode == 2
+            # C18/G13: Writing a checkpoint with fresh HOME (no ~/.cache) through warm daemon must succeed in one-shot AND pipe!
+            p_fresh_cp = run([AX_BIN, "batch", f"pid:{pid}", json.dumps([
+                {"op": "get", "id": "subject", "field": "auto"},
+            ]), "--all-panes", "--no-activate", "--checkpoint", "fresh-home-cp", "--compact"], env=env_no_sd, timeout=10)[0]
+            assert p_fresh_cp.returncode == 0, (p_fresh_cp.returncode, p_fresh_cp.stdout, p_fresh_cp.stderr)
+            assert os.path.exists(os.path.join(alt_home, ".cache", "mac-use", "checkpoints", "ax-fresh-home-cp.json"))
+            p_pipe_fresh = run([AX_BIN, "pipe"], input_text=json.dumps(["batch", f"pid:{pid}", json.dumps([{"op": "get", "id": "subject", "field": "auto"}]), "--all-panes", "--no-activate", "--checkpoint", "fresh-pipe-cp", "--compact"]) + "\n", env=env_no_sd, timeout=10)[0]
+            assert p_pipe_fresh.returncode == 0 and json.loads(p_pipe_fresh.stdout.strip())["exit"] == 0, (p_pipe_fresh.returncode, p_pipe_fresh.stdout)
+            assert os.path.exists(os.path.join(alt_home, ".cache", "mac-use", "checkpoints", "ax-fresh-pipe-cp.json"))
+            p_pipe_ir = run([AX_BIN, "pipe"], input_text='["inspect-resume","ax-ok"]\n', env=env_sd1, timeout=10)[0]
+            pipe_ir_j = json.loads(p_pipe_ir.stdout.strip())
+            assert p_pipe_ir.returncode == 0 and pipe_ir_j["exit"] == 0 and json.loads(pipe_ir_j["stdout"])["status"] == "completed", (p_pipe_ir.returncode, p_pipe_ir.stdout)
+            p_pipe_iso = run([AX_BIN, "pipe"], input_text='["inspect-resume","ax-ok"]\n', env=env_no_sd, timeout=10)[0]
+            pipe_iso_j = json.loads(p_pipe_iso.stdout.strip())
+            assert p_pipe_iso.returncode == 0 and pipe_iso_j["exit"] == 2, (p_pipe_iso.returncode, p_pipe_iso.stdout)
+
+            # G14: MCP timeout cancels delayed AX batch before mutation fires
+            p_mcp_ax = subprocess.run(
+                [MCP_BIN],
+                input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "desktop",
+                    "arguments": {
+                        "args": ["batch", f"pid:{pid}", json.dumps([
+                            {"op": "sleep", "ms": 2000},
+                            {"op": "set", "id": "subject", "value": "SHOULD_NOT_WRITE_AFTER_TIMEOUT"},
+                        ]), "--all-panes", "--no-activate"],
+                        "timeoutSec": 0.5,
+                    },
+                }}) + "\n",
+                capture_output=True, text=True, env=dict(os.environ, MAC_USE_BIN_DIR=str(BUILD_DIR)), timeout=15,
+            )
+            assert p_mcp_ax.returncode == 0 and "Timed out" in p_mcp_ax.stdout, (p_mcp_ax.returncode, p_mcp_ax.stdout)
+            time.sleep(2.2)
+            p_after_to = run_cmd([AX_BIN, "get", f"pid:{pid}", "--id", "subject", "--all-panes", "--compact"], timeout=10)
+            assert p_after_to.stdout.strip() == "ReadyVal", p_after_to.stdout
         finally:
             fx.terminate()
             try:
@@ -9390,6 +9486,381 @@ customElements.define('my-para', class extends HTMLElement {
     return "v0.1.11 silent bug fixes + rows/multi-sel + select/check + batch drag-xy/settle/compact + clip/files ok"
 
 
+def test_v0112_mcp_done_when_and_resumable_checkpoints():
+    """Verify native mac-use-mcp stdio server (NDJSON + Content-Length + fuzz + timeout + SUBMIT_GUARD), chrome-ctl & mac-ax-ctl --done-when, and --checkpoint/inspect-resume/resume."""
+    import http.server, math, stat, threading, urllib.request
+    chrome_bin = os.environ.get("CHROME_CTL_BIN") or str(BUILD_DIR / "chrome-ctl")
+    mcp_bin = os.environ.get("MAC_USE_MCP_BIN") or str(BUILD_DIR / "mac-use-mcp")
+    chrome_app = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if not os.path.exists(chrome_app):
+        return "SKIP (Chrome not installed)"
+
+    # Verify mac-agent-bench adapter JSON contract
+    adapter_path = REPO_ROOT / "benchmarks" / "mac_agent_bench" / "adapter.json"
+    adapter_obj = json.loads(adapter_path.read_text(encoding="utf-8"))
+    assert adapter_obj["mcp"]["mcpServers"]["mac-use"]["command"] == "mac-use-mcp", adapter_obj
+    assert "mcp__mac-use" in adapter_obj["allowedTools"], adapter_obj
+
+    html = """<!doctype html><html><head><title>v0.1.12 Workflow Lab</title></head><body>
+<main>
+  <h1>Workflow Lab</h1>
+  <div id="status-box">PROCESSING</div>
+  <div id="spinner">Loading...</div>
+  <button id="cancel-enabled">Cancel</button>
+  <button id="save-disabled" disabled>Save</button>
+  <button id="aria-cp-cb" role="checkbox" aria-checked="false">Async CP</button>
+  <button id="confirm-btn" onclick="setTimeout(()=>{document.getElementById('status-box').textContent='ORDER_CONFIRMED'; document.getElementById('spinner').remove();}, 60)">Apply Filter</button>
+  <button id="once-btn" onclick="window._onceCount++; document.getElementById('once-out').textContent='STEP0_RAN_' + window._onceCount;">Run Once</button>
+  <div id="once-out">INIT</div>
+  <div id="late-box">WAIT_LATE</div>
+  <div id="mid-host"></div>
+  <div id="mid-out">MID_INIT</div>
+  <input id="secret-inp" aria-label="ApiToken" oninput="if(this.value==='SuperSecret123') document.getElementById('all-done').textContent='ALL_DONE';" />
+  <div id="all-done">PENDING</div>
+  <input type="submit" id="buy-btn" value="Buy Now" onclick="window._buyHits++; document.getElementById('buy-out').textContent='BOUGHT';" />
+  <div id="buy-out">NOT_BOUGHT</div>
+</main>
+<script>
+window._onceCount = 0;
+window._midCount = 0;
+window._buyHits = 0;
+</script></body></html>"""
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            b = html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    hport = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cdp_port = free_port()
+
+    with _temp_chrome_dir("macuse-v0112-") as td:
+        state_dir = os.path.join(td, "state")
+        pb_name = f"mac-use-v0112-mcp-pb-{os.getpid()}"
+        env_base = dict(os.environ, MAC_USE_STATE_DIR=state_dir, MAC_USE_BIN_DIR=str(BUILD_DIR), CLIP_CTL_PASTEBOARD=pb_name)
+        ch = subprocess.Popen(
+            [chrome_app, f"--remote-debugging-port={cdp_port}", f"--user-data-dir={os.path.join(td, 'prof')}",
+             "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", f"http://127.0.0.1:{hport}/lab"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            dl = time.monotonic() + 15.0
+            while time.monotonic() < dl:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/version", timeout=0.5) as resp:
+                        if resp.status == 200: break
+                except Exception:
+                    time.sleep(0.05)
+
+            def cc(*args):
+                return run([chrome_bin, "--port", str(cdp_port), *args], env=env_base, timeout=20)[0]
+
+            assert cc("navigate", "active", f"http://127.0.0.1:{hport}/lab?token=SecretQueryTok#SecretFrag", "--wait").returncode == 0
+
+            # 1. mac-use-mcp NDJSON session: initialize, notification (no reply), ping, tools/list (<= 600 tokens), live browser + clipboard stdin + SUBMIT_GUARD + timeout + G17 JSON-RPC validation + fuzz!
+            ndjson_reqs = [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+                json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "browser", "arguments": {"backend": "chrome", "args": ["--port", str(cdp_port), "read", "active", "--selector", "h1", "--compact"]}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "browser", "arguments": {"backend": "chrome", "args": ["--port", str(cdp_port), "click", "active", "Buy Now"]}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "clipboard", "arguments": {"args": ["set-text", "-"], "stdin": "mcp-stdin-ok"}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "clipboard", "arguments": {"args": ["get", "--text"]}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "browser", "arguments": {"backend": "chrome", "args": ["--port", str(cdp_port), "wait", "active", "false", "--timeout", "10"], "timeoutSec": 0.5}}}),
+                # Security & validation fuzz cases + G17 invalid jsonrpc/id
+                json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "shell", "arguments": {"args": ["ls"]}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "browser", "arguments": {"backend": "../sh", "args": ["status"]}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "desktop", "arguments": {"args": [123]}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "desktop", "arguments": {"args": ["doctor"], "timeoutSec": 999}}}),
+                json.dumps({"jsonrpc": "1.0", "id": True, "method": "tools/call", "params": {"name": "files", "arguments": {"args": ["--version"]}}}),
+                json.dumps({"jsonrpc": "1.0", "id": 14, "method": "ping"}),
+                '{"jsonrpc":"2.0\\u0000wrong","id":15,"method":"ping"}',
+                '{"jsonrpc":"2.0","id":16,"method":"ping\\u0000wrong"}',
+                json.dumps({"jsonrpc": "2.0", "id": 13, "method": "unknown/method"}),
+                "{not valid json",
+                "[" * 80 + "]" * 80,
+            ]
+            p_mcp = subprocess.run([mcp_bin], input="\n".join(ndjson_reqs) + "\n", capture_output=True, text=True, env=env_base, timeout=25)
+            assert p_mcp.returncode == 0, (p_mcp.returncode, p_mcp.stderr)
+            resps = [json.loads(ln) for ln in p_mcp.stdout.splitlines() if ln.strip()]
+            assert len(resps) == 19, (len(resps), resps)  # 20 inputs minus 1 notification
+            assert resps[0]["id"] == 1 and resps[0]["result"]["serverInfo"]["name"] == "mac-use-mcp", resps[0]
+            assert resps[1]["id"] == 2 and resps[1]["result"] == {}, resps[1]
+            tools_res = resps[2]["result"]
+            tool_names = [t["name"] for t in tools_res["tools"]]
+            assert tool_names == ["browser", "desktop", "clipboard", "files", "notify"], tool_names
+            mcp_toks = math.ceil(len(json.dumps(tools_res).encode("utf-8")) / 4)
+            assert mcp_toks <= 514, f"mac-use-mcp tools/list bloated: {mcp_toks} tokens"
+            assert resps[3]["result"]["isError"] is False and "Workflow Lab" in resps[3]["result"]["content"][0]["text"], resps[3]
+            assert resps[4]["result"]["isError"] is True and "SUBMIT_GUARD" in resps[4]["result"]["content"][0]["text"], resps[4]
+            assert resps[5]["result"]["isError"] is False, resps[5]
+            assert resps[6]["result"]["isError"] is False and resps[6]["result"]["content"][0]["text"] == "mcp-stdin-ok", resps[6]
+            assert resps[7]["result"]["isError"] is True and "Timed out" in resps[7]["result"]["content"][0]["text"], resps[7]
+            for idx_e in (8, 9, 10, 11):
+                assert resps[idx_e]["error"]["code"] == -32602, resps[idx_e]
+            assert resps[12]["error"]["code"] == -32600, resps[12]
+            assert resps[13]["error"]["code"] == -32600 and resps[13]["id"] == 14, resps[13]
+            # G17: Embedded NUL bytes in jsonrpc or method must be rejected with -32600!
+            assert resps[14]["error"]["code"] == -32600 and resps[14]["id"] == 15, resps[14]
+            assert resps[15]["error"]["code"] == -32600 and resps[15]["id"] == 16, resps[15]
+            assert resps[16]["error"]["code"] == -32601, resps[16]
+            assert resps[17]["error"]["code"] == -32700, resps[17]
+            assert resps[18]["error"]["code"] == -32700, resps[18]
+
+            # 2. chrome-ctl --done-when upfront validation, G19 invalid CSS on negative states, G8 same-element selector+state+text, C3 gone+whole-page text/absent, and pass
+            assert cc("batch", "active", "[]", "--done-when", '{"bogus":1}').returncode == 1
+            assert cc("batch", "active", "[]", "--done-when", '{}').returncode == 1
+            assert cc("batch", "active", "[]", "--checkpoint", "../evil").returncode == 1
+            assert cc("inspect-resume", "does-not-exist").returncode == 2
+            # G19: Invalid CSS selector '[' MUST fail negative states ('gone' and 'hidden') immediately!
+            p_g19_gone = cc("batch", "active", "[]", "--done-when", '{"selector":"[","state":"gone","timeout":0.5}')
+            assert p_g19_gone.returncode == 3 and "selector_invalid" in json.loads(p_g19_gone.stdout)["doneWhen"]["failedChecks"], p_g19_gone.stdout
+            p_g19_hid = cc("batch", "active", "[]", "--done-when", '{"selector":"[","state":"hidden","timeout":0.5}')
+            assert p_g19_hid.returncode == 3 and "selector_invalid" in json.loads(p_g19_hid.stdout)["doneWhen"]["failedChecks"], p_g19_hid.stdout
+            # G8: enabled Cancel + disabled Save must FAIL selector=button + state=enabled + text=Save
+            p_g8_fail = cc("batch", "active", "[]", "--done-when", '{"selector":"button","state":"enabled","text":"Save","timeout":0}')
+            assert p_g8_fail.returncode == 3 and json.loads(p_g8_fail.stdout)["error"] == "DONE_WHEN_FAILED", p_g8_fail.stdout
+            # C3: absent checks whole page (fails while #spinner "Loading..." is visible outside #status-box!)
+            p_c3_fail = cc("batch", "active", "[]", "--done-when", '{"selector":"#status-box","absent":"Loading","timeout":0}')
+            assert p_c3_fail.returncode == 3 and "absent" in json.loads(p_c3_fail.stdout)["doneWhen"]["failedChecks"], p_c3_fail.stdout
+            # C3: selector=#spinner state=gone + whole-page text=ORDER_CONFIRMED + absent=PROCESSING passes after 60ms click!
+            p_dw_ok = cc("batch", "active", json.dumps([
+                {"op": "click", "selector": "#confirm-btn"},
+            ]), "--done-when", '{"selector":"#spinner","state":"gone","text":"ORDER_CONFIRMED","absent":"PROCESSING","url":"/lab","timeout":3}', "--compact")
+            assert p_dw_ok.returncode == 0 and "[done-when ok]" in p_dw_ok.stdout, (p_dw_ok.returncode, p_dw_ok.stdout, p_dw_ok.stderr)
+
+            # 4. --done-when FAIL + inspect-resume + resume verify-done-only (ZERO re-execution of Step 0!)
+            p_dw_fail = cc("batch", "active", json.dumps([
+                {"op": "click", "selector": "#once-btn"},
+            ]), "--done-when", '{"text":"LATE_STATE_READY","timeout":0.1}', "--checkpoint", "cp-dw")
+            assert p_dw_fail.returncode == 3, (p_dw_fail.returncode, p_dw_fail.stdout)
+            dw_fail_j = json.loads(p_dw_fail.stdout)
+            assert dw_fail_j["ok"] is False and dw_fail_j["error"] == "DONE_WHEN_FAILED" and dw_fail_j["doneWhen"]["passed"] is False and dw_fail_j["checkpointId"] == "cp-dw", dw_fail_j
+            assert cc("eval", "active", "window._onceCount").stdout.strip() == "1"
+
+            p_ir_dw = cc("inspect-resume", "cp-dw")
+            assert p_ir_dw.returncode == 0, p_ir_dw.stderr
+            # G4: inspect-resume redacts raw doneWhen text AND strips URL query/fragment secrets!
+            assert "LATE_STATE_READY" not in p_ir_dw.stdout and "SecretQueryTok" not in p_ir_dw.stdout and "SecretFrag" not in p_ir_dw.stdout, p_ir_dw.stdout
+            ir_dw_j = json.loads(p_ir_dw.stdout)
+            assert ir_dw_j["status"] == "done_when_failed" and ir_dw_j["completedSteps"] == 1 and ir_dw_j["nextAction"] == "verify-done" and "text" in ir_dw_j.get("doneWhenKeys", []), ir_dw_j
+            p_ir_dwc = cc("inspect-resume", "cp-dw", "--compact")
+            assert p_ir_dwc.returncode == 0 and "status=done_when_failed" in p_ir_dwc.stdout and "next=verify-done" in p_ir_dwc.stdout and "SecretQueryTok" not in p_ir_dwc.stdout, p_ir_dwc.stdout
+
+            # Satisfy late state externally, then resume -> must ONLY verify done-when (window._onceCount stays 1!) and purge doneWhen on completion!
+            assert cc("eval", "active", "document.getElementById('late-box').textContent='LATE_STATE_READY';1").returncode == 0
+            p_res_dw = cc("resume", "cp-dw", "--compact")
+            assert p_res_dw.returncode == 0 and "resume ok" in p_res_dw.stdout and "[done-when ok]" in p_res_dw.stdout, (p_res_dw.returncode, p_res_dw.stdout, p_res_dw.stderr)
+            assert cc("eval", "active", "window._onceCount").stdout.strip() == "1"
+            assert "LATE_STATE_READY" not in Path(os.path.join(state_dir, "checkpoints", "chrome-cp-dw.json")).read_text(encoding="utf-8")
+            p_res_again = cc("resume", "cp-dw")
+            assert p_res_again.returncode == 0 and json.loads(p_res_again.stdout).get("alreadyCompleted") is True, p_res_again.stdout
+            assert cc("eval", "active", "window._onceCount").stdout.strip() == "1"
+
+            # 5. Mid-batch failure + G4 redaction + G5 0600 check + G11 resume --compact preserving read output + C5/G1 tab-switch isolation!
+            p_mid_fail = cc("batch", "active", json.dumps([
+                {"op": "click", "selector": "#once-btn"},
+                {"op": "click", "selector": "#mid-btn"},
+                {"op": "fill", "values": {"ApiToken": "SuperSecret123"}},
+                {"op": "read", "selector": "#all-done", "compact": True},
+            ]), "--done-when", '{"text":"ALL_DONE","timeout":2}', "--checkpoint", "cp-mid")
+            assert p_mid_fail.returncode == 3 and json.loads(p_mid_fail.stdout).get("failedStep") == 1, p_mid_fail.stdout
+            assert cc("eval", "active", "window._onceCount").stdout.strip() == "2"
+
+            cp_file = os.path.join(state_dir, "checkpoints", "chrome-cp-mid.json")
+            assert (stat.S_IMODE(os.stat(cp_file).st_mode) & 0o77) == 0, oct(os.stat(cp_file).st_mode)
+            # G5: insecure 0644 checkpoint file MUST be rejected!
+            os.chmod(cp_file, 0o644)
+            assert cc("inspect-resume", "cp-mid").returncode == 1
+            os.chmod(cp_file, 0o600)
+
+            p_ir_mid = cc("inspect-resume", "cp-mid")
+            assert p_ir_mid.returncode == 0 and "SuperSecret123" not in p_ir_mid.stdout and "ALL_DONE" not in p_ir_mid.stdout, p_ir_mid.stdout
+            ir_mid_j = json.loads(p_ir_mid.stdout)
+            assert ir_mid_j["completedSteps"] == 1 and ir_mid_j["totalSteps"] == 4 and ir_mid_j["nextAction"] == "resume" and len(ir_mid_j["remainingStepOps"]) == 3 and ir_mid_j.get("tabId"), ir_mid_j
+
+            # C5/G1: Open a SECOND foreground tab (shifting 'active' away from /lab!), mount #mid-btn on /lab, then resume --compact -> must STILL hit /lab's exact CDP tabId AND emit read output (G11)!
+            p_tab2 = cc("open", "about:blank")
+            assert p_tab2.returncode == 0
+            assert cc("eval", ir_mid_j["tabId"], "(()=>{const b=document.createElement('button');b.id='mid-btn';b.textContent='Mid Step';b.onclick=()=>{window._midCount++;document.getElementById('mid-out').textContent='MID_OK';};document.getElementById('mid-host').appendChild(b);return 1;})()").returncode == 0
+            p_res_mid = cc("resume", "cp-mid", "--compact")
+            assert p_res_mid.returncode == 0 and "resume ok" in p_res_mid.stdout and "ALL_DONE" in p_res_mid.stdout and "[done-when ok]" in p_res_mid.stdout, (p_res_mid.returncode, p_res_mid.stdout, p_res_mid.stderr)
+            assert cc("eval", ir_mid_j["tabId"], "window._onceCount").stdout.strip() == "2"
+            assert cc("eval", ir_mid_j["tabId"], "window._midCount").stdout.strip() == "1"
+            assert "SuperSecret123" not in Path(cp_file).read_text(encoding="utf-8")
+
+            # C6/G6: UNVERIFIED_ASYNC_CHECK must NOT count the unverified step as completed,
+            # BUT [check ARIA, wait, click #once-btn] + failing done-when MUST record all 3 steps completed so resume NEVER replays #once-btn!
+            p_uv_cp = cc("batch", ir_mid_j["tabId"], json.dumps([
+                {"op": "check", "selector": "#aria-cp-cb"},
+                {"op": "click", "selector": "#once-btn"},
+            ]), "--checkpoint", "cp-uv")
+            assert p_uv_cp.returncode == 3 and json.loads(p_uv_cp.stdout).get("error") == "UNVERIFIED_ASYNC_CHECK", p_uv_cp.stdout
+            ir_uv_j = json.loads(cc("inspect-resume", "cp-uv").stdout)
+            assert ir_uv_j["completedSteps"] == 0 and len(ir_uv_j["remainingStepOps"]) == 2, ir_uv_j
+            assert cc("resume", "cp-uv").returncode == 3
+            assert cc("eval", ir_mid_j["tabId"], "window._onceCount").stdout.strip() == "2"
+
+            p_cw_cp = cc("batch", ir_mid_j["tabId"], json.dumps([
+                {"op": "check", "selector": "#aria-cp-cb"},
+                {"op": "wait", "selector": "#aria-cp-cb", "state": "visible", "timeout": 1},
+                {"op": "click", "selector": "#once-btn"},
+            ]), "--done-when", '{"text":"AFTER_CHECK_WAIT_OK","timeout":0.1}', "--checkpoint", "cp-cw")
+            assert p_cw_cp.returncode == 3, p_cw_cp.stdout
+            assert cc("eval", ir_mid_j["tabId"], "window._onceCount").stdout.strip() == "3"
+            ir_cw_j = json.loads(cc("inspect-resume", "cp-cw").stdout)
+            assert ir_cw_j["completedSteps"] == 3 and ir_cw_j["nextAction"] == "verify-done" and len(ir_cw_j["remainingStepOps"]) == 0, ir_cw_j
+            assert cc("eval", ir_mid_j["tabId"], "document.getElementById('late-box').textContent='AFTER_CHECK_WAIT_OK';1").returncode == 0
+            assert cc("resume", "cp-cw").returncode == 0
+            assert cc("eval", ir_mid_j["tabId"], "window._onceCount").stdout.strip() == "3"
+
+            # G4: Full URL with secret query/fragment passed as batch TARGET must be stripped from disk AND inspect-resume!
+            p_url_tgt = cc("batch", f"http://127.0.0.1:{hport}/lab?token=SecretQueryTok#SecretFrag", json.dumps([
+                {"op": "read", "selector": "h1", "compact": True},
+            ]), "--checkpoint", "cp-urltgt")
+            assert p_url_tgt.returncode == 0, p_url_tgt.stdout
+            cp_urltgt_disk = Path(os.path.join(state_dir, "checkpoints", "chrome-cp-urltgt.json")).read_text(encoding="utf-8")
+            assert "SecretQueryTok" not in cp_urltgt_disk and "SecretFrag" not in cp_urltgt_disk, cp_urltgt_disk
+            p_ir_ut = cc("inspect-resume", "cp-urltgt")
+            p_ir_utc = cc("inspect-resume", "cp-urltgt", "--compact")
+            assert "SecretQueryTok" not in p_ir_ut.stdout and "SecretQueryTok" not in p_ir_utc.stdout, (p_ir_ut.stdout, p_ir_utc.stdout)
+
+            # C7/G10: --wait-until persisted in checkpoint and re-checked on resume!
+            p_wu_cp = cc("batch", ir_mid_j["tabId"], json.dumps([
+                {"op": "click", "selector": "#once-btn"},
+            ]), "--wait-until", "WAIT_UNTIL_FUTURE", "--timeout", "0.3", "--checkpoint", "cp-wu")
+            assert p_wu_cp.returncode == 3, p_wu_cp.stdout
+            ir_wu_j = json.loads(cc("inspect-resume", "cp-wu").stdout)
+            assert ir_wu_j["completedSteps"] == 1 and ir_wu_j["nextAction"] == "verify-done" and ir_wu_j.get("hasWaitUntil") is True and "WAIT_UNTIL_FUTURE" not in json.dumps(ir_wu_j), ir_wu_j
+            assert cc("resume", "cp-wu", "--timeout", "0.2").returncode == 3
+            assert cc("eval", ir_mid_j["tabId"], "window._onceCount").stdout.strip() == "4"
+            assert cc("eval", ir_mid_j["tabId"], "document.getElementById('late-box').textContent='WAIT_UNTIL_FUTURE';1").returncode == 0
+            assert cc("resume", "cp-wu", "--timeout", "2").returncode == 0
+            assert cc("eval", ir_mid_j["tabId"], "window._onceCount").stdout.strip() == "4"
+
+            # C8 + C16: interrupted 'running' AND 'indeterminate' checkpoints both refuse blind resume!
+            for cp_st, exp_err, cp_nm in (("running", "CHECKPOINT_INTERRUPTED", "cp-run"), ("indeterminate", "CHECKPOINT_INDETERMINATE", "cp-ind")):
+                st_cp_path = os.path.join(state_dir, "checkpoints", f"chrome-{cp_nm}.json")
+                Path(st_cp_path).write_text(json.dumps({
+                    "version": 1, "tool": "chrome-ctl", "checkpointId": cp_nm, "status": cp_st,
+                    "target": ir_mid_j["tabId"], "tabId": ir_mid_j["tabId"], "totalSteps": 1, "completedSteps": 0,
+                    "nextAction": "inspect", "completedReceipt": [], "remainingSteps": [{"op": "click", "selector": "#once-btn"}],
+                }), encoding="utf-8")
+                os.chmod(st_cp_path, 0o600)
+                p_ref = cc("resume", cp_nm)
+                assert p_ref.returncode == 3 and json.loads(p_ref.stdout).get("error") == exp_err, (cp_st, p_ref.stdout)
+
+            # C20/G6: Single-step ARIA check with ok:true saves consistent completedSteps=1/1 (not 0/1)!
+            p_c20 = cc("batch", ir_mid_j["tabId"], json.dumps([
+                {"op": "check", "selector": "#aria-cp-cb"},
+            ]), "--checkpoint", "cp-c20")
+            assert p_c20.returncode == 0, p_c20.stdout
+            ir_c20 = json.loads(cc("inspect-resume", "cp-c20").stdout)
+            assert ir_c20["status"] == "completed" and ir_c20["completedSteps"] == 1 and ir_c20["totalSteps"] == 1, ir_c20
+
+            # C19/G23: Missing selector in click-xy before any mouse input stays status='failed' and resumes cleanly once mounted!
+            p_c19_fail = cc("batch", ir_mid_j["tabId"], json.dumps([
+                {"op": "click-xy", "selector": "#late-xy-btn", "x": 5, "y": 5},
+            ]), "--checkpoint", "cp-c19")
+            assert p_c19_fail.returncode == 3, p_c19_fail.stdout
+            ir_c19 = json.loads(cc("inspect-resume", "cp-c19").stdout)
+            assert ir_c19["status"] == "failed" and ir_c19["nextAction"] == "resume", ir_c19
+            assert cc("eval", ir_mid_j["tabId"], "(()=>{const b=document.createElement('button');b.id='late-xy-btn';b.textContent='LateXY';b.onclick=()=>{window._lateXy=1;};document.getElementById('mid-host').appendChild(b);return 1;})()").returncode == 0
+            p_c19_ok = cc("resume", "cp-c19")
+            assert p_c19_ok.returncode == 0 and cc("eval", ir_mid_j["tabId"], "window._lateXy").stdout.strip() == "1", p_c19_ok.stdout
+
+            # G4: Navigation error containing a URL with secret query/fragment is scrubbed in saved error and inspect-resume (JSON + compact)!
+            p_nav_err = cc("batch", ir_mid_j["tabId"], json.dumps([
+                {"op": "navigate", "url": "http://127.0.0.1:1/bad?secret=NavSecretTok99#NavFrag99"},
+            ]), "--timeout", "3", "--checkpoint", "cp-naverr")
+            assert p_nav_err.returncode != 0, p_nav_err.stdout
+            nav_disk_j = json.loads(Path(os.path.join(state_dir, "checkpoints", "chrome-cp-naverr.json")).read_text(encoding="utf-8"))
+            assert "NavSecretTok99" not in nav_disk_j.get("error", "") and "NavFrag99" not in nav_disk_j.get("error", ""), nav_disk_j
+            p_ir_ne = cc("inspect-resume", "cp-naverr")
+            p_ir_nec = cc("inspect-resume", "cp-naverr", "--compact")
+            assert "NavSecretTok99" not in p_ir_ne.stdout and "NavSecretTok99" not in p_ir_nec.stdout and "NavFrag99" not in p_ir_ne.stdout, (p_ir_ne.stdout, p_ir_nec.stdout)
+            assert cc("navigate", ir_mid_j["tabId"], f"http://127.0.0.1:{hport}/lab", "--wait").returncode == 0
+
+            # G1: Closed saved tabId must NOT fall back to another tab with the same URL/title, and leaves checkpoint resumable!
+            g1_cp_path = os.path.join(state_dir, "checkpoints", "chrome-cp-closedtab.json")
+            Path(g1_cp_path).write_text(json.dumps({
+                "version": 1, "tool": "chrome-ctl", "checkpointId": "cp-closedtab", "status": "failed",
+                "target": "/lab", "tabId": "DEAD_CLOSED_TAB_ID_000", "totalSteps": 1, "completedSteps": 0,
+                "nextAction": "resume", "completedReceipt": [], "remainingSteps": [{"op": "click", "selector": "#once-btn"}],
+            }), encoding="utf-8")
+            os.chmod(g1_cp_path, 0o600)
+            p_g1_res = cc("resume", "cp-closedtab")
+            assert p_g1_res.returncode != 0 and "no longer open" in (p_g1_res.stdout + p_g1_res.stderr), (p_g1_res.returncode, p_g1_res.stdout, p_g1_res.stderr)
+            assert json.loads(cc("inspect-resume", "cp-closedtab").stdout)["status"] == "failed"
+
+            # 6. SUBMIT_GUARD enforced on resume (never persisted!)
+            p_blk_cp = cc("batch", ir_mid_j["tabId"], json.dumps([
+                {"op": "click", "selector": "#buy-btn", "allowSubmit": True},
+            ]), "--checkpoint", "cp-guard")
+            assert p_blk_cp.returncode == 3 and "SUBMIT_GUARD" in p_blk_cp.stdout, p_blk_cp.stdout
+            p_res_blk = cc("resume", "cp-guard")
+            assert p_res_blk.returncode == 3 and "SUBMIT_GUARD" in p_res_blk.stdout, p_res_blk.stdout
+            assert cc("eval", ir_mid_j["tabId"], "window._buyHits").stdout.strip() == "0"
+            p_res_allow = cc("resume", "cp-guard", "--allow-submit")
+            assert p_res_allow.returncode == 0 and json.loads(p_res_allow.stdout)["ok"] is True, p_res_allow.stdout
+            assert cc("eval", ir_mid_j["tabId"], "window._buyHits").stdout.strip() == "1"
+
+            # 7. mac-ax-ctl validation (C2/G2 invalid title regex, G5 0644 rejection, C8 running refusal, G4 redaction)
+            ax_env = dict(env_base, MAC_AX_CTL_NO_DAEMON="1")
+            assert run([AX_BIN, "batch", "NoApp", "[]", "--done-when", '{"badKey":1}'], env=ax_env, timeout=10)[0].returncode == 1
+            assert run([AX_BIN, "batch", "NoApp", "[]", "--done-when", '{"title":"["}'], env=ax_env, timeout=10)[0].returncode == 1
+            assert run([AX_BIN, "batch", "NoApp", "[]", "--checkpoint", "../evil"], env=ax_env, timeout=10)[0].returncode == 1
+            assert run([AX_BIN, "inspect-resume", "missing-ax-cp"], env=ax_env, timeout=10)[0].returncode == 2
+            ax_cp_path = os.path.join(state_dir, "checkpoints", "ax-synth-cp.json")
+            Path(ax_cp_path).write_text(json.dumps({
+                "version": 1, "tool": "mac-ax-ctl", "checkpointId": "synth-cp", "status": "failed",
+                "app": "FixtureApp", "totalSteps": 2, "completedSteps": 1, "failedStep": 1,
+                "error": "No control matched in step 1", "nextAction": "resume",
+                "doneWhen": {"id": "out", "value": "SecretDoneVal"},
+                "completedReceipt": [{"step": 0, "op": "click", "ok": True}],
+                "remainingSteps": [{"op": "set", "id": "tok", "value": "AxSecret999"}],
+            }), encoding="utf-8")
+            os.chmod(ax_cp_path, 0o644)
+            assert run([AX_BIN, "inspect-resume", "synth-cp"], env=ax_env, timeout=10)[0].returncode == 1
+            os.chmod(ax_cp_path, 0o600)
+            p_ax_ir = run([AX_BIN, "inspect-resume", "synth-cp"], env=ax_env, timeout=10)[0]
+            assert p_ax_ir.returncode == 0 and "AxSecret999" not in p_ax_ir.stdout and "SecretDoneVal" not in p_ax_ir.stdout and json.loads(p_ax_ir.stdout)["nextAction"] == "resume", p_ax_ir.stdout
+            ax_ind_path = os.path.join(state_dir, "checkpoints", "ax-ind-cp.json")
+            Path(ax_ind_path).write_text(json.dumps({
+                "version": 1, "tool": "mac-ax-ctl", "checkpointId": "ind-cp", "status": "indeterminate",
+                "app": "FixtureApp", "totalSteps": 2, "completedSteps": 1, "nextAction": "inspect",
+                "completedReceipt": [], "remainingSteps": [{"op": "click", "id": "ok"}],
+            }), encoding="utf-8")
+            os.chmod(ax_ind_path, 0o600)
+            p_ax_ind = run([AX_BIN, "resume", "ind-cp"], env=ax_env, timeout=10)[0]
+            assert p_ax_ind.returncode == 3 and json.loads(p_ax_ind.stdout).get("error") == "CHECKPOINT_INDETERMINATE", p_ax_ind.stdout
+            ax_done_path = os.path.join(state_dir, "checkpoints", "ax-done-cp.json")
+            Path(ax_done_path).write_text(json.dumps({
+                "version": 1, "tool": "mac-ax-ctl", "checkpointId": "done-cp", "status": "completed",
+                "app": "FixtureApp", "totalSteps": 2, "completedSteps": 2, "nextAction": "completed",
+                "completedReceipt": [], "remainingSteps": [],
+            }), encoding="utf-8")
+            os.chmod(ax_done_path, 0o600)
+            p_ax_done = run([AX_BIN, "resume", "done-cp"], env=ax_env, timeout=10)[0]
+            assert p_ax_done.returncode == 0 and json.loads(p_ax_done.stdout).get("alreadyCompleted") is True, p_ax_done.stdout
+        finally:
+            ch.terminate()
+            try: ch.wait(timeout=5)
+            except subprocess.TimeoutExpired: ch.kill()
+            srv.shutdown()
+            srv.server_close()
+
+    return f"v0.1.12 mac-use-mcp ({mcp_toks} tok, NDJSON+JSON-RPC-strict+fuzz+timeout+guard) + chrome/ax done-when & resumable checkpoints ok"
+
+
 if __name__ == "__main__":
     print(f"Testing AX_BIN={AX_BIN}")
     print(f"Testing SAFARI_BIN={SAFARI_BIN}")
@@ -9434,6 +9905,7 @@ if __name__ == "__main__":
     test("v0.1.9 SPA/batch/scoping/press/dblclick/pipe-pool", test_v019_spa_batch_scoping_and_guards, ci=True)
     test("v0.1.9 mac-ax-ctl batch & click --inspect --compact --diff", test_v019_ax_batch_and_click_diff)
     test("v0.1.11 floor upgrades & silent SPA bug fixes", test_v0111_floor_upgrades_and_silent_bug_fixes, ci=True)
+    test("v0.1.12 mac-use-mcp + done-when + resumable checkpoints", test_v0112_mcp_done_when_and_resumable_checkpoints, ci=True)
     test("harness-retro regressions (flags/fill-css/js/wait/TSV-parity/H1-py)", test_harness_retro_regressions)
 
     test("native CLIs + custom SHARE_DIR isolated install", test_standalone_native_clis_and_custom_install)

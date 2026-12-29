@@ -36,7 +36,7 @@ jobs:
           CI: "1"
         run: python3 tests/test_all.py --ci
 
-      - name: ASan and UBSan chrome-ctl suite
+      - name: ASan and UBSan chrome-ctl + mac-use-mcp suite
         env:
           CI: "1"
         run: |
@@ -45,7 +45,10 @@ jobs:
             -DDEFAULT_SHARE_DIR="\"$PWD/src\"" \
             -DMAC_USE_VERSION="\"$MAC_USE_VERSION\"" \
             src/chrome-ctl.c -o build/chrome-ctl-asan
-          CHROME_CTL_BIN="$PWD/build/chrome-ctl-asan" python3 tests/test_all.py \
+          clang -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+            -DMAC_USE_VERSION="\"$MAC_USE_VERSION\"" \
+            src/mac-use-mcp.c -o build/mac-use-mcp-asan
+          CHROME_CTL_BIN="$PWD/build/chrome-ctl-asan" MAC_USE_MCP_BIN="$PWD/build/mac-use-mcp-asan" python3 tests/test_all.py \
             test_chrome_hostile_replies \
             test_chrome_pipe_push_cache_and_pool \
             test_chrome_settle_modes_and_wait_until \
@@ -53,4 +56,5 @@ jobs:
             test_messy_realworld_sites_and_compact_tokens \
             test_v017_visual_healing_and_reliability \
             test_v019_spa_batch_scoping_and_guards \
-            test_v0111_floor_upgrades_and_silent_bug_fixes
+            test_v0111_floor_upgrades_and_silent_bug_fixes \
+            test_v0112_mcp_done_when_and_resumable_checkpoints

@@ -19,6 +19,7 @@ CORE_BINS = [
     "clip-ctl",
     "mac-files-ctl",
     "mac-notify",
+    "mac-use-mcp",
 ]
 CORE_DAEMONS = ["safari-ctld", "mac-ax-ctld"]
 CORE_SHARE_FILES = [

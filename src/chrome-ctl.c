@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -2483,7 +2484,7 @@ static void buildTaskReadExpr(const J *task, Buf *readJs, bool forceCompact) {
 
 static J *openUrlEx(const Client *cl, const char *url, bool wait, bool fast, const Buf *snapCall, bool snapIsRead, SettleMode settleMode, const char *waitUntil, double deadline);
 static J *navigateOnConn(Conn *c, const J *tab, const char *url, bool wait, bool fast, const Buf *snapCall, bool snapIsRead, SettleMode settleMode, const char *waitUntil, double defaultTimeout, double deadline, bool *connOkOut);
-static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J *steps, bool allowSubmit, const Buf *snapJs, SettleMode settleMode, const char *waitUntil, double dl, double timeoutSec, bool explicitTimeout, bool *connOkOut, bool *waitDesyncOut);
+static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J *steps, bool allowSubmit, const Buf *snapJs, SettleMode settleMode, const char *waitUntil, const J *doneWhen, int stepOffset, double dl, double timeoutSec, bool explicitTimeout, bool *connOkOut, bool *waitDesyncOut);
 static bool waitLoaded(Conn *c, const char *url, const char *navTok, double deadline);
 static bool checkNavigateError(J *navRes, const char *url);
 
@@ -2609,7 +2610,7 @@ static J *execParallelTaskOnConn(const ParallelJob *job, int idx, const J *task,
             if (wantSnap) buildTaskSnapExpr(task, &snapJs, false, job->compact);
             bool bConnOk = true, bWaitDesync = false;
             res = execBatchOnConn(c, tab, job->timeout, steps, stepAllow, wantSnap ? &snapJs : NULL,
-                                  effSettle, taskWaitUntil, job->deadline, job->timeout, true, &bConnOk, &bWaitDesync);
+                                  effSettle, taskWaitUntil, NULL, 0, job->deadline, job->timeout, true, &bConnOk, &bWaitDesync);
             free(snapJs.p);
             if (connOkOut && (!bConnOk || bWaitDesync)) *connOkOut = false;
             if (res && tab) withTab(res, tab);
@@ -3379,7 +3380,9 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     static const char *const fClick[] = {"--css", "--selector", "--scope", "--text", "--strict", "--heal", "--double", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fSelect[] = {"--css", "--selector", "--scope", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fFill[] = {"--click", "--press", "--set", "--css", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
-    static const char *const fBatch[] = {"--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
+    static const char *const fBatch[] = {"--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", "--done-when", "--checkpoint", NULL};
+    static const char *const fInspectResume[] = {"--compact", NULL};
+    static const char *const fResume[] = {"--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", "--done-when", NULL};
     static const char *const fPress[] = {"--allow-submit", "--meta", "--ctrl", "--alt", "--shift", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fScroll[] = {"--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fOpen[] = {"--wait", "--fast", "--snapshot", "--read", "--meta", "--compact", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--selector", "--scope", "--rows", "--limit", "--main", "--find", "--grep", "--context", "--links", "--forms", "--buttons", "--settle", "--wait-until", "--timeout", NULL};
@@ -3406,6 +3409,8 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     else if (!strcmp(cmd, "select") || !strcmp(cmd, "check") || !strcmp(cmd, "uncheck")) allowed = fSelect;
     else if (!strcmp(cmd, "fill")) allowed = fFill;
     else if (!strcmp(cmd, "batch")) allowed = fBatch;
+    else if (!strcmp(cmd, "inspect-resume")) allowed = fInspectResume;
+    else if (!strcmp(cmd, "resume")) allowed = fResume;
     else if (!strcmp(cmd, "press")) allowed = fPress;
     else if (!strcmp(cmd, "open")) allowed = fOpen;
     else if (!strcmp(cmd, "navigate") || !strcmp(cmd, "goto")) allowed = fNav;
@@ -3466,7 +3471,7 @@ static void printUsage(void) {
         "          snapshot [--selector CSS] [--main] [--query STR] [--compact] [--diff], snapshot-all [--compact],\n"
         "          click [--double] [--heal] [--snapshot], select <t> <q> <opt> [--snapshot], check/uncheck <t> <q> [--snapshot],\n"
         "          fill [<json>|--set K=V] [--press KEY] [--click Q] [--snapshot],\n"
-        "          press [--meta|--ctrl|--alt|--shift] [--snapshot], scroll [--snapshot], batch [--compact] [--snapshot], parallel [--compact], eval, wait,\n"
+        "          press [--meta|--ctrl|--alt|--shift] [--snapshot], scroll [--snapshot], batch [--done-when JSON] [--checkpoint ID] [--compact] [--snapshot], inspect-resume <id>, resume <id>, parallel [--compact], eval, wait,\n"
         "          screenshot [--selector CSS] [--full-page], click-xy, drag-xy (activates hidden tabs), obstacles, dismiss [--allow-submit],\n"
         "          open [--wait] [--fast] [--snapshot|--read [--main] [--rows CSS] [--find STR] [--meta] [--compact]],\n"
         "          navigate [--wait] [--fast] [--snapshot|--read [--main] [--rows CSS] [--find STR] [--meta] [--compact]], close\n"
@@ -3477,11 +3482,11 @@ static void printUsage(void) {
 
 static void printBatchHelp(void) {
     const char *u =
-        "Usage: chrome-ctl batch <target> <json-array|-> [--allow-submit] [--compact] [--snapshot [--interactive] [--compact] [--diff]] [--wait-until STR] [--timeout SEC]\n"
+        "Usage: chrome-ctl batch <target> <json-array|-> [--done-when JSON] [--checkpoint ID] [--allow-submit] [--compact] [--snapshot [--interactive] [--compact] [--diff]] [--wait-until STR] [--timeout SEC]\n"
         "Step ops: click, dblclick, check, uncheck, fill (inline click/press/modifiers), select, press, scroll, read (selector/rows/main/find/compact), snapshot, wait, sleep, navigate, click-xy, drag-xy, screenshot\n"
-        "Example:  chrome-ctl batch active '[{\"op\":\"fill\",\"values\":{\"@e1\":\"Buy milk\"},\"press\":\"Enter\"},{\"op\":\"wait\",\"text\":\"Buy milk\"}]' --snapshot --interactive --compact --diff\n"
         "Wait op:  {\"op\":\"wait\",\"text\":\"Saved\"|\"selector\":\"#ok\",\"state\":\"visible|enabled|gone|present\",\"timeout\":5}\n"
-        "Drag op:  {\"op\":\"drag-xy\",\"x1\":350,\"y1\":250,\"x2\":600,\"y2\":420,\"steps\":10}\n"
+        "Done-when: --done-when '{\"text\":\"Saved\",\"absent\":\"Loading\",\"selector\":\"#ok\",\"url\":\"/done\",\"timeout\":5}'\n"
+        "Resume:   --checkpoint <id>, then chrome-ctl inspect-resume <id> [--compact] or chrome-ctl resume <id> [--allow-submit] [--compact] [--snapshot]\n"
         "Submits require BOTH --allow-submit on CLI and \"allowSubmit\":true on the step.\n";
     outWrite(u, strlen(u));
 }
@@ -3489,6 +3494,8 @@ static void printBatchHelp(void) {
 static void printSubcmdHelp(const char *cmd) {
     const char *u = NULL;
     if (!strcmp(cmd, "batch")) { printBatchHelp(); return; }
+    else if (!strcmp(cmd, "inspect-resume")) u = "Usage: chrome-ctl inspect-resume <checkpoint-id> [--compact]\nInspects saved batch progress without sending browser input.\n";
+    else if (!strcmp(cmd, "resume")) u = "Usage: chrome-ctl resume <checkpoint-id> [--allow-submit] [--done-when JSON] [--compact] [--snapshot [--interactive] [--compact] [--diff]] [--timeout SEC]\nResumes only uncompleted steps (or re-checks done-when) from a saved checkpoint.\n";
     else if (!strcmp(cmd, "drag-xy")) u = "Usage: chrome-ctl drag-xy <target> <x1> <y1> <x2> <y2> [--selector CSS] [--steps 10] [--allow-submit] [--timeout SEC]\n";
     else if (!strcmp(cmd, "click-xy")) u = "Usage: chrome-ctl click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--allow-submit] [--timeout SEC]\n";
     else if (!strcmp(cmd, "screenshot")) u = "Usage: chrome-ctl screenshot <target> <out.png> [--selector CSS] [--full-page] [--timeout SEC]\n";
@@ -3566,6 +3573,11 @@ static void appendActionWarnings(Buf *pfx, const J *out, bool includeUnverified)
         receiptHasUnverified(jGet(out, "receipt")))) {
         if (pfx->n > 0) bufStr(pfx, " ");
         bufStr(pfx, "[unverified-async-check]");
+    }
+    J *dw = jGet(out, "doneWhen");
+    if (dw && dw->type == J_OBJ && jTruthy(jGet(dw, "passed"))) {
+        if (pfx->n > 0) bufStr(pfx, " ");
+        bufStr(pfx, "[done-when ok]");
     }
     J *dlg = jGet(out, "dialogDismissed");
     if (dlg && dlg->type == J_OBJ) {
@@ -3876,8 +3888,510 @@ static bool batchHasMidReadAfterMut(const J *steps) {
     return false;
 }
 
+static bool validateCheckpointId(const char *id) {
+    if (!id || !*id) { setErr("checkpoint id must be non-empty"); return false; }
+    size_t n = strlen(id);
+    if (n > 64 || !strcmp(id, ".") || !strcmp(id, "..")) {
+        setErr("invalid checkpoint id \"%s\" (use 1-64 chars from [A-Za-z0-9._-])", id);
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)id[i];
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) {
+            setErr("invalid checkpoint id \"%s\" (use 1-64 chars from [A-Za-z0-9._-])", id);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool parseDoneWhenSpec(const char *raw, J **outSpec) {
+    *outSpec = NULL;
+    if (!raw || !*raw) { setErr("--done-when requires a JSON object"); return false; }
+    J *spec = jParse(raw, strlen(raw));
+    if (!spec || spec->type != J_OBJ) { setErr("--done-when must be a JSON object"); return false; }
+    if (jContainsNulStr(spec)) { setErr("--done-when must not contain embedded NUL bytes"); return false; }
+    static const char *const allowed[] = {"text", "absent", "selector", "url", "state", "timeout", NULL};
+    bool hasCond = false;
+    for (J *c = spec->first; c; c = c->next) {
+        if (!c->key || !strInList(c->key, allowed)) {
+            setErr("--done-when has unsupported key \"%s\"", c->key ? c->key : "");
+            return false;
+        }
+        if (!strcmp(c->key, "text") || !strcmp(c->key, "absent") || !strcmp(c->key, "selector") || !strcmp(c->key, "url")) {
+            if (c->type != J_STR || c->n == 0) {
+                setErr("--done-when '%s' must be a non-empty string", c->key);
+                return false;
+            }
+            hasCond = true;
+        } else if (!strcmp(c->key, "state")) {
+            if (c->type != J_STR || (strcmp(c->s, "visible") && strcmp(c->s, "enabled") && strcmp(c->s, "gone") && strcmp(c->s, "hidden") && strcmp(c->s, "present"))) {
+                setErr("--done-when 'state' must be visible|enabled|gone|hidden|present");
+                return false;
+            }
+        } else if (!strcmp(c->key, "timeout")) {
+            char *end = NULL;
+            double d = (c->type == J_NUM && c->s) ? strtod(c->s, &end) : -1.0;
+            if (c->type != J_NUM || !end || *end != '\0' || !isfinite(d) || d < 0.0 || d > 60.0) {
+                setErr("--done-when 'timeout' must be a number between 0 and 60");
+                return false;
+            }
+        }
+    }
+    if (jGet(spec, "state") && !jGet(spec, "selector")) {
+        setErr("--done-when 'state' requires 'selector'");
+        return false;
+    }
+    if (!hasCond) {
+        setErr("--done-when requires at least one of 'text', 'absent', 'selector', or 'url'");
+        return false;
+    }
+    *outSpec = spec;
+    return true;
+}
+
+static bool ensureDir0700(const char *path, bool createDir) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (!createDir) { setErr("checkpoint dir does not exist: %s", path); return false; }
+        if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+            setErr("cannot create checkpoint dir %s: %s", path, strerror(errno));
+            return false;
+        }
+    }
+    int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd < 0) { setErr("checkpoint path is not a safe directory: %s", path); return false; }
+    struct stat fst;
+    if (fstat(dfd, &fst) != 0 || !S_ISDIR(fst.st_mode) || fst.st_uid != getuid()) {
+        close(dfd);
+        setErr("checkpoint dir not owned by current user: %s", path);
+        return false;
+    }
+    if ((fst.st_mode & 077) != 0) {
+        if (createDir) {
+            if (fchmod(dfd, 0700) != 0) {
+                close(dfd);
+                setErr("cannot tighten checkpoint dir mode to 0700: %s", path);
+                return false;
+            }
+        } else {
+            close(dfd);
+            setErr("refusing insecure checkpoint dir permissions (expected 0700): %s", path);
+            return false;
+        }
+    }
+    close(dfd);
+    return true;
+}
+
+static void sanitizeCheckpointUrl(const char *url, char *out, size_t outSz) {
+    if (!out || outSz == 0) return;
+    out[0] = '\0';
+    if (!url || !*url) return;
+    const char *q = strpbrk(url, "?#");
+    size_t n = q ? (size_t)(q - url) : strlen(url);
+    // Strip userinfo (scheme://user:pass@host -> scheme://host)
+    const char *schemeEnd = strstr(url, "://");
+    if (schemeEnd && (size_t)(schemeEnd - url) < n) {
+        const char *authStart = schemeEnd + 3;
+        const char *pathStart = memchr(authStart, '/', n - (size_t)(authStart - url));
+        const char *authEnd = pathStart ? pathStart : (url + n);
+        const char *at = memchr(authStart, '@', (size_t)(authEnd - authStart));
+        if (at) {
+            size_t pfxLen = (size_t)(authStart - url);
+            size_t restLen = (size_t)((url + n) - (at + 1));
+            if (pfxLen + restLen >= outSz) restLen = (pfxLen < outSz - 1) ? (outSz - 1 - pfxLen) : 0;
+            if (pfxLen < outSz - 1) {
+                memcpy(out, url, pfxLen);
+                if (restLen) memcpy(out + pfxLen, at + 1, restLen);
+                out[pfxLen + restLen] = '\0';
+            }
+            return;
+        }
+    }
+    if (n >= outSz) n = outSz - 1;
+    memcpy(out, url, n);
+    out[n] = '\0';
+}
+
+static bool resolveCheckpointPath(const char *id, bool createDir, char *outPath, size_t outSz) {
+    if (!validateCheckpointId(id)) return false;
+    char base[PATH_MAX];
+    const char *stateDir = getenv("MAC_USE_STATE_DIR");
+    if (stateDir && *stateDir) {
+        if (snprintf(base, sizeof(base), "%s", stateDir) >= (int)sizeof(base)) { setErr("checkpoint path too long"); return false; }
+        if (!ensureDir0700(base, createDir)) return false;
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !*home) { setErr("HOME not set for checkpoint storage"); return false; }
+        char cacheDir[PATH_MAX];
+        if (snprintf(cacheDir, sizeof(cacheDir), "%s/.cache", home) >= (int)sizeof(cacheDir)) { setErr("checkpoint path too long"); return false; }
+        if (createDir) (void)mkdir(cacheDir, 0700);
+        if (snprintf(base, sizeof(base), "%s/.cache/mac-use", home) >= (int)sizeof(base)) { setErr("checkpoint path too long"); return false; }
+        if (!ensureDir0700(base, createDir)) return false;
+    }
+    char cpDir[PATH_MAX];
+    if (snprintf(cpDir, sizeof(cpDir), "%s/checkpoints", base) >= (int)sizeof(cpDir)) { setErr("checkpoint path too long"); return false; }
+    if (!ensureDir0700(cpDir, createDir)) return false;
+    if (snprintf(outPath, outSz, "%s/chrome-%s.json", cpDir, id) >= (int)outSz) { setErr("checkpoint path too long"); return false; }
+    return true;
+}
+
+static bool writeFileAtomic0600(const char *destPath, const char *data, size_t len) {
+    char tmpPath[PATH_MAX];
+    if (snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.XXXXXX", destPath) >= (int)sizeof(tmpPath)) {
+        setErr("checkpoint temp path too long");
+        return false;
+    }
+    int fd = mkstemp(tmpPath);
+    if (fd < 0) { setErr("mkstemp failed for checkpoint: %s", strerror(errno)); return false; }
+    (void)fchmod(fd, 0600);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w > 0) off += (size_t)w;
+        else if (w < 0 && errno == EINTR) continue;
+        else { close(fd); unlink(tmpPath); setErr("checkpoint write failed: %s", strerror(errno)); return false; }
+    }
+    if (close(fd) != 0) { unlink(tmpPath); setErr("checkpoint close failed"); return false; }
+    if (rename(tmpPath, destPath) != 0) { unlink(tmpPath); setErr("checkpoint rename failed: %s", strerror(errno)); return false; }
+    return true;
+}
+
+static J *loadCheckpointFile(const char *id, int *failCodeOut) {
+    *failCodeOut = 2;
+    if (!validateCheckpointId(id)) { *failCodeOut = 1; return NULL; }
+    char path[PATH_MAX];
+    if (!resolveCheckpointPath(id, false, path, sizeof(path))) {
+        if (gErr && strstr(gErr, "does not exist")) {
+            setErr("CHECKPOINT_NOT_FOUND: %s", id);
+            *failCodeOut = 2;
+        } else {
+            *failCodeOut = 1;
+        }
+        return NULL;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ENOENT) { setErr("CHECKPOINT_NOT_FOUND: %s", id); *failCodeOut = 2; }
+        else { setErr("cannot open checkpoint %s: %s", id, strerror(errno)); *failCodeOut = 1; }
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        close(fd);
+        setErr("refusing non-regular or foreign-owned checkpoint: %s", id);
+        *failCodeOut = 1;
+        return NULL;
+    }
+    if ((st.st_mode & 077) != 0) {
+        close(fd);
+        setErr("refusing insecure checkpoint file permissions (expected 0600): %s", id);
+        *failCodeOut = 1;
+        return NULL;
+    }
+    if (st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
+        close(fd);
+        setErr("invalid checkpoint file size: %s", id);
+        *failCodeOut = 1;
+        return NULL;
+    }
+    size_t cap = (size_t)st.st_size;
+    char *buf = (char *)malloc(cap + 1);
+    if (!buf) { close(fd); setErr("oom reading checkpoint"); *failCodeOut = 2; return NULL; }
+    size_t got = 0;
+    while (got < cap) {
+        ssize_t r = read(fd, buf + got, cap - got);
+        if (r > 0) got += (size_t)r;
+        else if (r == 0) break;
+        else if (errno == EINTR) continue;
+        else { free(buf); close(fd); setErr("read error on checkpoint %s", id); *failCodeOut = 2; return NULL; }
+    }
+    close(fd);
+    buf[got] = '\0';
+    J *doc = jParse(buf, got);
+    free(buf);
+    if (!doc || doc->type != J_OBJ) {
+        setErr("corrupt checkpoint JSON: %s", id);
+        *failCodeOut = 1;
+        return NULL;
+    }
+    return doc;
+}
+
+static void sanitizeCheckpointTarget(const char *target, char *out, size_t outSz) {
+    if (!out || outSz == 0) return;
+    out[0] = '\0';
+    if (!target || !*target) { snprintf(out, outSz, "active"); return; }
+    // G4: If target looks like a URL or contains query/fragment/userinfo, strip secrets via sanitizeCheckpointUrl.
+    if (strstr(target, "://") || strchr(target, '?') || strchr(target, '#') || strchr(target, '@')) {
+        sanitizeCheckpointUrl(target, out, outSz);
+        if (!out[0]) snprintf(out, outSz, "active");
+        return;
+    }
+    snprintf(out, outSz, "%s", target);
+}
+
+// G20: Non-blocking per-checkpoint advisory lock covering load + running transition.
+// Returns fd >= 0 on success, -2 if already locked by another run, -1 on I/O error.
+static int lockChromeCheckpoint(const char *id) {
+    char path[PATH_MAX];
+    if (!resolveCheckpointPath(id, true, path, sizeof(path))) return -1;
+    char lpath[PATH_MAX];
+    int n = snprintf(lpath, sizeof(lpath), "%s.lock", path);
+    if (n <= 0 || (size_t)n >= sizeof(lpath)) { setErr("checkpoint lock path too long"); return -1; }
+    int fd = open(lpath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) { setErr("cannot open checkpoint lock '%s': %s", lpath, strerror(errno)); return -1; }
+    (void)fchmod(fd, 0600);
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int e = errno;
+        close(fd);
+        if (e == EWOULDBLOCK || e == EAGAIN) return -2;
+        setErr("cannot lock checkpoint '%s': %s", id, strerror(e));
+        return -1;
+    }
+    return fd;
+}
+
+static void unlockChromeCheckpoint(int fd) {
+    if (fd >= 0) {
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+
+static void sanitizeCheckpointError(const char *err, char *out, size_t outSz) {
+    if (!out || outSz == 0) return;
+    out[0] = '\0';
+    if (!err || !*err) return;
+    if (!strncmp(err, "wait-until timed out", 20)) {
+        snprintf(out, outSz, "wait-until timed out");
+        return;
+    }
+    // G4: Scrub query/fragment/userinfo from any embedded URL in error text (e.g. navigation errors).
+    size_t di = 0;
+    const char *p = err;
+    while (*p && di + 1 < outSz) {
+        const char *u = NULL;
+        const char *h1 = strstr(p, "https://");
+        const char *h2 = strstr(p, "http://");
+        const char *h3 = strstr(p, "file://");
+        if (h1 && (!u || h1 < u)) u = h1;
+        if (h2 && (!u || h2 < u)) u = h2;
+        if (h3 && (!u || h3 < u)) u = h3;
+        if (!u) {
+            size_t rem = strlen(p);
+            if (rem > outSz - 1 - di) rem = outSz - 1 - di;
+            memcpy(out + di, p, rem);
+            di += rem;
+            break;
+        }
+        size_t pre = (size_t)(u - p);
+        if (pre > outSz - 1 - di) pre = outSz - 1 - di;
+        memcpy(out + di, p, pre);
+        di += pre;
+        const char *ue = u;
+        while (*ue && !isspace((unsigned char)*ue) && *ue != '"' && *ue != '\'' && *ue != ')' && *ue != ']') ue++;
+        size_t ulen = (size_t)(ue - u);
+        char rawU[1024], cleanU[1024];
+        if (ulen >= sizeof(rawU)) ulen = sizeof(rawU) - 1;
+        memcpy(rawU, u, ulen);
+        rawU[ulen] = '\0';
+        sanitizeCheckpointUrl(rawU, cleanU, sizeof(cleanU));
+        size_t clen = strlen(cleanU);
+        if (clen > outSz - 1 - di) clen = outSz - 1 - di;
+        memcpy(out + di, cleanU, clen);
+        di += clen;
+        p = ue;
+    }
+    out[di] = '\0';
+}
+
+static int computeCompletedSteps(const J *out, int stepOffset) {
+    J *rec = jGet(out, "receipt");
+    if (!rec || rec->type != J_ARR) return 0;
+    bool hasFailedStep = false;
+    long long failedStep = -1;
+    J *fs = jGet(out, "failedStep");
+    if (fs && fs->type == J_NUM && fs->s) {
+        hasFailedStep = true;
+        failedStep = strtoll(fs->s, NULL, 10);
+    }
+    int okSteps = 0;
+    J *lastOk = NULL;
+    for (J *ri = rec->first; ri; ri = ri->next) {
+        long long stIdx = jIntOr(ri, "step", (long long)(stepOffset + okSteps));
+        // C6/G6: When failedStep is set, trust it as the cutoff so an earlier verified:false
+        // step that was subsequently verified by a following wait step never causes later clicks to replay.
+        if (hasFailedStep && stIdx >= failedStep) break;
+        if (!jTruthy(jGet(ri, "ok"))) break;
+        okSteps++;
+        lastOk = ri;
+    }
+    // C20/G6: Only hold back a trailing unverified step when the batch did NOT succeed overall (out.ok is false),
+    // so a completed single-step ARIA check stays consistent (completedSteps == totalSteps == 1).
+    if (!hasFailedStep && !jTruthy(jGet(out, "ok")) && lastOk && okSteps > 0) {
+        bool isUvErr = !strcmp(jText(jGet(out, "error")), "UNVERIFIED_ASYNC_CHECK");
+        J *sv = jGet(lastOk, "verified");
+        bool lastUnverified = (sv && sv->type == J_FALSE) ||
+                              mapHasUnverified(jGet(lastOk, "filled")) ||
+                              mapHasUnverified(jGet(lastOk, "checked"));
+        if (isUvErr || lastUnverified) okSteps--;
+    }
+    return okSteps;
+}
+
+static bool saveChromeCheckpoint(const char *id, const char *target, const char *tabId, const J *allSteps, int completedSteps,
+                                 const J *completedReceipt, const J *out, const J *doneWhen, const char *waitUntil, bool isRunning) {
+    char path[PATH_MAX];
+    if (!resolveCheckpointPath(id, true, path, sizeof(path))) return false;
+    int totalSteps = 0;
+    for (const J *st = allSteps ? allSteps->first : NULL; st; st = st->next) totalSteps++;
+    bool ok = !isRunning && out && jTruthy(jGet(out, "ok"));
+    bool indet = !isRunning && out && jTruthy(jGet(out, "indeterminate"));
+    const char *errStr = (!isRunning && out) ? jText(jGet(out, "error")) : "";
+    bool hasPostCond = (doneWhen != NULL) || (waitUntil && *waitUntil);
+    const char *status = isRunning ? "running"
+                       : (indet ? "indeterminate"
+                          : (ok ? "completed"
+                             : (!strcmp(errStr, "DONE_WHEN_FAILED") || (completedSteps >= totalSteps && hasPostCond) ? "done_when_failed" : "failed")));
+    const char *nextAct = (isRunning || indet) ? "inspect"
+                        : (ok ? "completed" : (completedSteps >= totalSteps && hasPostCond ? "verify-done" : "resume"));
+
+    const char *rawUrl = (!isRunning && out) ? jText(jGet(out, "url")) : "";
+    for (const J *ri = completedReceipt ? completedReceipt->first : NULL; ri; ri = ri->next) {
+        J *ru = jGet(ri, "url");
+        if (ru && ru->type == J_STR && ru->n > 0) rawUrl = ru->s;
+    }
+    char safeUrl[1024];
+    sanitizeCheckpointUrl(rawUrl, safeUrl, sizeof(safeUrl));
+    char safeTarget[1024];
+    sanitizeCheckpointTarget(target, safeTarget, sizeof(safeTarget));
+
+    J *cp = jNew(J_OBJ);
+    jSet(cp, "version", jInt(1));
+    jSet(cp, "tool", jStr("chrome-ctl"));
+    jSet(cp, "checkpointId", jStr(id));
+    jSet(cp, "status", jStr(status));
+    jSet(cp, "target", jStr(safeTarget));
+    if (tabId && *tabId) jSet(cp, "tabId", jStr(tabId));
+    if (safeUrl[0]) jSet(cp, "url", jStr(safeUrl));
+    jSet(cp, "totalSteps", jInt(totalSteps));
+    jSet(cp, "completedSteps", jInt(completedSteps));
+    if (!ok && !isRunning && out) {
+        J *fs = jGet(out, "failedStep");
+        if (fs && fs->type == J_NUM) jSet(cp, "failedStep", jCopy(fs));
+        if (errStr && *errStr) {
+            char safeErr[1024];
+            sanitizeCheckpointError(errStr, safeErr, sizeof(safeErr));
+            if (safeErr[0]) jSet(cp, "error", jStr(safeErr));
+        }
+    }
+    jSet(cp, "nextAction", jStr(nextAct));
+    // G4: Clear raw doneWhen / waitUntil / remainingSteps once completed so no sensitive values linger on disk.
+    if (!ok) {
+        if (doneWhen) jSet(cp, "doneWhen", jCopy(doneWhen));
+        if (waitUntil && *waitUntil) jSet(cp, "waitUntil", jStr(waitUntil));
+    }
+    if (!isRunning && out && jGet(out, "doneWhen") && jGet(out, "doneWhen")->type == J_OBJ) {
+        J *dwr = jGet(out, "doneWhen");
+        J *safeDw = jNew(J_OBJ);
+        if (jGet(dwr, "passed")) jSet(safeDw, "passed", jCopy(jGet(dwr, "passed")));
+        if (jGet(dwr, "waitedMs")) jSet(safeDw, "waitedMs", jCopy(jGet(dwr, "waitedMs")));
+        if (jGet(dwr, "polls")) jSet(safeDw, "polls", jCopy(jGet(dwr, "polls")));
+        if (jGet(dwr, "failedChecks")) jSet(safeDw, "failedChecks", jCopy(jGet(dwr, "failedChecks")));
+        jSet(cp, "doneWhenResult", safeDw);
+    }
+
+    J *recArr = jNew(J_ARR);
+    int recCount = 0;
+    for (const J *ri = completedReceipt ? completedReceipt->first : NULL; ri && recCount < completedSteps; ri = ri->next, recCount++) {
+        J *rc = jNew(J_OBJ);
+        if (jGet(ri, "step")) jSet(rc, "step", jCopy(jGet(ri, "step")));
+        if (jGet(ri, "op")) jSet(rc, "op", jCopy(jGet(ri, "op")));
+        if (jGet(ri, "ok")) jSet(rc, "ok", jCopy(jGet(ri, "ok")));
+        J *ru = jGet(ri, "url");
+        if (ru && ru->type == J_STR && ru->n > 0) {
+            char su[1024];
+            sanitizeCheckpointUrl(ru->s, su, sizeof(su));
+            if (su[0]) jSet(rc, "url", jStr(su));
+        }
+        jPush(recArr, rc);
+    }
+    jSet(cp, "completedReceipt", recArr);
+
+    J *remArr = jNew(J_ARR);
+    if (!ok && allSteps) {
+        int idx = 0;
+        for (const J *st = allSteps->first; st; st = st->next, idx++) {
+            if (idx >= completedSteps) jPush(remArr, jCopy(st));
+        }
+    }
+    jSet(cp, "remainingSteps", remArr);
+
+    Buf b = {0};
+    jDump(&b, cp, 0);
+    bufStr(&b, "\n");
+    bool saved = writeFileAtomic0600(path, b.p, b.n);
+    free(b.p);
+    return saved;
+}
+
+static J *waitChromeDoneWhen(Conn *c, const J *doneWhen, double batchDl, bool *connOkOut, bool *desyncOut) {
+    double stLim = 5.0;
+    bool zeroTimeout = false;
+    J *tv = jGet(doneWhen, "timeout");
+    if (tv && tv->type == J_NUM && tv->s) {
+        double d = strtod(tv->s, NULL);
+        if (d == 0.0) { stLim = 0.0; zeroTimeout = true; }
+        else if (d > 0.0) stLim = d;
+    }
+    double wt0 = now();
+    double wdl = zeroTimeout ? batchDl : (wt0 + stLim);
+    if (wdl > batchDl) wdl = batchDl;
+    Buf djs = {0};
+    bufStr(&djs, "window.__sctl.checkDoneWhen(");
+    jDump(&djs, doneWhen, -1);
+    bufStr(&djs, ")");
+    double savedDl = c->deadline;
+    c->deadline = wdl;
+    bool passed = false;
+    long long polls = 0;
+    J *lastRes = NULL;
+    for (;;) {
+        double rem = wdl - now();
+        if (rem <= 0) break;
+        connSetTimeout(c, rem);
+        polls++;
+        J *v = pageJson(evalRuntimeOnConn(c, &djs));
+        if (!v) {
+            if (connIsDead(c)) { if (connOkOut) *connOkOut = false; break; }
+            if (zeroTimeout || now() >= wdl) { if (desyncOut) *desyncOut = true; break; }
+            free(gErr); gErr = NULL;
+            nap(0.025);
+            continue;
+        }
+        lastRes = v;
+        if (jTruthy(jGet(v, "invalidSelector"))) break;
+        if (!zeroTimeout && now() > wdl) break;
+        if (jTruthy(jGet(v, "ok"))) { passed = true; break; }
+        if (zeroTimeout || now() >= wdl) break;
+        nap(0.025);
+    }
+    c->deadline = savedDl;
+    free(djs.p);
+    J *dw = jNew(J_OBJ);
+    jSet(dw, "passed", jBool(passed));
+    jSet(dw, "waitedMs", jInt(msSince(wt0)));
+    jSet(dw, "polls", jInt(polls));
+    if (lastRes && jGet(lastRes, "failedChecks")) jSet(dw, "failedChecks", jCopy(jGet(lastRes, "failedChecks")));
+    else if (!passed) { J *fc = jNew(J_ARR); jPush(fc, jStr("timeout")); jSet(dw, "failedChecks", fc); }
+    if (lastRes && jGet(lastRes, "url")) jSet(dw, "url", jCopy(jGet(lastRes, "url")));
+    return dw;
+}
+
 static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J *steps, bool allowSubmit,
-                          const Buf *snapJs, SettleMode settleMode, const char *waitUntil,
+                          const Buf *snapJs, SettleMode settleMode, const char *waitUntil, const J *doneWhen, int stepOffset,
                           double dl, double timeoutSec, bool explicitTimeout, bool *connOkOut, bool *waitDesyncOut) {
     double prevDl = c->deadline;
     c->deadline = dl;
@@ -3890,14 +4404,14 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
     bool waitDesync = false;
     bool trailingHandled = false;
     bool anyUnsettled = false;
-    bool needBatchAdaptive = (snapJs && snapJs->n > 0 && settleMode == SETTLE_ADAPTIVE && !(waitUntil && *waitUntil));
+    bool needBatchAdaptive = ((snapJs && snapJs->n > 0) || doneWhen != NULL) && settleMode == SETTLE_ADAPTIVE && !(waitUntil && *waitUntil);
     bool batchSettleArmed = false;
     char *batchSettleScriptId = NULL;
     J *lastChunkUrl = NULL;
     int domChunks = 0;
     long long firstCoalesced = 0;
     bool sawAsyncOp = false;
-    int stepIdx = 0;
+    int stepIdx = stepOffset;
     J *cur = steps ? steps->first : NULL;
     while (cur) {
         const char *op = jText(jGet(cur, "op"));
@@ -3948,7 +4462,7 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
             }
             // C25/G7: When an earlier mutation/navigate already armed adaptive settle and this final chunk is read-only,
             // let the chunk execute plainly so the post-loop waitChromeSettle + snapshot preserves pending timers.
-            bool wantTrailing = isFinalChunk && ((waitUntil && *waitUntil) || ((snapJs && snapJs->n > 0) && (!batchSettleArmed || chunkMut)));
+            bool wantTrailing = (doneWhen == NULL) && isFinalChunk && ((waitUntil && *waitUntil) || ((snapJs && snapJs->n > 0) && (!batchSettleArmed || chunkMut)));
             J *cr = NULL;
             if (wantTrailing) {
                 if (batchSettleScriptId) {
@@ -3985,6 +4499,8 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
                 jPush(allReceipt, fe);
                 out = jSet(jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(false)), "error", jStr(emsg)),
                                 "failedStep", jInt(chunkStartIdx)), "receipt", allReceipt);
+                // C16: A dropped/timed-out mutating chunk has an indeterminate effect; refuse blind replay on resume.
+                if (chunkMut) jSet(out, "indeterminate", jBool(true));
                 break;
             }
             J *crUrl = jGet(cr, "url");
@@ -4177,6 +4693,8 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
                 jPush(allReceipt, entry);
                 out = jSet(jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(false)), "error", jStr(emsg)),
                                 "failedStep", jInt(thisIdx)), "receipt", allReceipt);
+                // C19/G23: Missing/out-of-bounds selector leaves stepConnOk==true (no mouse input sent) so resume stays allowed.
+                if (!stepConnOk) jSet(out, "indeterminate", jBool(true));
                 break;
             }
             J *entry = jCopy(cr);
@@ -4189,6 +4707,8 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
                 if (jGet(cr, "blocked")) jSet(out, "blocked", jCopy(jGet(cr, "blocked")));
                 if (jGet(cr, "reason")) jSet(out, "reason", jCopy(jGet(cr, "reason")));
                 if (jGet(cr, "label")) jSet(out, "label", jCopy(jGet(cr, "label")));
+                // G23: A blocked double-click that already delivered click 1 cannot be safely replayed.
+                if (jIntOr(cr, "clicksDelivered", 0) > 0) jSet(out, "indeterminate", jBool(true));
                 jSet(out, "receipt", allReceipt);
                 if (jTruthy(jGet(cr, "blocked")) && jEq(jGet(cr, "reason"), "SUBMIT_GUARD")) {
                     jSet(out, "hint", jStr("Pass --allow-submit on CLI AND \"allowSubmit\": true on this step"));
@@ -4227,6 +4747,7 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
                 jPush(allReceipt, entry);
                 out = jSet(jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(false)), "error", jStr(emsg)),
                                 "failedStep", jInt(thisIdx)), "receipt", allReceipt);
+                if (!stepConnOk) jSet(out, "indeterminate", jBool(true));
                 break;
             }
             J *entry = jCopy(dr);
@@ -4299,7 +4820,45 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
         if (lastChunkUrl) jSet(out, "url", jCopy(lastChunkUrl));
         if (!sawAsyncOp && domChunks == 1 && firstCoalesced > 0) jSet(out, "coalesced", jInt(firstCoalesced));
         if (anyUnsettled) jSet(out, "settled", jBool(false));
-        if (!connOk || waitDesync) {
+        if (doneWhen) {
+            // C4/G9: Never silently skip doneWhen when the connection degraded; fail explicitly with DONE_WHEN_FAILED.
+            if (!connOk || waitDesync) {
+                J *dwRes = jNew(J_OBJ);
+                jSet(dwRes, "passed", jBool(false));
+                jSet(dwRes, "waitedMs", jInt(0));
+                jSet(dwRes, "polls", jInt(0));
+                J *fc = jNew(J_ARR); jPush(fc, jStr("connection_lost"));
+                jSet(dwRes, "failedChecks", fc);
+                jSet(out, "doneWhen", dwRes);
+                jSet(out, "ok", jBool(false));
+                jSet(out, "error", jStr("DONE_WHEN_FAILED"));
+            } else {
+                if (batchSettleArmed) {
+                    double remS = dl - now();
+                    double budget = remS < 2.0 ? remS : 2.0;
+                    bool midSettled = (budget > 0) ? waitChromeSettle(c, budget) : false;
+                    batchSettleArmed = false;
+                    if (!midSettled) anyUnsettled = true;
+                }
+                J *dwRes = waitChromeDoneWhen(c, doneWhen, dl, &connOk, &waitDesync);
+                jSet(out, "doneWhen", dwRes);
+                J *dwUrl = jGet(dwRes, "url");
+                if (dwUrl && dwUrl->type == J_STR && dwUrl->n > 0) jSet(out, "url", jCopy(dwUrl));
+                if (!jTruthy(jGet(dwRes, "passed"))) {
+                    jSet(out, "ok", jBool(false));
+                    jSet(out, "error", jStr("DONE_WHEN_FAILED"));
+                    if (snapJs && snapJs->n > 0 && connOk && !waitDesync && !connIsDead(c) && dl - now() > 0.15) {
+                        connSetTimeout(c, dl - now());
+                        J *sn = pageJson(evalRuntimeOnConn(c, snapJs));
+                        if (sn) jSet(out, "snapshot", sn);
+                        else { free(gErr); gErr = NULL; }
+                    }
+                }
+            }
+        }
+        if (!jTruthy(jGet(out, "ok"))) {
+            // doneWhen failed; skip trailing waitUntil/snapshot already handled above
+        } else if (!connOk || waitDesync) {
             if ((waitUntil && *waitUntil) || (snapJs && snapJs->n > 0)) {
                 const char *emsg = gErr ? gErr : "CDP connection degraded before trailing snapshot";
                 jSet(out, "ok", jBool(false));
@@ -4391,16 +4950,134 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
     return out;
 }
 
+static J *openTabExactIdDl(const Client *cl, const char *tabId, Conn *c, bool *borrowedOut, double deadline) {
+    *c = (Conn){.fd = -1};
+    if (borrowedOut) *borrowedOut = false;
+    double rem = deadline > 0 ? (deadline - now()) : cl->timeout;
+    if (deadline > 0 && rem <= 0) { setErr("timed out"); return NULL; }
+    Client listCl = {cl->port, rem};
+    J *tabs = listTabs(&listCl, "");
+    if (!tabs) return NULL;
+    if (gPipeMode) {
+        poolSyncTabs(tabs);
+        if (gBrowserReady && gBrowserPort == cl->port) liveTabsSyncFromList(tabs);
+    }
+    J *tab = NULL;
+    for (J *t = tabs->first; t; t = t->next) {
+        if (!strcmp(jText(jGet(t, "id")), tabId)) { tab = t; break; }
+    }
+    if (!tab) {
+        setErr("Checkpoint tab '%s' is no longer open", tabId);
+        return NULL;
+    }
+    if (gPipeMode) {
+        double remP = deadline > 0 ? (deadline - now()) : cl->timeout;
+        PipeSlot *slot = poolAttachDl(tab, remP, deadline);
+        if (!slot) return NULL;
+        *c = slot->conn;
+        if (borrowedOut) *borrowedOut = true;
+        return tab;
+    }
+    double remWs = deadline > 0 ? (deadline - now()) : cl->timeout;
+    if (deadline > 0 && remWs <= 0) { setErr("timed out"); return NULL; }
+    bool opened = deadline > 0 ? wsOpenDl(c, jText(jGet(tab, "wsUrl")), remWs, deadline) : wsOpen(c, jText(jGet(tab, "wsUrl")), cl->timeout);
+    if (opened && deadline > 0) c->deadline = 0;
+    return opened ? tab : NULL;
+}
+
 static J *execAsyncBatch(const Client *cl, const char *target, const J *steps, bool allowSubmit,
-                         const Buf *snapJs, SettleMode settleMode, const char *waitUntil, double timeoutSec, bool explicitTimeout) {
+                         const Buf *snapJs, SettleMode settleMode, const char *waitUntil, const J *doneWhen, int stepOffset,
+                         double timeoutSec, bool explicitTimeout, char *resolvedTabIdOut, size_t resolvedTabIdSz) {
+    if (resolvedTabIdOut && resolvedTabIdSz > 0) resolvedTabIdOut[0] = '\0';
     double dl = now() + timeoutSec;
     Conn c; bool borrowed = false;
     J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
     if (!tab) return NULL;
+    if (resolvedTabIdOut && resolvedTabIdSz > 0) {
+        const char *tid = jText(jGet(tab, "id"));
+        if (tid && *tid) snprintf(resolvedTabIdOut, resolvedTabIdSz, "%s", tid);
+    }
     bool connOk = true, waitDesync = false;
-    J *out = execBatchOnConn(&c, tab, cl->timeout, steps, allowSubmit, snapJs, settleMode, waitUntil, dl, timeoutSec, explicitTimeout, &connOk, &waitDesync);
+    J *out = execBatchOnConn(&c, tab, cl->timeout, steps, allowSubmit, snapJs, settleMode, waitUntil, doneWhen, stepOffset, dl, timeoutSec, explicitTimeout, &connOk, &waitDesync);
     releaseTabConn(tab, &c, borrowed, connOk && !waitDesync && out != NULL);
     return out;
+}
+
+static void inspectBatchDataSteps(const J *steps, bool *hasDataOut, bool *hasStructOut) {
+    *hasDataOut = false;
+    *hasStructOut = false;
+    for (const J *st = steps ? steps->first : NULL; st; st = st->next) {
+        if (jEq(jGet(st, "op"), "snapshot")) {
+            *hasDataOut = true;
+            if (!jStrictBool(st, "compact")) *hasStructOut = true;
+        } else if (jEq(jGet(st, "op"), "read")) {
+            *hasDataOut = true;
+            if (!jStrictBool(st, "compact") &&
+                (jGet(st, "find") || jGet(st, "grep") || jStrictBool(st, "meta"))) {
+                *hasStructOut = true;
+            }
+            if (!jGet(st, "rows") &&
+                (jStrictBool(st, "links") || jStrictBool(st, "forms") || jStrictBool(st, "buttons"))) {
+                *hasStructOut = true;
+            }
+        }
+    }
+}
+
+static int formatChromeBatchOutput(const J *out, const J *steps, bool compact, bool wantSnap,
+                                   bool isResume, const char *cpId, int completedSteps, long long totalSteps) {
+    if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+    bool hasDataStep = false, hasStructuredDataStep = false;
+    inspectBatchDataSteps(steps, &hasDataStep, &hasStructuredDataStep);
+    if (wantSnap && compact && !hasDataStep && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        return showCompactActionSnap(out, NULL);
+    }
+    if (compact && !hasStructuredDataStep) {
+        J *rec = jGet(out, "receipt");
+        int nSteps = 0;
+        const char *lastUrl = jText(jGet(out, "url"));
+        if (rec && rec->type == J_ARR) {
+            for (J *ri = rec->first; ri; ri = ri->next) {
+                nSteps++;
+                J *ru = jGet(ri, "url");
+                if (ru && ru->type == J_STR && ru->n > 0) lastUrl = ru->s;
+            }
+        }
+        Buf lead = {0};
+        if (isResume) bufFmt(&lead, "resume ok (%s %d/%lld steps)", cpId ? cpId : "", completedSteps, totalSteps);
+        else bufFmt(&lead, "batch ok (%d steps)", nSteps);
+        if (lastUrl && *lastUrl) { bufStr(&lead, " | "); bufStr(&lead, lastUrl); }
+        appendActionWarnings(&lead, out, true);
+        outWrite(lead.p, lead.n);
+        outChar('\n');
+        free(lead.p);
+        if (hasDataStep && rec && rec->type == J_ARR) {
+            for (J *ri = rec->first; ri; ri = ri->next) {
+                const char *rop = jText(jGet(ri, "op"));
+                if (strcmp(rop, "read") && strcmp(rop, "snapshot")) continue;
+                J *cs = jGet(ri, "compact");
+                if (cs && cs->type == J_STR && cs->n > 0) {
+                    outWrite(cs->s, cs->n);
+                    outChar('\n');
+                } else {
+                    J *tx = jGet(ri, "text");
+                    if (tx && tx->type == J_STR && tx->n > 0) {
+                        outWrite(tx->s, tx->n);
+                        outChar('\n');
+                    }
+                }
+            }
+        }
+        if (wantSnap && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+            J *sc = jGet(jGet(out, "snapshot"), "compact");
+            if (sc && sc->type == J_STR && sc->n > 0) {
+                outWrite(sc->s, sc->n);
+                outChar('\n');
+            }
+        }
+        return 0;
+    }
+    return showOk(out);
 }
 
 static int cmdParallel(const Client *cl, const Args *a, const char *timeoutStr) {
@@ -5117,9 +5794,9 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     static const char *const commonValued[] = {
         "--max", "--max-text", "--max-refs", "--timeout", "--profile", "--click", "--settle", "--wait-until",
         "--selector", "--steps", "--scope", "--find", "--grep", "--context", "--query", "--press", "--set",
-        "--rows", "--limit", NULL
+        "--rows", "--limit", "--done-when", "--checkpoint", NULL
     };
-    const char *values[19] = {NULL};
+    const char *values[21] = {NULL};
     Args a;
     if (!parseArgs(argc, argv, commonValued, values, &a)) return usageFail();
     if (!validateCmdFlags(cmd, &a, commonValued, values)) return usageFail();
@@ -5139,6 +5816,8 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     const char *setStr = values[16];
     const char *rowsStr = values[17];
     const char *limitStr = values[18];
+    const char *doneWhenStr = values[19];
+    const char *checkpointStr = values[20];
     SettleMode settleMode = SETTLE_ADAPTIVE;
     if (settleStr && !parseSettleMode(settleStr, &settleMode)) return fail();
     if (waitUntilStr && !*waitUntilStr) { setErr("--wait-until requires non-empty text"); return fail(); }
@@ -5409,27 +6088,23 @@ static int run(int port, const char *cmd, int argc, char **argv) {
             return usageFail();
         }
         if (!validateBatchSteps(parsedBatch, "batch", true, true)) return usageFail();
-        bool hasDataStep = false;
-        bool hasStructuredDataStep = false;
-        for (J *st = parsedBatch->first; st; st = st->next) {
-            if (jEq(jGet(st, "op"), "snapshot")) {
-                hasDataStep = true;
-                // C3/G2: Keep JSON when a snapshot step lacks explicit compact:true so its structured refs array is never dropped.
-                if (!jStrictBool(st, "compact")) hasStructuredDataStep = true;
-            } else if (jEq(jGet(st, "op"), "read")) {
-                hasDataStep = true;
-                if (!jStrictBool(st, "compact") &&
-                    (jGet(st, "find") || jGet(st, "grep") || jStrictBool(st, "meta"))) {
-                    hasStructuredDataStep = true;
-                }
-                if (!jGet(st, "rows") &&
-                    (jStrictBool(st, "links") || jStrictBool(st, "forms") || jStrictBool(st, "buttons"))) {
-                    hasStructuredDataStep = true;
-                }
+        J *doneWhenSpec = NULL;
+        if (doneWhenStr && !parseDoneWhenSpec(doneWhenStr, &doneWhenSpec)) return usageFail();
+        if (checkpointStr && !validateCheckpointId(checkpointStr)) return usageFail();
+        int cpLockFd = -1;
+        if (checkpointStr) {
+            cpLockFd = lockChromeCheckpoint(checkpointStr);
+            if (cpLockFd == -2) {
+                J *lk = jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(false)), "checkpointId", jStr(checkpointStr)),
+                             "error", jStr("CHECKPOINT_LOCKED"));
+                printJson(lk);
+                return 3;
             }
+            if (cpLockFd < 0) return fail();
         }
         J *out = NULL;
-        if (batchHasAsyncStep(parsedBatch) || (settleMode == SETTLE_ADAPTIVE && batchHasMidReadAfterMut(parsedBatch))) {
+        char resolvedTabId[256] = "";
+        if (checkpointStr != NULL || doneWhenSpec != NULL || batchHasAsyncStep(parsedBatch) || (settleMode == SETTLE_ADAPTIVE && batchHasMidReadAfterMut(parsedBatch))) {
             double effBatchTimeout = cmdTimeout;
             if (!timeoutStr) {
                 double declared = 0.0;
@@ -5445,14 +6120,44 @@ static int run(int port, const char *cmd, int argc, char **argv) {
                         declared += 15.0;
                     }
                 }
+                if (doneWhenSpec) {
+                    J *dtv = jGet(doneWhenSpec, "timeout");
+                    declared += (dtv && dtv->type == J_NUM && dtv->s) ? strtod(dtv->s, NULL) : 5.0;
+                }
                 if (declared + 5.0 > effBatchTimeout) {
                     effBatchTimeout = (declared + 5.0 < 120.0) ? (declared + 5.0) : 120.0;
                 }
             }
             Buf snapJs = {0};
             if (wantSnap) buildSnapshotExpr(&snapJs, interactive, diff, compact, maxStr, max, refsStr, refs);
-            out = execAsyncBatch(cl, target, parsedBatch, flag(&a, "--allow-submit"),
-                                 wantSnap ? &snapJs : NULL, settleMode, waitUntilStr, effBatchTimeout, timeoutStr != NULL);
+            if (checkpointStr) {
+                // C8/G7: Connect to the target tab BEFORE writing 'running' so missing Chrome/tab never leaves a stale running lock.
+                double dl = now() + effBatchTimeout;
+                Conn c; bool borrowed = false;
+                J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+                if (!tab) {
+                    free(snapJs.p);
+                    unlockChromeCheckpoint(cpLockFd);
+                    return fail();
+                }
+                const char *tid = jText(jGet(tab, "id"));
+                if (tid && *tid) snprintf(resolvedTabId, sizeof(resolvedTabId), "%s", tid);
+                if (!saveChromeCheckpoint(checkpointStr, target, resolvedTabId, parsedBatch, 0, NULL, NULL, doneWhenSpec, waitUntilStr, true)) {
+                    releaseTabConn(tab, &c, borrowed, true);
+                    free(snapJs.p);
+                    unlockChromeCheckpoint(cpLockFd);
+                    return fail();
+                }
+                bool connOk = true, waitDesync = false;
+                out = execBatchOnConn(&c, tab, cl->timeout, parsedBatch, flag(&a, "--allow-submit"),
+                                      wantSnap ? &snapJs : NULL, settleMode, waitUntilStr, doneWhenSpec, 0, dl, effBatchTimeout, timeoutStr != NULL,
+                                      &connOk, &waitDesync);
+                releaseTabConn(tab, &c, borrowed, connOk && !waitDesync && out != NULL);
+            } else {
+                out = execAsyncBatch(cl, target, parsedBatch, flag(&a, "--allow-submit"),
+                                     wantSnap ? &snapJs : NULL, settleMode, waitUntilStr, doneWhenSpec, 0, effBatchTimeout, timeoutStr != NULL,
+                                     resolvedTabId, sizeof(resolvedTabId));
+            }
             free(snapJs.p);
         } else {
             bufStr(&js, "window.__sctl.runDomBatch(");
@@ -5469,57 +6174,260 @@ static int run(int port, const char *cmd, int argc, char **argv) {
             }
             free(js.p);
         }
-        if (!out) return fail();
-        if (wantSnap) enforceRequestedSnapshot(out);
-        if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
-        if (wantSnap && compact && !hasDataStep && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
-            return showCompactActionSnap(out, NULL);
+        if (!out) {
+            if (checkpointStr) {
+                J *errObj = jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(false)), "error", jStr(gErr ? gErr : "batch failed")),
+                                 "indeterminate", jBool(chromeBatchHasMutating(parsedBatch)));
+                (void)saveChromeCheckpoint(checkpointStr, target, resolvedTabId, parsedBatch, 0, NULL, errObj, doneWhenSpec, waitUntilStr, false);
+                unlockChromeCheckpoint(cpLockFd);
+            }
+            return fail();
         }
-        if (compact && !hasStructuredDataStep) {
+        if (wantSnap) enforceRequestedSnapshot(out);
+        if (checkpointStr) {
+            int okSteps = computeCompletedSteps(out, 0);
             J *rec = jGet(out, "receipt");
-            int nSteps = 0;
-            const char *lastUrl = jText(jGet(out, "url"));
-            if (rec && rec->type == J_ARR) {
-                for (J *ri = rec->first; ri; ri = ri->next) {
-                    nSteps++;
-                    J *ru = jGet(ri, "url");
-                    if (ru && ru->type == J_STR && ru->n > 0) lastUrl = ru->s;
-                }
+            bool saved = saveChromeCheckpoint(checkpointStr, target, resolvedTabId, parsedBatch, okSteps, rec, out, doneWhenSpec, waitUntilStr, false);
+            unlockChromeCheckpoint(cpLockFd);
+            if (!saved) {
+                jSet(out, "ok", jBool(false));
+                jSet(out, "checkpointError", jStr(gErr ? gErr : "failed to save checkpoint"));
+                jSet(out, "completedSteps", jInt(okSteps));
+                printJson(out);
+                return 2;
             }
-            Buf lead = {0};
-            bufFmt(&lead, "batch ok (%d steps)", nSteps);
-            if (lastUrl && *lastUrl) { bufStr(&lead, " | "); bufStr(&lead, lastUrl); }
-            appendActionWarnings(&lead, out, true);
-            outWrite(lead.p, lead.n);
-            outChar('\n');
-            free(lead.p);
-            if (hasDataStep && rec && rec->type == J_ARR) {
-                for (J *ri = rec->first; ri; ri = ri->next) {
-                    const char *rop = jText(jGet(ri, "op"));
-                    if (strcmp(rop, "read") && strcmp(rop, "snapshot")) continue;
-                    J *cs = jGet(ri, "compact");
-                    if (cs && cs->type == J_STR && cs->n > 0) {
-                        outWrite(cs->s, cs->n);
-                        outChar('\n');
-                    } else {
-                        J *tx = jGet(ri, "text");
-                        if (tx && tx->type == J_STR && tx->n > 0) {
-                            outWrite(tx->s, tx->n);
-                            outChar('\n');
-                        }
-                    }
-                }
+            jSet(out, "checkpointId", jStr(checkpointStr));
+        }
+        return formatChromeBatchOutput(out, parsedBatch, compact, wantSnap, false, checkpointStr, 0, 0);
+    }
+    if (!strcmp(cmd, "inspect-resume")) {
+        if (a.npos < 1) return usageErr("inspect-resume <checkpoint-id> [--compact]");
+        int fc = 2;
+        J *doc = loadCheckpointFile(a.pos[0], &fc);
+        if (!doc) return failCode(fc);
+        const char *status = jText(jGet(doc, "status"));
+        const char *nextAct = jText(jGet(doc, "nextAction"));
+        char safeTarget[1024];
+        sanitizeCheckpointTarget(jText(jGet(doc, "target")), safeTarget, sizeof(safeTarget));
+        const char *cpTarget = safeTarget;
+        const char *cpTabId = jText(jGet(doc, "tabId"));
+        char safeUrl[1024];
+        sanitizeCheckpointUrl(jText(jGet(doc, "url")), safeUrl, sizeof(safeUrl));
+        char safeErrBuf[1024];
+        sanitizeCheckpointError(jText(jGet(doc, "error")), safeErrBuf, sizeof(safeErrBuf));
+        const char *cpErr = safeErrBuf;
+        long long totalSteps = jIntOr(doc, "totalSteps", 0);
+        long long doneSteps = jIntOr(doc, "completedSteps", 0);
+        // G4: Secret-safe view: never expose raw remainingSteps values, raw doneWhen values, raw waitUntil text, or URL query params.
+        J *remOps = jNew(J_ARR);
+        J *remSteps = jGet(doc, "remainingSteps");
+        long long rIdx = doneSteps;
+        if (remSteps && remSteps->type == J_ARR) {
+            for (J *rs = remSteps->first; rs; rs = rs->next, rIdx++) {
+                J *ro = jSet(jSet(jNew(J_OBJ), "step", jInt(rIdx)), "op", jStr(jText(jGet(rs, "op"))));
+                jPush(remOps, ro);
             }
-            if (wantSnap && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
-                J *sc = jGet(jGet(out, "snapshot"), "compact");
-                if (sc && sc->type == J_STR && sc->n > 0) {
-                    outWrite(sc->s, sc->n);
-                    outChar('\n');
-                }
+        }
+        J *dwKeys = NULL;
+        J *savedDw = jGet(doc, "doneWhen");
+        if (savedDw && savedDw->type == J_OBJ) {
+            dwKeys = jNew(J_ARR);
+            for (J *dk = savedDw->first; dk; dk = dk->next) {
+                if (dk->key) jPush(dwKeys, jStr(dk->key));
             }
+        }
+        bool hasWu = (jGet(doc, "waitUntil") && jGet(doc, "waitUntil")->type == J_STR && jGet(doc, "waitUntil")->n > 0);
+        if (compact) {
+            Buf b = {0};
+            bufFmt(&b, "checkpoint %s status=%s completed=%lld/%lld next=%s target=%s",
+                   a.pos[0], status, doneSteps, totalSteps, nextAct, cpTarget);
+            if (safeUrl[0]) { bufStr(&b, " | "); bufStr(&b, safeUrl); }
+            if (cpErr && *cpErr) { bufStr(&b, " error="); bufStr(&b, cpErr); }
+            bufStr(&b, "\n");
+            outWrite(b.p, b.n);
+            free(b.p);
             return 0;
         }
-        return showOk(out);
+        J *view = jNew(J_OBJ);
+        jSet(view, "ok", jBool(true));
+        jSet(view, "checkpointId", jStr(a.pos[0]));
+        jSet(view, "status", jStr(status));
+        jSet(view, "target", jStr(cpTarget));
+        if (cpTabId && *cpTabId) jSet(view, "tabId", jStr(cpTabId));
+        if (safeUrl[0]) jSet(view, "url", jStr(safeUrl));
+        jSet(view, "totalSteps", jInt(totalSteps));
+        jSet(view, "completedSteps", jInt(doneSteps));
+        if (jGet(doc, "failedStep")) jSet(view, "failedStep", jCopy(jGet(doc, "failedStep")));
+        if (cpErr && *cpErr) jSet(view, "error", jStr(cpErr));
+        jSet(view, "nextAction", jStr(nextAct));
+        if (dwKeys) jSet(view, "doneWhenKeys", dwKeys);
+        if (hasWu) jSet(view, "hasWaitUntil", jBool(true));
+        if (jGet(doc, "doneWhenResult")) jSet(view, "doneWhenResult", jCopy(jGet(doc, "doneWhenResult")));
+        if (jGet(doc, "completedReceipt")) jSet(view, "completedReceipt", jCopy(jGet(doc, "completedReceipt")));
+        jSet(view, "remainingStepOps", remOps);
+        return show(view);
+    }
+    if (!strcmp(cmd, "resume")) {
+        if (a.npos < 1) return usageErr("resume <checkpoint-id> [--allow-submit] [--done-when JSON] [--compact] [--snapshot [--interactive] [--compact] [--diff]] [--timeout SEC]");
+        long long max = 0, refs = 0;
+        if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
+        J *overrideDw = NULL;
+        if (doneWhenStr && !parseDoneWhenSpec(doneWhenStr, &overrideDw)) return usageFail();
+        const char *cpId = a.pos[0];
+        if (!validateCheckpointId(cpId)) return usageFail();
+        // G20: Lock checkpoint across load and running transition so two concurrent resumes cannot replay the same steps.
+        int cpLockFd = lockChromeCheckpoint(cpId);
+        if (cpLockFd == -2) {
+            J *lk = jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(false)), "checkpointId", jStr(cpId)),
+                         "error", jStr("CHECKPOINT_LOCKED"));
+            printJson(lk);
+            return 3;
+        }
+        if (cpLockFd < 0) return fail();
+        int fc = 2;
+        J *doc = loadCheckpointFile(cpId, &fc);
+        if (!doc) { unlockChromeCheckpoint(cpLockFd); return failCode(fc); }
+        const char *cpStatus = jText(jGet(doc, "status"));
+        const char *cpTarget = jText(jGet(doc, "target"));
+        const char *cpTabId = jText(jGet(doc, "tabId"));
+        long long totalSteps = jIntOr(doc, "totalSteps", 0);
+        long long prevDone = jIntOr(doc, "completedSteps", 0);
+        if (!strcmp(cpStatus, "running") || !strcmp(cpStatus, "indeterminate")) {
+            unlockChromeCheckpoint(cpLockFd);
+            const char *errCode = !strcmp(cpStatus, "running") ? "CHECKPOINT_INTERRUPTED" : "CHECKPOINT_INDETERMINATE";
+            J *intr = jSet(jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(false)), "checkpointId", jStr(cpId)),
+                                "error", jStr(errCode)), "status", jStr(cpStatus));
+            jSet(intr, "completedSteps", jInt(prevDone));
+            jSet(intr, "totalSteps", jInt(totalSteps));
+            jSet(intr, "hint", jStr("Previous mutating step outcome is unknown; inspect live state before retrying"));
+            printJson(intr);
+            return 3;
+        }
+        if (!strcmp(cpStatus, "completed") && !overrideDw && !waitUntilStr) {
+            unlockChromeCheckpoint(cpLockFd);
+            if (compact) {
+                Buf b = {0};
+                bufFmt(&b, "resume ok (%s already completed %lld/%lld)\n", cpId, prevDone, totalSteps);
+                outWrite(b.p, b.n);
+                free(b.p);
+                return 0;
+            }
+            J *already = jSet(jSet(jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(true)), "checkpointId", jStr(cpId)),
+                                        "alreadyCompleted", jBool(true)), "completedSteps", jInt(prevDone)), "totalSteps", jInt(totalSteps));
+            if (jGet(doc, "url")) jSet(already, "url", jCopy(jGet(doc, "url")));
+            return show(already);
+        }
+        J *remSteps = jGet(doc, "remainingSteps");
+        if (!remSteps || remSteps->type != J_ARR) remSteps = jNew(J_ARR);
+        if (remSteps->first && !validateBatchSteps(remSteps, "resume", true, true)) {
+            unlockChromeCheckpoint(cpLockFd);
+            return usageFail();
+        }
+        J *effDw = overrideDw ? overrideDw : jGet(doc, "doneWhen");
+        if (effDw && effDw->type != J_OBJ) effDw = NULL;
+        const char *effWu = waitUntilStr ? waitUntilStr : NULL;
+        if (!effWu) {
+            J *swu = jGet(doc, "waitUntil");
+            if (swu && swu->type == J_STR && swu->n > 0) effWu = swu->s;
+        }
+        J *fullSteps = jNew(J_ARR);
+        for (int pi = 0; pi < (int)prevDone; pi++) jPush(fullSteps, jSet(jNew(J_OBJ), "op", jStr("completed")));
+        for (J *rs = remSteps->first; rs; rs = rs->next) jPush(fullSteps, jCopy(rs));
+        J *prevRec = jGet(doc, "completedReceipt");
+        double effBatchTimeout = cmdTimeout;
+        if (!timeoutStr) {
+            double declared = 0.0;
+            for (J *st = remSteps->first; st; st = st->next) {
+                const char *sop = jText(jGet(st, "op"));
+                if (!strcmp(sop, "sleep")) {
+                    J *mv = jGet(st, "ms");
+                    if (mv && mv->type == J_NUM && mv->s) declared += strtod(mv->s, NULL) / 1000.0;
+                } else if (!strcmp(sop, "wait")) {
+                    J *tv = jGet(st, "timeout");
+                    declared += (tv && tv->type == J_NUM && tv->s) ? strtod(tv->s, NULL) : 10.0;
+                } else if (!strcmp(sop, "navigate")) {
+                    declared += 15.0;
+                }
+            }
+            if (effDw) {
+                J *dtv = jGet(effDw, "timeout");
+                declared += (dtv && dtv->type == J_NUM && dtv->s) ? strtod(dtv->s, NULL) : 5.0;
+            }
+            if (declared + 5.0 > effBatchTimeout) {
+                effBatchTimeout = (declared + 5.0 < 120.0) ? (declared + 5.0) : 120.0;
+            }
+        }
+        // G1/C8/G7: Open the exact saved CDP tabId (no URL/title fallback) BEFORE writing 'running',
+        // so a closed tab or missing Chrome leaves the prior resumable checkpoint untouched.
+        double dl = now() + effBatchTimeout;
+        Conn c; bool borrowed = false;
+        J *tab = (cpTabId && *cpTabId)
+            ? openTabExactIdDl(cl, cpTabId, &c, &borrowed, dl)
+            : openTabDl(cl, (cpTarget && *cpTarget) ? cpTarget : "active", &c, &borrowed, false, dl);
+        if (!tab) {
+            unlockChromeCheckpoint(cpLockFd);
+            return fail();
+        }
+        char resolvedTabId[256] = "";
+        const char *tid = jText(jGet(tab, "id"));
+        if (tid && *tid) snprintf(resolvedTabId, sizeof(resolvedTabId), "%s", tid);
+        const char *saveTabId = resolvedTabId[0] ? resolvedTabId : cpTabId;
+        if (!saveChromeCheckpoint(cpId, cpTarget, saveTabId, fullSteps, (int)prevDone, prevRec, NULL, effDw, effWu, true)) {
+            releaseTabConn(tab, &c, borrowed, true);
+            unlockChromeCheckpoint(cpLockFd);
+            return fail();
+        }
+        Buf snapJs = {0};
+        if (wantSnap) buildSnapshotExpr(&snapJs, interactive, diff, compact, maxStr, max, refsStr, refs);
+        bool connOk = true, waitDesync = false;
+        J *out = execBatchOnConn(&c, tab, cl->timeout, remSteps, flag(&a, "--allow-submit"),
+                                 wantSnap ? &snapJs : NULL, settleMode, effWu, effDw, (int)prevDone, dl, effBatchTimeout, timeoutStr != NULL,
+                                 &connOk, &waitDesync);
+        releaseTabConn(tab, &c, borrowed, connOk && !waitDesync && out != NULL);
+        free(snapJs.p);
+        if (!out) {
+            J *errObj = jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(false)), "error", jStr(gErr ? gErr : "resume failed")),
+                             "indeterminate", jBool(chromeBatchHasMutating(remSteps)));
+            (void)saveChromeCheckpoint(cpId, cpTarget, saveTabId, fullSteps, (int)prevDone, prevRec, errObj, effDw, effWu, false);
+            unlockChromeCheckpoint(cpLockFd);
+            return fail();
+        }
+        if (wantSnap) enforceRequestedSnapshot(out);
+
+        int newOkCount = computeCompletedSteps(out, (int)prevDone);
+        int newCompleted = (int)prevDone + newOkCount;
+        J *mergedRec = jNew(J_ARR);
+        int prevOkCount = 0;
+        if (prevRec && prevRec->type == J_ARR) {
+            for (J *ri = prevRec->first; ri && prevOkCount < (int)prevDone; ri = ri->next, prevOkCount++) {
+                jPush(mergedRec, jCopy(ri));
+            }
+        }
+        J *newRec = jGet(out, "receipt");
+        int addedNew = 0;
+        if (newRec && newRec->type == J_ARR) {
+            for (J *ri = newRec->first; ri && addedNew < newOkCount; ri = ri->next, addedNew++) {
+                jPush(mergedRec, jCopy(ri));
+            }
+        }
+        bool saved = saveChromeCheckpoint(cpId, cpTarget, saveTabId, fullSteps, newCompleted, mergedRec, out, effDw, effWu, false);
+        unlockChromeCheckpoint(cpLockFd);
+        if (!saved) {
+            jSet(out, "ok", jBool(false));
+            jSet(out, "checkpointError", jStr(gErr ? gErr : "failed to save checkpoint"));
+            jSet(out, "resumedFromStep", jInt(prevDone));
+            jSet(out, "completedSteps", jInt(newCompleted));
+            jSet(out, "totalSteps", jInt(totalSteps));
+            printJson(out);
+            return 2;
+        }
+        jSet(out, "checkpointId", jStr(cpId));
+        jSet(out, "resumedFromStep", jInt(prevDone));
+        jSet(out, "completedSteps", jInt(newCompleted));
+        jSet(out, "totalSteps", jInt(totalSteps));
+        return formatChromeBatchOutput(out, remSteps, compact, wantSnap, true, cpId, newCompleted, totalSteps);
     }
     if (!strcmp(cmd, "fill")) {
         if (a.npos < 2 && setStr == NULL) return usageErr("fill <target> <json|-> (or --set @e1=value)");

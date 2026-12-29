@@ -351,7 +351,7 @@ static int needs_stdin(int argc, char **argv) {
     static const char *const eval_valued[] = {"--timeout", "--window", "--tab", NULL};
     static const char *const batch_valued[] = {
         "--timeout", "--window", "--tab", "--settle", "--wait-until", "--wait-text",
-        "--max-text", "--max", "--max-refs", "--max-nodes", NULL
+        "--max-text", "--max", "--max-refs", "--max-nodes", "--done-when", "--checkpoint", "--state-dir", "--query", NULL
     };
     const char *const *valued = NULL;
     int allow_win_tab = 0;
@@ -402,7 +402,7 @@ static int is_readonly_cmd(int argc, char **argv) {
         strcmp(c, "text") == 0 || strcmp(c, "read-all") == 0 || strcmp(c, "snapshot") == 0 ||
         strcmp(c, "snapshot-all") == 0 || strcmp(c, "wait-download") == 0 || strcmp(c, "doctor") == 0 ||
         strcmp(c, "apps") == 0 || strcmp(c, "inspect") == 0 || strcmp(c, "get") == 0 ||
-        strcmp(c, "ocr") == 0 || strcmp(c, "obstacles") == 0 ||
+        strcmp(c, "ocr") == 0 || strcmp(c, "obstacles") == 0 || strcmp(c, "inspect-resume") == 0 ||
         strcmp(c, "-h") == 0 || strcmp(c, "--help") == 0 || strcmp(c, "help") == 0 ||
         strcmp(c, "--version") == 0 || strcmp(c, "-v") == 0 || strcmp(c, "version") == 0) {
         return 1;
@@ -439,7 +439,8 @@ static int command_timeout_sec(int argc, char **argv) {
     const char *c = argv[0];
     int base = 60;
     if (strcmp(c, "wait") == 0 || strcmp(c, "wait-download") == 0 ||
-        strcmp(c, "fetch") == 0 || strcmp(c, "batch") == 0 || strcmp(c, "parallel") == 0 || strcmp(c, "screenshot") == 0) {
+        strcmp(c, "fetch") == 0 || strcmp(c, "batch") == 0 || strcmp(c, "resume") == 0 ||
+        strcmp(c, "parallel") == 0 || strcmp(c, "screenshot") == 0) {
         base = 180;
     }
     for (int i = 1; i + 1 < argc; i++) {
@@ -1193,11 +1194,40 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
         }
         int auto_start = !is_daemon_status_or_stop(pargc, pargv);
         int timeout_sec = command_timeout_sec(pargc, pargv);
+        char pipe_state_dir[PATH_MAX] = "";
+        char **send_argv = pargv;
+        int send_argc = pargc;
+        char **aug_argv = NULL;
+        if (strcmp(CTL_NAME, "mac-ax-ctl") == 0 && pargc >= 1 &&
+            (strcmp(pargv[0], "batch") == 0 || strcmp(pargv[0], "inspect-resume") == 0 || strcmp(pargv[0], "resume") == 0) &&
+            !(pargc >= 2 && strcmp(pargv[1], "--state-dir") == 0)) {
+            const char *st_env = getenv("MAC_USE_STATE_DIR");
+            const char *home = getenv("HOME");
+            if (st_env && *st_env) {
+                if (st_env[0] == '/') snprintf(pipe_state_dir, sizeof(pipe_state_dir), "%s", st_env);
+                else snprintf(pipe_state_dir, sizeof(pipe_state_dir), "%s/%s", cwd, st_env);
+            } else if (home && *home) {
+                snprintf(pipe_state_dir, sizeof(pipe_state_dir), "%s/.cache/mac-use", home);
+            }
+            if (pipe_state_dir[0]) {
+                aug_argv = (char **)malloc((size_t)(pargc + 3) * sizeof(char *));
+                if (aug_argv) {
+                    aug_argv[0] = pargv[0];
+                    aug_argv[1] = (char *)"--state-dir";
+                    aug_argv[2] = pipe_state_dir;
+                    for (int k = 1; k < pargc; k++) aug_argv[k + 2] = pargv[k];
+                    aug_argv[pargc + 2] = NULL;
+                    send_argv = aug_argv;
+                    send_argc = pargc + 2;
+                }
+            }
+        }
         size_t flen = 0;
-        uint8_t *frame = build_frame(cur_version, cwd, pstdin, pstdin_len, pargc, pargv, &flen);
+        uint8_t *frame = build_frame(cur_version, cwd, pstdin, pstdin_len, send_argc, send_argv, &flen);
         if (!frame) {
             const char *msg = "{\"ok\":false,\"error\":\"Request exceeds 32 MiB binary frame limit\"}\n";
             pipe_write_reply(1, "", 0, msg, strlen(msg));
+            free(aug_argv);
             for (int i = 0; i < pargc; i++) free(pargv[i]);
             free(pargv); free(pstdin);
             continue;
@@ -1236,7 +1266,7 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
                 if (wait_daemon_down(runtime_dir, sock_path) != 0) { sr = SEND_ERR_CONNECT; break; }
                 // C28: recompute version stamp and rebuild frame in case binary/runtime was reinstalled mid-pipe.
                 compute_version_stamp(daemon_path, cur_version, sizeof(cur_version));
-                uint8_t *new_frame = build_frame(cur_version, cwd, pstdin, pstdin_len, pargc, pargv, &flen);
+                uint8_t *new_frame = build_frame(cur_version, cwd, pstdin, pstdin_len, send_argc, send_argv, &flen);
                 if (!new_frame) { sr = SEND_ERR_CONNECT; break; }
                 free(frame);
                 frame = new_frame;
@@ -1281,7 +1311,7 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
             pipe_write_reply(2, "", 0, msg, strlen(msg));
         }
 
-        free(out_buf); free(err_buf); free(frame);
+        free(out_buf); free(err_buf); free(frame); free(aug_argv);
         for (int i = 0; i < pargc; i++) free(pargv[i]);
         free(pargv); free(pstdin);
         reap_spawned_daemons();
@@ -1333,7 +1363,7 @@ int main(int argc, char **argv) {
     const char *env_nd = getenv(NO_DAEMON_ENV);
     if (env_nd && strcmp(env_nd, "1") == 0) use_daemon = 0;
 
-    char **clean_argv = (char **)malloc((size_t)(argc + 1) * sizeof(char *));
+    char **clean_argv = (char **)malloc((size_t)(argc + 3) * sizeof(char *));
     if (!clean_argv) fail_json("Out of memory", 1);
     int clean_argc = 0;
     int wants_help = (argc < 2);
@@ -1360,6 +1390,34 @@ int main(int argc, char **argv) {
 
     if (!use_daemon) {
         exec_oneshot(daemon_path, clean_argc, clean_argv, NULL, 0);
+    }
+
+    // G13/C17: Forward the client's effective absolute state dir (MAC_USE_STATE_DIR or $HOME/.cache/mac-use)
+    // to warm mac-ax-ctld for checkpoint commands so clients never inherit the daemon's env or cwd.
+    char eff_state_dir[PATH_MAX] = "";
+    if (strcmp(CTL_NAME, "mac-ax-ctl") == 0 && clean_argc >= 1 &&
+        (strcmp(clean_argv[0], "batch") == 0 || strcmp(clean_argv[0], "inspect-resume") == 0 || strcmp(clean_argv[0], "resume") == 0) &&
+        !(clean_argc >= 2 && strcmp(clean_argv[1], "--state-dir") == 0)) {
+        const char *st_env = getenv("MAC_USE_STATE_DIR");
+        const char *home = getenv("HOME");
+        if (st_env && *st_env) {
+            if (st_env[0] == '/') {
+                snprintf(eff_state_dir, sizeof(eff_state_dir), "%s", st_env);
+            } else {
+                char cwdbuf[PATH_MAX];
+                if (getcwd(cwdbuf, sizeof(cwdbuf))) snprintf(eff_state_dir, sizeof(eff_state_dir), "%s/%s", cwdbuf, st_env);
+                else snprintf(eff_state_dir, sizeof(eff_state_dir), "%s", st_env);
+            }
+        } else if (home && *home) {
+            snprintf(eff_state_dir, sizeof(eff_state_dir), "%s/.cache/mac-use", home);
+        }
+        if (eff_state_dir[0]) {
+            for (int k = clean_argc; k >= 1; k--) clean_argv[k + 2] = clean_argv[k];
+            clean_argv[1] = (char *)"--state-dir";
+            clean_argv[2] = eff_state_dir;
+            clean_argc += 2;
+            clean_argv[clean_argc] = NULL;
+        }
     }
 
     char runtime_dir[PATH_MAX], sock_path[PATH_MAX];

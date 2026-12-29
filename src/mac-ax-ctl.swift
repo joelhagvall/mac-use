@@ -613,7 +613,9 @@ func usage() -> String {
       mac-ax-ctl launch <AppName|BundleId|Path.app> [--activate] [--hide]
       mac-ax-ctl inspect <AppName|pid:N> [--all-panes] [--limit 80] [--max-nodes 4000] [--window <substr>] [--query <regex>] [--all-roles] [--all-rows] [--enable-ax] [--compact] [--diff] [--state-ttl 60]
       mac-ax-ctl click <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--strict] [--visible] [--no-activate] [--inspect [--all-roles] [--query <regex>] [--compact] [--diff]] [--state-id <id>]
-      mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--compact] [--inspect [--all-roles] [--query <regex>] [--compact] [--diff]]
+      mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--done-when <json>] [--checkpoint <id>] [--compact] [--inspect [--all-roles] [--query <regex>] [--compact] [--diff]]
+      mac-ax-ctl inspect-resume <checkpoint-id> [--compact]
+      mac-ax-ctl resume <checkpoint-id> [--allow-submit] [--done-when <json>] [--no-activate] [--all-panes] [--compact] [--inspect [--all-roles] [--query <regex>] [--compact] [--diff]]
       mac-ax-ctl click-xy <x> <y> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--double] [--right] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl move-xy <x> <y> [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl drag-xy <x1> <y1> <x2> <y2> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--steps 12] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
@@ -3755,7 +3757,988 @@ func jsonStrictNumber(_ v: Any?) -> Double? {
     return d.isFinite ? d : nil
 }
 
-func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCwd: String? = nil, clientStdin: String? = nil) -> AxReturn {
+struct AxDoneWhenSpec {
+    let raw: [String: Any]
+    let idFilter: String?
+    let titleFilter: String?
+    let roleFilter: String?
+    let valueFilter: String?
+    let field: String
+    let textFilter: String?
+    let absentFilter: String?
+    let timeoutSec: Double
+    let ctrlMatcher: ((ControlInfo) -> Bool)?
+}
+
+func verifyPrivateDirReadOnly(_ dir: String) throws {
+    var st = stat()
+    if lstat(dir, &st) != 0 {
+        try fail("CHECKPOINT_DIR_MISSING: \(dir)", code: 2)
+    }
+    let dfd = Darwin.open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    if dfd < 0 { try fail("Refusing non-directory or symlink checkpoint dir '\(dir)'", code: 1) }
+    defer { Darwin.close(dfd) }
+    var fst = stat()
+    if fstat(dfd, &fst) != 0 || (fst.st_mode & S_IFMT) != S_IFDIR || fst.st_uid != getuid() {
+        try fail("Refusing foreign-owned checkpoint dir '\(dir)'", code: 1)
+    }
+    if (fst.st_mode & 0o77) != 0 {
+        try fail("Refusing insecure checkpoint dir permissions (expected 0700) '\(dir)'", code: 1)
+    }
+}
+
+func validateAxCheckpointId(_ id: String) throws {
+    if id.isEmpty || id.count > 64 || id == "." || id == ".." {
+        try fail("Invalid checkpoint id '\(id)' (use 1-64 chars from [A-Za-z0-9._-])", code: 1)
+    }
+    for scalar in id.unicodeScalars {
+        let v = scalar.value
+        let ok = (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 46 || v == 95 || v == 45
+        if !ok {
+            try fail("Invalid checkpoint id '\(id)' (use 1-64 chars from [A-Za-z0-9._-])", code: 1)
+        }
+    }
+}
+
+func resolveAxCheckpointPath(_ id: String, createDir: Bool, stateDirOverride: String? = nil) throws -> String {
+    try validateAxCheckpointId(id)
+    let env = ProcessInfo.processInfo.environment
+    let baseDir: String
+    if let sd = stateDirOverride, !sd.isEmpty {
+        baseDir = sd
+        // C18/G13: Warm-daemon clients forward default $HOME/.cache/mac-use via --state-dir; ensure ~/.cache exists when creating.
+        if createDir {
+            let parent = (baseDir as NSString).deletingLastPathComponent
+            if parent.hasSuffix("/.cache") { _ = mkdir(parent, 0o700) }
+        }
+    } else if let sd = env["MAC_USE_STATE_DIR"], !sd.isEmpty {
+        baseDir = sd
+    } else {
+        guard let home = env["HOME"], !home.isEmpty else {
+            try fail("HOME not set for checkpoint storage", code: 2)
+        }
+        let cacheDir = "\(home)/.cache"
+        if createDir { _ = mkdir(cacheDir, 0o700) }
+        baseDir = "\(home)/.cache/mac-use"
+    }
+    if createDir {
+        let dfd = verifyPrivateDir(baseDir)
+        if dfd < 0 { try fail("Cannot verify private checkpoint state dir '\(baseDir)'", code: 2) }
+        Darwin.close(dfd)
+    } else {
+        try verifyPrivateDirReadOnly(baseDir)
+    }
+    let cpDir = "\(baseDir)/checkpoints"
+    if createDir {
+        let dfd = verifyPrivateDir(cpDir)
+        if dfd < 0 { try fail("Cannot verify private checkpoints dir '\(cpDir)'", code: 2) }
+        Darwin.close(dfd)
+    } else {
+        try verifyPrivateDirReadOnly(cpDir)
+    }
+    return "\(cpDir)/ax-\(id).json"
+}
+
+func parseAxDoneWhenSpec(_ rawJSON: String) throws -> AxDoneWhenSpec {
+    guard let data = rawJSON.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        try fail("--done-when must be a JSON object", code: 1)
+    }
+    let allowedKeys = Set(["id", "title", "role", "value", "field", "text", "absent", "timeout"])
+    let allowedFields = Set(["auto", "AXValue", "AXTitle", "AXDescription", "AXEnabled", "AXRole", "AXSubrole", "AXIdentifier"])
+    for k in obj.keys {
+        if !allowedKeys.contains(k) {
+            try fail("--done-when has unsupported key '\(k)'", code: 1)
+        }
+    }
+    func optNonEmptyStr(_ key: String) throws -> String? {
+        guard let v = obj[key] else { return nil }
+        guard let s = v as? String, !s.isEmpty else {
+            try fail("--done-when '\(key)' must be a non-empty string", code: 1)
+        }
+        return s
+    }
+    let idf = try optNonEmptyStr("id")
+    let tf = try optNonEmptyStr("title")
+    let rf = try optNonEmptyStr("role")
+    var vf: String? = nil
+    if let rv = obj["value"] {
+        guard let s = rv as? String else { try fail("--done-when 'value' must be a string", code: 1) }
+        vf = s
+    }
+    let fld: String
+    if let rfld = obj["field"] {
+        guard let s = rfld as? String, allowedFields.contains(s) else {
+            try fail("--done-when unsupported field '\(rfld)'", code: 1)
+        }
+        fld = s
+    } else {
+        fld = "auto"
+    }
+    let txt = try optNonEmptyStr("text")
+    let abs = try optNonEmptyStr("absent")
+    var timeoutSec = 5.0
+    if let rt = obj["timeout"] {
+        guard let d = jsonStrictNumber(rt), d.isFinite, d >= 0.0, d <= 60.0 else {
+            try fail("--done-when 'timeout' must be a number between 0 and 60", code: 1)
+        }
+        timeoutSec = d
+    }
+    if idf == nil && tf == nil && vf == nil && txt == nil && abs == nil {
+        try fail("--done-when requires at least one of 'id', 'title', 'value', 'text', or 'absent'", code: 1)
+    }
+    // C2/G2: Compile control matcher upfront so invalid regex in 'title' fails with exit 1 before any mutation.
+    let needControl = (idf != nil || tf != nil || rf != nil || vf != nil)
+    let matcher: ((ControlInfo) -> Bool)? = needControl ? try makeMatcher(pattern: tf, idFilter: idf, roleFilter: rf) : nil
+    return AxDoneWhenSpec(raw: obj, idFilter: idf, titleFilter: tf, roleFilter: rf, valueFilter: vf, field: fld, textFilter: txt, absentFilter: abs, timeoutSec: timeoutSec, ctrlMatcher: matcher)
+}
+
+func loadAxCheckpoint(_ id: String, stateDirOverride: String? = nil) throws -> [String: Any] {
+    let path: String
+    do {
+        path = try resolveAxCheckpointPath(id, createDir: false, stateDirOverride: stateDirOverride)
+    } catch let e as AxReturn {
+        if e.code == 2 && e.stderr.contains("CHECKPOINT_DIR_MISSING") {
+            try fail("CHECKPOINT_NOT_FOUND: \(id)", code: 2)
+        }
+        throw e
+    }
+    let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
+    if fd < 0 {
+        if errno == ENOENT { try fail("CHECKPOINT_NOT_FOUND: \(id)", code: 2) }
+        try fail("Cannot open checkpoint '\(id)'", code: 1)
+    }
+    defer { Darwin.close(fd) }
+    var st = stat()
+    if fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_uid != getuid() {
+        try fail("Refusing non-regular or foreign-owned checkpoint '\(id)'", code: 1)
+    }
+    if (st.st_mode & 0o77) != 0 {
+        try fail("Refusing insecure checkpoint file permissions (expected 0600) '\(id)'", code: 1)
+    }
+    if st.st_size <= 0 || st.st_size > 4 * 1024 * 1024 {
+        try fail("Invalid checkpoint file size for '\(id)'", code: 1)
+    }
+    let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+    let data = fh.readDataToEndOfFile()
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        try fail("Corrupt checkpoint JSON for '\(id)'", code: 1)
+    }
+    return obj
+}
+
+// G20: Non-blocking per-checkpoint advisory lock covering load + running transition.
+// Returns fd >= 0 on success, throws AxReturn(3) if already locked by another run.
+func lockAxCheckpoint(_ id: String, stateDirOverride: String? = nil) throws -> Int32 {
+    let path = try resolveAxCheckpointPath(id, createDir: true, stateDirOverride: stateDirOverride)
+    let lockPath = path + ".lock"
+    let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    if fd < 0 {
+        try fail("Cannot open checkpoint lock for '\(id)': \(String(cString: strerror(errno)))", code: 2)
+    }
+    _ = fchmod(fd, 0o600)
+    if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        let e = errno
+        Darwin.close(fd)
+        if e == EWOULDBLOCK || e == EAGAIN {
+            let locked: [String: Any] = ["ok": false, "checkpointId": id, "error": "CHECKPOINT_LOCKED"]
+            let data = (try? JSONSerialization.data(withJSONObject: locked, options: [.sortedKeys])) ?? Data()
+            let s = (String(data: data, encoding: .utf8) ?? "{\"ok\":false,\"error\":\"CHECKPOINT_LOCKED\"}") + "\n"
+            throw AxReturn(code: 3, stdout: s, stderr: "")
+        }
+        try fail("Cannot lock checkpoint '\(id)': \(String(cString: strerror(e)))", code: 2)
+    }
+    return fd
+}
+
+func unlockAxCheckpoint(_ fd: Int32) {
+    if fd >= 0 {
+        _ = flock(fd, LOCK_UN)
+        Darwin.close(fd)
+    }
+}
+
+@discardableResult
+func saveAxCheckpoint(
+    id: String,
+    stateDirOverride: String?,
+    appSpec: String,
+    windowFilter: String?,
+    allPanes: Bool,
+    noActivate: Bool,
+    totalSteps: Int,
+    completedSteps: Int,
+    completedReceipt: [[String: Any]],
+    remainingSteps: [[String: Any]],
+    out: [String: Any]?,
+    doneWhenRaw: [String: Any]?,
+    isRunning: Bool = false
+) -> Bool {
+    guard let path = try? resolveAxCheckpointPath(id, createDir: true, stateDirOverride: stateDirOverride) else { return false }
+    let ok = !isRunning && ((out?["ok"] as? Bool) == true)
+    let indet = !isRunning && ((out?["indeterminate"] as? Bool) == true)
+    let errStr = (!isRunning ? (out?["error"] as? String) : nil) ?? ""
+    let status = isRunning ? "running" : (indet ? "indeterminate" : (ok ? "completed" : (errStr == "DONE_WHEN_FAILED" ? "done_when_failed" : "failed")))
+    let nextAct = (isRunning || indet) ? "inspect" : (ok ? "completed" : ((completedSteps >= totalSteps && doneWhenRaw != nil) ? "verify-done" : "resume"))
+
+    var safeRec: [[String: Any]] = []
+    for r in completedReceipt.prefix(completedSteps) {
+        var entry: [String: Any] = [:]
+        if let s = r["step"] { entry["step"] = s }
+        if let o = r["op"] { entry["op"] = o }
+        if let okv = r["ok"] { entry["ok"] = okv }
+        if let m = r["matched"] { entry["matched"] = m }
+        if let rl = r["role"] { entry["role"] = rl }
+        if let f = r["field"] { entry["field"] = f }
+        safeRec.append(entry)
+    }
+
+    var cp: [String: Any] = [
+        "version": 1,
+        "tool": "mac-ax-ctl",
+        "checkpointId": id,
+        "status": status,
+        "app": appSpec,
+        "allPanes": allPanes,
+        "noActivate": noActivate,
+        "totalSteps": totalSteps,
+        "completedSteps": completedSteps,
+        "nextAction": nextAct,
+        "completedReceipt": safeRec,
+        "remainingSteps": ok ? [] : remainingSteps
+    ]
+    if let wf = windowFilter, !wf.isEmpty { cp["windowFilter"] = wf }
+    if !ok && !isRunning, let o = out {
+        if let fs = o["failedStep"] { cp["failedStep"] = fs }
+        if !errStr.isEmpty { cp["error"] = errStr }
+    }
+    // G4: Clear raw doneWhen once completed so no sensitive values linger on disk.
+    if !ok, let dw = doneWhenRaw { cp["doneWhen"] = dw }
+    if !isRunning, let dwr = out?["doneWhen"] { cp["doneWhenResult"] = dwr }
+
+    guard let data = try? JSONSerialization.data(withJSONObject: cp, options: [.sortedKeys]) else { return false }
+    var outData = data
+    outData.append(0x0A)
+    var tmpl = Array("\(path).tmp.XXXXXX".utf8CString)
+    let fd = mkstemp(&tmpl)
+    if fd < 0 { return false }
+    let tmpPath = String(cString: tmpl)
+    _ = fchmod(fd, 0o600)
+    let wroteAll = outData.withUnsafeBytes { rawBuf -> Bool in
+        guard let base = rawBuf.baseAddress else { return false }
+        var off = 0
+        while off < outData.count {
+            let w = Darwin.write(fd, base.advanced(by: off), outData.count - off)
+            if w > 0 { off += w }
+            else if w < 0 && errno == EINTR { continue }
+            else { return false }
+        }
+        return true
+    }
+    let closed = Darwin.close(fd) == 0
+    if !wroteAll || !closed {
+        Darwin.unlink(tmpPath)
+        return false
+    }
+    if Darwin.rename(tmpPath, path) != 0 {
+        Darwin.unlink(tmpPath)
+        return false
+    }
+    return true
+}
+
+func evaluateAxDoneWhen(
+    axApp: AXUIElement,
+    appName: String,
+    preferredWindow: AXUIElement?,
+    windowFilter: String?,
+    allPanes: Bool,
+    maxNodes: Int,
+    spec: AxDoneWhenSpec,
+    cancelCheck: () -> String?
+) -> [String: Any] {
+    let tStart = nowMs()
+    let deadline = tStart + spec.timeoutSec * 1000.0
+    var polls = 0
+    var lastFailed: [String] = []
+    var passed = false
+    let needControl = (spec.ctrlMatcher != nil)
+
+    while true {
+        if cancelCheck() != nil {
+            lastFailed = ["cancelled"]
+            break
+        }
+        polls += 1
+        var failed: [String] = []
+        let win: AXUIElement?
+        if let pw = preferredWindow {
+            win = pw
+        } else {
+            win = try? pickWindow(appElement: axApp, appName: appName, windowFilter: windowFilter).0
+        }
+        if let w = win {
+            // C1/G3: Scan up to maxNodes (not a hardcoded 200 cap) and treat hitLimit as incomplete for absent checks.
+            let res = scanWindow(window: w, allPanes: allPanes, maxNodes: maxNodes, limit: maxNodes, allRoles: true, pruneAbove: nil, filter: nil)
+            if needControl, let m = spec.ctrlMatcher {
+                var matchedCtrl: ControlInfo? = nil
+                for c in res.controls {
+                    if !m(c) { continue }
+                    if let expectedVal = spec.valueFilter {
+                        let got = readAxFieldChecked(c.element, field: spec.field)
+                        if got.error == .success {
+                            let valOk = expectedVal.isEmpty ? got.value.isEmpty : got.value.contains(expectedVal)
+                            if valOk { matchedCtrl = c; break }
+                        }
+                    } else {
+                        matchedCtrl = c
+                        break
+                    }
+                }
+                if matchedCtrl == nil {
+                    failed.append(spec.valueFilter != nil ? "value" : "control")
+                }
+            }
+            if let needle = spec.textFilter {
+                var found = false
+                for c in res.controls {
+                    if c.haystack.contains(needle) || c.title.contains(needle) || c.desc.contains(needle) {
+                        found = true; break
+                    }
+                    let got = readAxFieldChecked(c.element, field: "auto")
+                    if got.error == .success && got.value.contains(needle) {
+                        found = true; break
+                    }
+                }
+                if !found { failed.append("text") }
+            }
+            if let absNeedle = spec.absentFilter {
+                var found = false
+                var valueReadErrors = 0
+                for c in res.controls {
+                    if c.haystack.contains(absNeedle) || c.title.contains(absNeedle) || c.desc.contains(absNeedle) {
+                        found = true; break
+                    }
+                    // G3: Read AXValue explicitly (not 'auto', which falls back to AXTitle/AXDescription and masks hard AXValue read errors).
+                    let (valRaw, valErr) = fetchSingleAttributeChecked(c.element, kAXValueAttribute)
+                    if valErr == .success {
+                        if stringValue(of: valRaw).contains(absNeedle) { found = true; break }
+                    } else if valErr != .attributeUnsupported && valErr != .noValue {
+                        valueReadErrors += 1
+                    }
+                }
+                if found || res.truncated || res.hitLimit || res.readErrors > 0 || valueReadErrors > 0 {
+                    failed.append("absent")
+                }
+            }
+        } else {
+            failed.append("window")
+        }
+        lastFailed = failed
+        if failed.isEmpty {
+            passed = true
+            break
+        }
+        if spec.timeoutSec == 0.0 || nowMs() >= deadline { break }
+        usleep(50_000)
+    }
+    return [
+        "passed": passed,
+        "waitedMs": Int((nowMs() - tStart).rounded()),
+        "polls": polls,
+        "failedChecks": lastFailed
+    ]
+}
+
+func executeAxBatch(
+    appSpec: String,
+    parsed: [[String: Any]],
+    stepOffset: Int,
+    totalSteps: Int,
+    prevCompletedReceipt: [[String: Any]],
+    windowFilter: String?,
+    allPanes: Bool,
+    noActivate: Bool,
+    allowSubmit: Bool,
+    inspectAfter: Bool,
+    inspectAllRoles: Bool,
+    inspectQuery: String?,
+    compactInspect: Bool,
+    diffInspect: Bool,
+    maxNodes: Int,
+    doneWhen: AxDoneWhenSpec?,
+    checkpointId: String?,
+    stateDirOverride: String?,
+    isResume: Bool,
+    isDaemon: Bool,
+    clientFd: Int32
+) throws -> AxReturn {
+    guard parsed.count <= 64 else {
+        try fail("batch supports at most 64 steps per call (got \(parsed.count))", code: 1)
+    }
+    let allowedGetFields = Set(["auto", "AXValue", "AXTitle", "AXDescription", "AXEnabled", "AXRole", "AXSubrole", "AXIdentifier"])
+    struct CompiledBatchStep {
+        let op: String
+        let allPanes: Bool
+        let visible: Bool
+        let strict: Bool
+        let optional: Bool
+        let allowSubmit: Bool
+        let verify: Bool
+        let idFilter: String?
+        let roleFilter: String?
+        let value: String
+        let replaceStr: String?
+        let withStr: String?
+        let appendStr: String?
+        let field: String
+        let sleepMs: Double
+        let matcher: ((ControlInfo) -> Bool)?
+    }
+    func parseOptBool(_ st: [String: Any], _ key: String, defaultVal: Bool, idx: Int) throws -> Bool {
+        guard let raw = st[key] else { return defaultVal }
+        guard let b = jsonStrictBool(raw) else {
+            try fail("batch step \(idx) '\(key)' must be a JSON boolean", code: 1)
+        }
+        return b
+    }
+    var hasMutatingStep = false
+    var compiledSteps: [CompiledBatchStep] = []
+    compiledSteps.reserveCapacity(parsed.count)
+    for (localIdx, st) in parsed.enumerated() {
+        let idx = stepOffset + localIdx
+        guard let op = st["op"] as? String, !op.isEmpty else {
+            try fail("batch step \(idx) missing string 'op'", code: 1)
+        }
+        let stepAllPanes = try parseOptBool(st, "allPanes", defaultVal: allPanes, idx: idx)
+        let stepVisible = try parseOptBool(st, "visible", defaultVal: false, idx: idx)
+        let stepStrict = try parseOptBool(st, "strict", defaultVal: false, idx: idx)
+        let stepOptional = try parseOptBool(st, "optional", defaultVal: false, idx: idx)
+        let stepAllowSubmit = try parseOptBool(st, "allowSubmit", defaultVal: false, idx: idx)
+        let stepVerify = try parseOptBool(st, "verify", defaultVal: true, idx: idx)
+        switch op {
+        case "click":
+            hasMutatingStep = true
+            let pat = st["pattern"] as? String ?? st["query"] as? String
+            let idf = st["id"] as? String
+            let rf = st["role"] as? String
+            if (pat == nil || pat!.isEmpty) && (idf == nil || idf!.isEmpty) {
+                try fail("batch step \(idx) (click) requires 'pattern'/'query' or 'id'", code: 1)
+            }
+            let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
+            compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: stepOptional, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", replaceStr: nil, withStr: nil, appendStr: nil, field: "AXValue", sleepMs: 0, matcher: m))
+        case "set":
+            hasMutatingStep = true
+            guard let valStr = st["value"] as? String else {
+                try fail("batch step \(idx) (set) requires string 'value'", code: 1)
+            }
+            let pat = st["pattern"] as? String ?? st["query"] as? String
+            let idf = st["id"] as? String
+            let rf = st["role"] as? String
+            if (pat == nil || pat!.isEmpty) && (idf == nil || idf!.isEmpty) && (rf == nil || rf!.isEmpty) {
+                try fail("batch step \(idx) (set) requires 'pattern'/'query', 'id', or 'role'", code: 1)
+            }
+            let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
+            compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: valStr, replaceStr: nil, withStr: nil, appendStr: nil, field: "AXValue", sleepMs: 0, matcher: m))
+        case "edit":
+            hasMutatingStep = true
+            var repS: String? = nil
+            var withS: String? = nil
+            var appS: String? = nil
+            if let rawRep = st["replace"] {
+                guard let s = rawRep as? String, !s.isEmpty else {
+                    try fail("batch step \(idx) (edit) 'replace' must be a non-empty string", code: 1)
+                }
+                repS = s
+            }
+            if let rawWith = st["with"] {
+                guard let s = rawWith as? String else {
+                    try fail("batch step \(idx) (edit) 'with' must be a string", code: 1)
+                }
+                withS = s
+            }
+            if let rawApp = st["append"] {
+                guard let s = rawApp as? String else {
+                    try fail("batch step \(idx) (edit) 'append' must be a string", code: 1)
+                }
+                appS = s
+            }
+            if (repS != nil) != (withS != nil) {
+                try fail("batch step \(idx) (edit) requires both 'replace' and 'with' together", code: 1)
+            }
+            if repS == nil && appS == nil {
+                try fail("batch step \(idx) (edit) requires 'replace'+'with' and/or 'append'", code: 1)
+            }
+            let pat = st["pattern"] as? String ?? st["query"] as? String
+            let idf = st["id"] as? String
+            let rf = st["role"] as? String
+            if (pat == nil || pat!.isEmpty) && (idf == nil || idf!.isEmpty) && (rf == nil || rf!.isEmpty) {
+                try fail("batch step \(idx) (edit) requires 'pattern'/'query', 'id', or 'role'", code: 1)
+            }
+            let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
+            compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", replaceStr: repS, withStr: withS, appendStr: appS, field: "AXValue", sleepMs: 0, matcher: m))
+        case "get":
+            let pat = st["pattern"] as? String ?? st["query"] as? String
+            let idf = st["id"] as? String
+            let rf = st["role"] as? String
+            if (pat == nil || pat!.isEmpty) && (idf == nil || idf!.isEmpty) && (rf == nil || rf!.isEmpty) {
+                try fail("batch step \(idx) (get) requires 'pattern'/'query', 'id', or 'role'", code: 1)
+            }
+            let fld: String
+            if let rawF = st["field"] {
+                guard let fs = rawF as? String, allowedGetFields.contains(fs) else {
+                    try fail("batch step \(idx) (get) unsupported field '\(rawF)'. Allowed: \(allowedGetFields.sorted().joined(separator: ", "))", code: 1)
+                }
+                fld = fs
+            } else {
+                fld = "AXValue"
+            }
+            let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
+            compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", replaceStr: nil, withStr: nil, appendStr: nil, field: fld, sleepMs: 0, matcher: m))
+        case "sleep":
+            guard let ms = jsonStrictNumber(st["ms"]), ms >= 0, ms <= 5000 else {
+                try fail("batch step \(idx) (sleep) requires numeric 'ms' in 0..5000", code: 1)
+            }
+            compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: false, verify: false, idFilter: nil, roleFilter: nil, value: "", replaceStr: nil, withStr: nil, appendStr: nil, field: "AXValue", sleepMs: ms, matcher: nil))
+        default:
+            try fail("batch step \(idx) has unsupported op '\(op)' (supported: click, set, edit, get, sleep)", code: 1)
+        }
+    }
+    try requireTrust()
+    let cancelCheck = makeCancelCheck(isDaemon: isDaemon, clientFd: clientFd)
+    let t0 = nowMs()
+    // C8/G7: Resolve target app BEFORE pre-writing 'running' so a closed app on resume never locks the checkpoint.
+    let resolved = try resolveApp(appSpec)
+    let axApp = AXUIElementCreateApplication(resolved.pid)
+    AXUIElementSetMessagingTimeout(axApp, 1.0)
+    let appName = resolved.name
+    let isBackgroundTarget = noActivate && (resolved.pid != currentFocusedPid())
+
+    var ownLockFd: Int32 = -1
+    if let cpId = checkpointId, !isResume {
+        ownLockFd = try lockAxCheckpoint(cpId, stateDirOverride: stateDirOverride)
+    }
+    defer { unlockAxCheckpoint(ownLockFd) }
+
+    if let cpId = checkpointId {
+        // C8/G7: Pre-write running state before any mutation to verify writability and block blind replay on kill/timeout.
+        if !saveAxCheckpoint(
+            id: cpId, stateDirOverride: stateDirOverride, appSpec: appSpec, windowFilter: windowFilter,
+            allPanes: allPanes, noActivate: noActivate, totalSteps: totalSteps, completedSteps: stepOffset,
+            completedReceipt: prevCompletedReceipt, remainingSteps: parsed, out: nil, doneWhenRaw: doneWhen?.raw, isRunning: true
+        ) {
+            try fail("Failed to save running checkpoint '\(cpId)' before execution", code: 2)
+        }
+    }
+
+    var lastStepWindow: AXUIElement? = nil
+    var stepResults: [[String: Any]] = []
+    var failedStep: Int? = nil
+    var failErr: String? = nil
+    var failCode = 3
+    var didActivate = false
+    var indeterminate = false
+
+    let runBatchBody: () throws -> Void = {
+        for (localIdx, step) in compiledSteps.enumerated() {
+            let idx = stepOffset + localIdx
+            // G14: Abort immediately if the client/MCP disconnected so delayed mutations never fire after timeout.
+            if let reason = cancelCheck() {
+                failedStep = idx; failErr = "Cancelled (\(reason)) before step \(idx)"; failCode = 2
+                stepResults.append(["step": idx, "op": step.op, "ok": false, "error": failErr!])
+                break
+            }
+            if step.op == "sleep" {
+                let sEnd = nowMs() + step.sleepMs
+                var cancelledSleep: String? = nil
+                while nowMs() < sEnd {
+                    if let reason = cancelCheck() { cancelledSleep = reason; break }
+                    let remMs = sEnd - nowMs()
+                    let sliceUs = useconds_t(min(25.0, max(1.0, remMs)) * 1000.0)
+                    usleep(sliceUs)
+                }
+                if let reason = cancelledSleep {
+                    failedStep = idx; failErr = "Cancelled (\(reason)) during sleep in step \(idx)"; failCode = 2
+                    stepResults.append(["step": idx, "op": "sleep", "ok": false, "error": failErr!])
+                    break
+                }
+                stepResults.append(["step": idx, "op": "sleep", "ok": true, "ms": Int(step.sleepMs.rounded())])
+                continue
+            }
+            let win: AXUIElement
+            do {
+                (win, _) = try pickWindow(appElement: axApp, appName: appName, windowFilter: windowFilter)
+            } catch let e as AxReturn {
+                let payload = try? JSONSerialization.jsonObject(with: Data(e.stderr.utf8)) as? [String: Any]
+                let msg = payload?["error"] as? String ?? (e.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No window available in step \(idx)" : e.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+                failedStep = idx; failErr = msg; failCode = Int(e.code)
+                stepResults.append(["step": idx, "op": step.op, "ok": false, "error": msg])
+                break
+            }
+            lastStepWindow = win
+            let matcher = step.matcher!
+            let checkAmbig = step.strict || step.idFilter != nil
+            if step.op == "click" {
+                let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: (step.idFilter != nil || step.roleFilter != nil), pruneAbove: step.visible ? 0 : nil, filter: matcher)
+                if res.controls.isEmpty {
+                    if step.optional && !res.truncated && res.readErrors == 0 {
+                        stepResults.append(["step": idx, "op": "click", "ok": true, "skipped": true])
+                        continue
+                    }
+                    if step.optional {
+                        failedStep = idx; failErr = "Scan incomplete (truncated=\(res.truncated), readErrors=\(res.readErrors)); refusing optional skip in step \(idx)"; failCode = 4
+                    } else {
+                        failedStep = idx; failErr = "No control matched in step \(idx)"; failCode = 3
+                    }
+                    stepResults.append(["step": idx, "op": "click", "ok": false, "error": failErr!])
+                    break
+                }
+                if checkAmbig && (res.controls.count > 1 || res.truncated || res.readErrors > 0) {
+                    failedStep = idx; failErr = "Ambiguous or incomplete scan in step \(idx)"; failCode = 4
+                    stepResults.append(["step": idx, "op": "click", "ok": false, "error": failErr!])
+                    break
+                }
+                let target = res.controls[0]
+                let stepAllow = allowSubmit && step.allowSubmit
+                var isDestructive = axIsDestructiveLabel(target.haystack)
+                if !isDestructive && !target.id.isEmpty {
+                    isDestructive = axIsDestructiveLabel(target.id) || axIsDestructiveLabel(normalizeAxIdentifierForGuard(target.id))
+                }
+                if !isDestructive {
+                    let (helpRaw, helpErr) = fetchSingleAttributeChecked(target.element, kAXHelpAttribute)
+                    if helpErr == .success {
+                        let helpStr = stringValue(of: helpRaw)
+                        if !helpStr.isEmpty && axIsDestructiveLabel(helpStr) {
+                            isDestructive = true
+                        }
+                    }
+                }
+                if !stepAllow && isDestructive {
+                    let guardLbl = target.haystack.isEmpty ? target.id : target.haystack
+                    failedStep = idx; failErr = "SUBMIT_GUARD: destructive control '\(guardLbl)' blocked without --allow-submit and step allowSubmit:true"; failCode = 4
+                    stepResults.append(["step": idx, "op": "click", "ok": false, "blocked": true, "reason": "SUBMIT_GUARD", "label": guardLbl])
+                    break
+                }
+                // G14: Re-check cancellation right before activating or pressing after potentially slow scanWindow/attribute reads.
+                if let reason = cancelCheck() {
+                    failedStep = idx; failErr = "Cancelled (\(reason)) before click in step \(idx)"; failCode = 2
+                    stepResults.append(["step": idx, "op": "click", "ok": false, "error": failErr!])
+                    break
+                }
+                if !noActivate && !didActivate {
+                    _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                    _ = resolved.runningApp?.activate(options: [])
+                    didActivate = true
+                    // G14: Re-check cancellation right after activation before AXPress in case activation blocked past MCP timeout.
+                    if let reason = cancelCheck() {
+                        failedStep = idx; failErr = "Cancelled (\(reason)) after activate before click in step \(idx)"; failCode = 2
+                        stepResults.append(["step": idx, "op": "click", "ok": false, "error": failErr!])
+                        break
+                    }
+                }
+                let pressErr = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
+                _ = gStateStore.bumpEpoch(for: resolved.pid)
+                if pressErr != .success {
+                    // C16: .cannotComplete can occur after AXPress triggered a modal/timeout; refuse blind replay on resume.
+                    if pressErr == .cannotComplete { indeterminate = true }
+                    failedStep = idx; failErr = "AXPress failed with AXError \(pressErr.rawValue) on '\(target.haystack)'"; failCode = 3
+                    stepResults.append(["step": idx, "op": "click", "ok": false, "error": failErr!])
+                    break
+                }
+                stepResults.append(["step": idx, "op": "click", "ok": true, "matched": target.haystack, "role": target.role, "id": target.id])
+            } else if step.op == "set" {
+                let newVal = step.value
+                let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: true, pruneAbove: step.visible ? 0 : nil, filter: matcher)
+                if res.controls.isEmpty {
+                    failedStep = idx; failErr = "No element matched for set in step \(idx)"; failCode = 3
+                    stepResults.append(["step": idx, "op": "set", "ok": false, "error": failErr!])
+                    break
+                }
+                if checkAmbig && (res.controls.count > 1 || res.truncated || res.readErrors > 0) {
+                    failedStep = idx; failErr = "Ambiguous or incomplete scan for set in step \(idx)"; failCode = 4
+                    stepResults.append(["step": idx, "op": "set", "ok": false, "error": failErr!])
+                    break
+                }
+                let target = res.controls[0]
+                if let reason = cancelCheck() {
+                    failedStep = idx; failErr = "Cancelled (\(reason)) before set in step \(idx)"; failCode = 2
+                    stepResults.append(["step": idx, "op": "set", "ok": false, "error": failErr!])
+                    break
+                }
+                let setErr = AXUIElementSetAttributeValue(target.element, kAXValueAttribute as CFString, newVal as CFTypeRef)
+                _ = gStateStore.bumpEpoch(for: resolved.pid)
+                if setErr != .success {
+                    // G22: Match edit's indeterminate handling when AXSetValue outcome is unknown (.cannotComplete).
+                    if setErr == .cannotComplete { indeterminate = true }
+                    failedStep = idx; failErr = "AXSetValue failed with AXError \(setErr.rawValue)"; failCode = 3
+                    stepResults.append(["step": idx, "op": "set", "ok": false, "error": failErr!])
+                    break
+                }
+                var verified = false
+                var readBack = newVal
+                if step.verify {
+                    let waitStart = nowMs()
+                    while nowMs() - waitStart < 300.0 {
+                        let (raw, rErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
+                        if rErr == .success {
+                            readBack = stringValue(of: raw)
+                            if readBack == newVal { verified = true; break }
+                        }
+                        usleep(25_000)
+                    }
+                }
+                let stepOk = !step.verify || verified
+                var entry: [String: Any] = ["step": idx, "op": "set", "ok": stepOk, "matched": target.haystack, "role": target.role, "verified": verified]
+                if !stepOk {
+                    // G22: AXSetValue already wrote to the field; refuse blind replay on resume.
+                    indeterminate = true
+                    entry["readBack"] = readBack
+                    failedStep = idx; failErr = "set verification mismatch in step \(idx)"; failCode = 3
+                }
+                stepResults.append(entry)
+                if !stepOk { break }
+            } else if step.op == "edit" {
+                let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: true, pruneAbove: step.visible ? 0 : nil, filter: matcher)
+                if res.controls.isEmpty {
+                    failedStep = idx; failErr = "No element matched for edit in step \(idx)"; failCode = 3
+                    stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                    break
+                }
+                if checkAmbig && (res.controls.count > 1 || res.truncated || res.readErrors > 0) {
+                    failedStep = idx; failErr = "Ambiguous or incomplete scan for edit in step \(idx)"; failCode = 4
+                    stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                    break
+                }
+                let target = res.controls[0]
+                let (curRaw, curErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
+                if curErr != .success && curErr != .noValue {
+                    failedStep = idx; failErr = "Failed to read AXValue before edit in step \(idx) (AXError \(curErr.rawValue))"; failCode = 3
+                    stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                    break
+                }
+                var nextVal = stringValue(of: curRaw)
+                if let rep = step.replaceStr, let withS = step.withStr {
+                    if !rep.isEmpty && !nextVal.contains(rep) {
+                        // C12/G4: Never embed raw replace payload into error strings that may land in checkpoints.
+                        failedStep = idx; failErr = "edit replace target not found in step \(idx)"; failCode = 3
+                        stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                        break
+                    }
+                    if !rep.isEmpty { nextVal = nextVal.replacingOccurrences(of: rep, with: withS) }
+                }
+                if let appS = step.appendStr { nextVal += appS }
+                if let reason = cancelCheck() {
+                    failedStep = idx; failErr = "Cancelled (\(reason)) before edit in step \(idx)"; failCode = 2
+                    stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                    break
+                }
+                let setErr = AXUIElementSetAttributeValue(target.element, kAXValueAttribute as CFString, nextVal as CFTypeRef)
+                _ = gStateStore.bumpEpoch(for: resolved.pid)
+                if setErr != .success {
+                    if setErr == .cannotComplete { indeterminate = true }
+                    failedStep = idx; failErr = "AXSetValue failed in edit step \(idx) with AXError \(setErr.rawValue)"; failCode = 3
+                    stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                    break
+                }
+                var verified = false
+                var readBack = nextVal
+                if step.verify {
+                    let waitStart = nowMs()
+                    while nowMs() - waitStart < 300.0 {
+                        let (raw, rErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
+                        if rErr == .success {
+                            readBack = stringValue(of: raw)
+                            if readBack == nextVal { verified = true; break }
+                        }
+                        usleep(25_000)
+                    }
+                }
+                let stepOk = !step.verify || verified
+                var entry: [String: Any] = ["step": idx, "op": "edit", "ok": stepOk, "matched": target.haystack, "role": target.role, "value": readBack, "verified": verified]
+                if !stepOk {
+                    // C16: AXSetValue already wrote to the field (e.g. app normalized an append); refuse blind replay on resume.
+                    indeterminate = true
+                    entry["readBack"] = readBack
+                    failedStep = idx; failErr = "edit verification mismatch in step \(idx)"; failCode = 3
+                }
+                stepResults.append(entry)
+                if !stepOk { break }
+            } else if step.op == "get" {
+                let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: true, pruneAbove: step.visible ? 0 : nil, filter: matcher)
+                if res.controls.isEmpty {
+                    failedStep = idx; failErr = "No element matched for get in step \(idx)"; failCode = 3
+                    stepResults.append(["step": idx, "op": "get", "ok": false, "error": failErr!])
+                    break
+                }
+                if checkAmbig && (res.controls.count > 1 || res.truncated || res.readErrors > 0) {
+                    failedStep = idx; failErr = "Ambiguous or incomplete scan for get in step \(idx)"; failCode = 4
+                    stepResults.append(["step": idx, "op": "get", "ok": false, "error": failErr!])
+                    break
+                }
+                let target = res.controls[0]
+                let got = readAxFieldChecked(target.element, field: step.field)
+                if got.error != .success {
+                    failedStep = idx; failErr = "Failed to read \(step.field) in step \(idx) (AXError \(got.error.rawValue))"; failCode = 3
+                    stepResults.append(["step": idx, "op": "get", "ok": false, "error": failErr!])
+                    break
+                }
+                stepResults.append(["step": idx, "op": "get", "ok": true, "matched": target.haystack, "role": target.role, "field": got.field, "value": got.value])
+            }
+        }
+    }
+
+    do {
+        if hasMutatingStep && !noActivate {
+            try withOsInputLock {
+                try gStateStore.withPidMutationLock(resolved.pid) {
+                    try runBatchBody()
+                }
+            }
+        } else {
+            try gStateStore.withPidMutationLock(resolved.pid) {
+                try runBatchBody()
+            }
+        }
+    } catch {
+        // C8/G7: If acquiring a lock threw before any step ran, restore non-running resumable state.
+        if let cpId = checkpointId, stepResults.isEmpty {
+            let restoreOut: [String: Any] = [
+                "ok": false,
+                "error": (parsed.isEmpty && doneWhen != nil) ? "DONE_WHEN_FAILED" : "Interrupted before step execution"
+            ]
+            _ = saveAxCheckpoint(
+                id: cpId, stateDirOverride: stateDirOverride, appSpec: appSpec, windowFilter: windowFilter,
+                allPanes: allPanes, noActivate: noActivate, totalSteps: totalSteps, completedSteps: stepOffset,
+                completedReceipt: prevCompletedReceipt, remainingSteps: parsed, out: restoreOut, doneWhenRaw: doneWhen?.raw, isRunning: false
+            )
+        }
+        throw error
+    }
+
+    var doneWhenResult: [String: Any]? = nil
+    var doneWhenFailed = false
+    if failedStep == nil, let dw = doneWhen {
+        let dwRes = evaluateAxDoneWhen(
+            axApp: axApp, appName: appName,
+            preferredWindow: isBackgroundTarget ? lastStepWindow : nil,
+            windowFilter: windowFilter, allPanes: allPanes, maxNodes: maxNodes, spec: dw, cancelCheck: cancelCheck
+        )
+        doneWhenResult = dwRes
+        if (dwRes["passed"] as? Bool) != true {
+            doneWhenFailed = true
+            failErr = "DONE_WHEN_FAILED"
+            failCode = 3
+        }
+    }
+
+    let overallOk = (failedStep == nil && !doneWhenFailed)
+    var out: [String: Any] = [
+        "ok": overallOk,
+        "app": appName,
+        "pid": Int(resolved.pid),
+        "steps": stepResults,
+        "totalMs": Int((nowMs() - t0).rounded())
+    ]
+    if indeterminate { out["indeterminate"] = true }
+    if let dwr = doneWhenResult { out["doneWhen"] = dwr }
+    if let fs = failedStep {
+        out["failedStep"] = fs
+        out["error"] = failErr ?? "Batch step failed"
+    } else if doneWhenFailed {
+        out["error"] = "DONE_WHEN_FAILED"
+    }
+
+    if inspectAfter && (failedStep == nil || doneWhenFailed) {
+        var options = InspectOptions()
+        options.allPanes = allPanes
+        options.allRoles = inspectAllRoles
+        options.query = inspectQuery
+        options.compact = compactInspect
+        options.diff = diffInspect
+        options.maxNodes = maxNodes
+        do {
+            let obsWin: AXUIElement? = isBackgroundTarget ? lastStepWindow : nil
+            let obs = try observeWindow(resolved: resolved, window: obsWin, windowFilter: obsWin == nil ? windowFilter : nil, options: options, isDaemon: isDaemon, settleMs: 300)
+            out["observation"] = obs.compactText ?? obs.dict
+        } catch let e as AxReturn {
+            out["observation"] = NSNull()
+            let payload = try? JSONSerialization.jsonObject(with: Data(e.stderr.utf8)) as? [String: Any]
+            out["observationError"] = payload?["error"] as? String ?? e.stderr
+        }
+    }
+
+    if let cpId = checkpointId {
+        var newOk = 0
+        for sr in stepResults {
+            if let fs = failedStep, let si = sr["step"] as? Int, si >= fs { break }
+            if (sr["ok"] as? Bool) == true { newOk += 1 } else { break }
+        }
+        let newCompleted = stepOffset + newOk
+        let remSteps = newOk < parsed.count ? Array(parsed[newOk...]) : []
+        // G16: Append only the succeeded prefix of stepResults so failed retries do not accumulate in completedReceipt.
+        var mergedRec = Array(prevCompletedReceipt.prefix(stepOffset))
+        mergedRec.append(contentsOf: stepResults.prefix(newOk))
+        let saved = saveAxCheckpoint(
+            id: cpId, stateDirOverride: stateDirOverride, appSpec: appSpec, windowFilter: windowFilter, allPanes: allPanes, noActivate: noActivate,
+            totalSteps: totalSteps, completedSteps: newCompleted, completedReceipt: mergedRec,
+            remainingSteps: remSteps, out: out, doneWhenRaw: doneWhen?.raw, isRunning: false
+        )
+        if saved {
+            out["checkpointId"] = cpId
+            if isResume {
+                out["resumedFromStep"] = stepOffset
+                out["completedSteps"] = newCompleted
+                out["totalSteps"] = totalSteps
+            }
+        } else {
+            // G7: Never hide checkpoint save failure behind compact ok; report exact completedSteps and fail with exit 2.
+            out["ok"] = false
+            out["checkpointError"] = "failed to save checkpoint"
+            out["completedSteps"] = newCompleted
+            out["totalSteps"] = totalSteps
+            let data = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
+            let s = (String(data: data, encoding: .utf8) ?? "{\"ok\":false}") + "\n"
+            return AxReturn(code: 2, stdout: s, stderr: "")
+        }
+    }
+
+    if !overallOk {
+        let data = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
+        let s = (String(data: data, encoding: .utf8) ?? "{\"ok\":false}") + "\n"
+        return AxReturn(code: Int32(failCode), stdout: s, stderr: "")
+    }
+    if compactInspect && !inspectAfter {
+        let lead = isResume ? "resume ok" : "ok"
+        let dwTag = doneWhenResult != nil ? " [done-when ok]" : ""
+        var summary = "\(lead) app=\(escapeCompactField(appName)) steps=\(stepResults.count) ms=\(Int((nowMs() - t0).rounded()))\(dwTag)"
+        var extraLines: [String] = []
+        for sr in stepResults {
+            if let sop = sr["op"] as? String, let idx = sr["step"] as? Int {
+                if sop == "get" {
+                    let fld = sr["field"] as? String ?? "AXValue"
+                    let val = escapeCompactField(sr["value"] as? String ?? "")
+                    extraLines.append("[\(idx)] get \(fld)=\"\(val)\"")
+                } else if sop == "edit" {
+                    let val = escapeCompactField(sr["value"] as? String ?? "")
+                    extraLines.append("[\(idx)] edit value=\"\(val)\"")
+                }
+            }
+        }
+        if !extraLines.isEmpty { summary += "\n" + extraLines.joined(separator: "\n") }
+        return AxReturn(code: 0, stdout: summary + "\n", stderr: "")
+    }
+    let data = try JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys])
+    let s = (String(data: data, encoding: .utf8) ?? "{}") + "\n"
+    return AxReturn(code: 0, stdout: s, stderr: "")
+}
+
+func dispatchAx(_ rawArgs: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCwd: String? = nil, clientStdin: String? = nil) -> AxReturn {
+    var args = rawArgs
+    var stateDirOverride: String? = nil
+    if args.count >= 3 && (args[0] == "batch" || args[0] == "inspect-resume" || args[0] == "resume") && args[1] == "--state-dir" {
+        stateDirOverride = args[2]
+        args.removeSubrange(1...2)
+    }
     guard let cmd = args.first, cmd != "help" else {
         return AxReturn(code: 0, stdout: usage() + "\n", stderr: "")
     }
@@ -4356,7 +5339,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
 
         case "batch":
             guard args.count >= 3 else {
-                try fail("Usage: mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--compact] [--inspect [--compact] [--diff]] [--max-nodes 4000]")
+                try fail("Usage: mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--done-when <json>] [--checkpoint <id>] [--compact] [--inspect [--compact] [--diff]] [--max-nodes 4000]")
             }
             let appSpec = args[1]
             if appSpec.hasPrefix("-") {
@@ -4373,6 +5356,8 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             var compactInspect = false
             var diffInspect = false
             var maxNodes = 4000
+            var doneWhenStr: String? = nil
+            var checkpointId: String? = nil
             var stopFlags = false
             var i = 2
             while i < args.count {
@@ -4398,6 +5383,14 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                         i += 1
                         guard i < args.count, let v = Int(args[i]), v > 0 else { try fail("Invalid value for --max-nodes", code: 1) }
                         maxNodes = v; i += 1; continue
+                    case "--done-when":
+                        i += 1
+                        guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --done-when", code: 1) }
+                        doneWhenStr = args[i]; i += 1; continue
+                    case "--checkpoint":
+                        i += 1
+                        guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --checkpoint", code: 1) }
+                        checkpointId = args[i]; i += 1; continue
                     default:
                         if args[i].hasPrefix("-") && args[i] != "-" {
                             try fail("Unknown flag '\(args[i])' for batch", code: 1)
@@ -4414,6 +5407,8 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             if inspectQuery != nil && !inspectAfter {
                 try fail("--query requires --inspect on batch", code: 1)
             }
+            if let cp = checkpointId { try validateAxCheckpointId(cp) }
+            let doneWhenSpec: AxDoneWhenSpec? = try doneWhenStr.map { try parseAxDoneWhenSpec($0) }
             guard let rawArg = payloadArg else {
                 try fail("Missing JSON array payload for batch", code: 1)
             }
@@ -4439,421 +5434,173 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                   let parsed = try? JSONSerialization.jsonObject(with: jsonData) as? [[String: Any]] else {
                 try fail("batch payload must be a JSON array of step objects", code: 1)
             }
-            guard parsed.count <= 64 else {
-                try fail("batch supports at most 64 steps per call (got \(parsed.count))", code: 1)
-            }
-            // Validate all steps and compile all regex matchers before mutating anything.
-            let allowedGetFields = Set(["auto", "AXValue", "AXTitle", "AXDescription", "AXEnabled", "AXRole", "AXSubrole", "AXIdentifier"])
-            struct CompiledBatchStep {
-                let op: String
-                let allPanes: Bool
-                let visible: Bool
-                let strict: Bool
-                let optional: Bool
-                let allowSubmit: Bool
-                let verify: Bool
-                let idFilter: String?
-                let roleFilter: String?
-                let value: String
-                let replaceStr: String?
-                let withStr: String?
-                let appendStr: String?
-                let field: String
-                let sleepMs: Double
-                let matcher: ((ControlInfo) -> Bool)?
-            }
-            func parseOptBool(_ st: [String: Any], _ key: String, defaultVal: Bool, idx: Int) throws -> Bool {
-                guard let raw = st[key] else { return defaultVal }
-                guard let b = jsonStrictBool(raw) else {
-                    try fail("batch step \(idx) '\(key)' must be a JSON boolean", code: 1)
-                }
-                return b
-            }
-            var hasMutatingStep = false
-            var compiledSteps: [CompiledBatchStep] = []
-            compiledSteps.reserveCapacity(parsed.count)
-            for (idx, st) in parsed.enumerated() {
-                guard let op = st["op"] as? String, !op.isEmpty else {
-                    try fail("batch step \(idx) missing string 'op'", code: 1)
-                }
-                let stepAllPanes = try parseOptBool(st, "allPanes", defaultVal: allPanes, idx: idx)
-                let stepVisible = try parseOptBool(st, "visible", defaultVal: false, idx: idx)
-                let stepStrict = try parseOptBool(st, "strict", defaultVal: false, idx: idx)
-                let stepOptional = try parseOptBool(st, "optional", defaultVal: false, idx: idx)
-                let stepAllowSubmit = try parseOptBool(st, "allowSubmit", defaultVal: false, idx: idx)
-                let stepVerify = try parseOptBool(st, "verify", defaultVal: true, idx: idx)
-                switch op {
-                case "click":
-                    hasMutatingStep = true
-                    let pat = st["pattern"] as? String ?? st["query"] as? String
-                    let idf = st["id"] as? String
-                    let rf = st["role"] as? String
-                    if (pat == nil || pat!.isEmpty) && (idf == nil || idf!.isEmpty) {
-                        try fail("batch step \(idx) (click) requires 'pattern'/'query' or 'id'", code: 1)
-                    }
-                    let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
-                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: stepOptional, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", replaceStr: nil, withStr: nil, appendStr: nil, field: "AXValue", sleepMs: 0, matcher: m))
-                case "set":
-                    hasMutatingStep = true
-                    guard let valStr = st["value"] as? String else {
-                        try fail("batch step \(idx) (set) requires string 'value'", code: 1)
-                    }
-                    let pat = st["pattern"] as? String ?? st["query"] as? String
-                    let idf = st["id"] as? String
-                    let rf = st["role"] as? String
-                    if (pat == nil || pat!.isEmpty) && (idf == nil || idf!.isEmpty) && (rf == nil || rf!.isEmpty) {
-                        try fail("batch step \(idx) (set) requires 'pattern'/'query', 'id', or 'role'", code: 1)
-                    }
-                    let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
-                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: valStr, replaceStr: nil, withStr: nil, appendStr: nil, field: "AXValue", sleepMs: 0, matcher: m))
-                case "edit":
-                    hasMutatingStep = true
-                    var repS: String? = nil
-                    var withS: String? = nil
-                    var appS: String? = nil
-                    if let rawRep = st["replace"] {
-                        guard let s = rawRep as? String, !s.isEmpty else {
-                            try fail("batch step \(idx) (edit) 'replace' must be a non-empty string", code: 1)
-                        }
-                        repS = s
-                    }
-                    if let rawWith = st["with"] {
-                        guard let s = rawWith as? String else {
-                            try fail("batch step \(idx) (edit) 'with' must be a string", code: 1)
-                        }
-                        withS = s
-                    }
-                    if let rawApp = st["append"] {
-                        guard let s = rawApp as? String else {
-                            try fail("batch step \(idx) (edit) 'append' must be a string", code: 1)
-                        }
-                        appS = s
-                    }
-                    if (repS != nil) != (withS != nil) {
-                        try fail("batch step \(idx) (edit) requires both 'replace' and 'with' together", code: 1)
-                    }
-                    if repS == nil && appS == nil {
-                        try fail("batch step \(idx) (edit) requires 'replace'+'with' and/or 'append'", code: 1)
-                    }
-                    let pat = st["pattern"] as? String ?? st["query"] as? String
-                    let idf = st["id"] as? String
-                    let rf = st["role"] as? String
-                    if (pat == nil || pat!.isEmpty) && (idf == nil || idf!.isEmpty) && (rf == nil || rf!.isEmpty) {
-                        try fail("batch step \(idx) (edit) requires 'pattern'/'query', 'id', or 'role'", code: 1)
-                    }
-                    let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
-                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", replaceStr: repS, withStr: withS, appendStr: appS, field: "AXValue", sleepMs: 0, matcher: m))
-                case "get":
-                    let pat = st["pattern"] as? String ?? st["query"] as? String
-                    let idf = st["id"] as? String
-                    let rf = st["role"] as? String
-                    if (pat == nil || pat!.isEmpty) && (idf == nil || idf!.isEmpty) && (rf == nil || rf!.isEmpty) {
-                        try fail("batch step \(idx) (get) requires 'pattern'/'query', 'id', or 'role'", code: 1)
-                    }
-                    let fld: String
-                    if let rawF = st["field"] {
-                        guard let fs = rawF as? String, allowedGetFields.contains(fs) else {
-                            try fail("batch step \(idx) (get) unsupported field '\(rawF)'. Allowed: \(allowedGetFields.sorted().joined(separator: ", "))", code: 1)
-                        }
-                        fld = fs
-                    } else {
-                        fld = "AXValue"
-                    }
-                    let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
-                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", replaceStr: nil, withStr: nil, appendStr: nil, field: fld, sleepMs: 0, matcher: m))
-                case "sleep":
-                    guard let ms = jsonStrictNumber(st["ms"]), ms >= 0, ms <= 5000 else {
-                        try fail("batch step \(idx) (sleep) requires numeric 'ms' in 0..5000", code: 1)
-                    }
-                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: false, verify: false, idFilter: nil, roleFilter: nil, value: "", replaceStr: nil, withStr: nil, appendStr: nil, field: "AXValue", sleepMs: ms, matcher: nil))
-                default:
-                    try fail("batch step \(idx) has unsupported op '\(op)' (supported: click, set, edit, get, sleep)", code: 1)
-                }
-            }
-            try requireTrust()
-            let t0 = nowMs()
-            let resolved = try resolveApp(appSpec)
-            let axApp = AXUIElementCreateApplication(resolved.pid)
-            AXUIElementSetMessagingTimeout(axApp, 1.0)
-            let appName = resolved.name
-            let isBackgroundTarget = noActivate && (resolved.pid != currentFocusedPid())
+            let res = try executeAxBatch(
+                appSpec: appSpec, parsed: parsed, stepOffset: 0, totalSteps: parsed.count,
+                prevCompletedReceipt: [], windowFilter: windowFilter, allPanes: allPanes,
+                noActivate: noActivate, allowSubmit: allowSubmit, inspectAfter: inspectAfter,
+                inspectAllRoles: inspectAllRoles, inspectQuery: inspectQuery, compactInspect: compactInspect,
+                diffInspect: diffInspect, maxNodes: maxNodes, doneWhen: doneWhenSpec,
+                checkpointId: checkpointId, stateDirOverride: stateDirOverride, isResume: false, isDaemon: isDaemon, clientFd: clientFd
+            )
+            throw res
 
-            var lastStepWindow: AXUIElement? = nil
-            var stepResults: [[String: Any]] = []
-            var failedStep: Int? = nil
-            var failErr: String? = nil
-            var failCode = 3
-            var didActivate = false
-
-            let runBatchBody: () throws -> Void = {
-                for (idx, step) in compiledSteps.enumerated() {
-                    if step.op == "sleep" {
-                        if step.sleepMs > 0 { usleep(useconds_t(step.sleepMs * 1000.0)) }
-                        stepResults.append(["step": idx, "op": "sleep", "ok": true, "ms": Int(step.sleepMs.rounded())])
-                        continue
-                    }
-                    let win: AXUIElement
-                    do {
-                        (win, _) = try pickWindow(appElement: axApp, appName: appName, windowFilter: windowFilter)
-                    } catch let e as AxReturn {
-                        let payload = try? JSONSerialization.jsonObject(with: Data(e.stderr.utf8)) as? [String: Any]
-                        let msg = payload?["error"] as? String ?? (e.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No window available in step \(idx)" : e.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
-                        failedStep = idx; failErr = msg; failCode = Int(e.code)
-                        stepResults.append(["step": idx, "op": step.op, "ok": false, "error": msg])
-                        break
-                    }
-                    lastStepWindow = win
-                    let matcher = step.matcher!
-                    let checkAmbig = step.strict || step.idFilter != nil
-                    if step.op == "click" {
-                        let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: (step.idFilter != nil || step.roleFilter != nil), pruneAbove: step.visible ? 0 : nil, filter: matcher)
-                        if res.controls.isEmpty {
-                            if step.optional && !res.truncated && res.readErrors == 0 {
-                                stepResults.append(["step": idx, "op": "click", "ok": true, "skipped": true])
-                                continue
-                            }
-                            if step.optional {
-                                failedStep = idx; failErr = "Scan incomplete (truncated=\(res.truncated), readErrors=\(res.readErrors)); refusing optional skip in step \(idx)"; failCode = 4
-                            } else {
-                                failedStep = idx; failErr = "No control matched in step \(idx)"; failCode = 3
-                            }
-                            stepResults.append(["step": idx, "op": "click", "ok": false, "error": failErr!])
-                            break
-                        }
-                        if checkAmbig && (res.controls.count > 1 || res.truncated || res.readErrors > 0) {
-                            failedStep = idx; failErr = "Ambiguous or incomplete scan in step \(idx)"; failCode = 4
-                            stepResults.append(["step": idx, "op": "click", "ok": false, "error": failErr!])
-                            break
-                        }
-                        let target = res.controls[0]
-                        let stepAllow = allowSubmit && step.allowSubmit
-                        var isDestructive = axIsDestructiveLabel(target.haystack)
-                        if !isDestructive && !target.id.isEmpty {
-                            isDestructive = axIsDestructiveLabel(target.id) || axIsDestructiveLabel(normalizeAxIdentifierForGuard(target.id))
-                        }
-                        if !isDestructive {
-                            let (helpRaw, helpErr) = fetchSingleAttributeChecked(target.element, kAXHelpAttribute)
-                            if helpErr == .success {
-                                let helpStr = stringValue(of: helpRaw)
-                                if !helpStr.isEmpty && axIsDestructiveLabel(helpStr) {
-                                    isDestructive = true
-                                }
-                            }
-                        }
-                        if !stepAllow && isDestructive {
-                            let guardLbl = target.haystack.isEmpty ? target.id : target.haystack
-                            failedStep = idx; failErr = "SUBMIT_GUARD: destructive control '\(guardLbl)' blocked without --allow-submit and step allowSubmit:true"; failCode = 4
-                            stepResults.append(["step": idx, "op": "click", "ok": false, "blocked": true, "reason": "SUBMIT_GUARD", "label": guardLbl])
-                            break
-                        }
-                        if !noActivate && !didActivate {
-                            _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                            _ = resolved.runningApp?.activate(options: [])
-                            didActivate = true
-                        }
-                        let pressErr = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
-                        _ = gStateStore.bumpEpoch(for: resolved.pid)
-                        if pressErr != .success {
-                            failedStep = idx; failErr = "AXPress failed with AXError \(pressErr.rawValue) on '\(target.haystack)'"; failCode = 3
-                            stepResults.append(["step": idx, "op": "click", "ok": false, "error": failErr!])
-                            break
-                        }
-                        stepResults.append(["step": idx, "op": "click", "ok": true, "matched": target.haystack, "role": target.role, "id": target.id])
-                    } else if step.op == "set" {
-                        let newVal = step.value
-                        let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: true, pruneAbove: step.visible ? 0 : nil, filter: matcher)
-                        if res.controls.isEmpty {
-                            failedStep = idx; failErr = "No element matched for set in step \(idx)"; failCode = 3
-                            stepResults.append(["step": idx, "op": "set", "ok": false, "error": failErr!])
-                            break
-                        }
-                        if checkAmbig && (res.controls.count > 1 || res.truncated || res.readErrors > 0) {
-                            failedStep = idx; failErr = "Ambiguous or incomplete scan for set in step \(idx)"; failCode = 4
-                            stepResults.append(["step": idx, "op": "set", "ok": false, "error": failErr!])
-                            break
-                        }
-                        let target = res.controls[0]
-                        let setErr = AXUIElementSetAttributeValue(target.element, kAXValueAttribute as CFString, newVal as CFTypeRef)
-                        _ = gStateStore.bumpEpoch(for: resolved.pid)
-                        if setErr != .success {
-                            failedStep = idx; failErr = "AXSetValue failed with AXError \(setErr.rawValue)"; failCode = 3
-                            stepResults.append(["step": idx, "op": "set", "ok": false, "error": failErr!])
-                            break
-                        }
-                        var verified = false
-                        var readBack = newVal
-                        if step.verify {
-                            let waitStart = nowMs()
-                            while nowMs() - waitStart < 300.0 {
-                                let (raw, rErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
-                                if rErr == .success {
-                                    readBack = stringValue(of: raw)
-                                    if readBack == newVal {
-                                        verified = true
-                                        break
-                                    }
-                                }
-                                usleep(25_000)
-                            }
-                        }
-                        let stepOk = !step.verify || verified
-                        var entry: [String: Any] = ["step": idx, "op": "set", "ok": stepOk, "matched": target.haystack, "role": target.role, "verified": verified]
-                        if !stepOk {
-                            entry["readBack"] = readBack
-                            failedStep = idx; failErr = "set verification mismatch in step \(idx)"; failCode = 3
-                        }
-                        stepResults.append(entry)
-                        if !stepOk { break }
-                    } else if step.op == "edit" {
-                        let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: true, pruneAbove: step.visible ? 0 : nil, filter: matcher)
-                        if res.controls.isEmpty {
-                            failedStep = idx; failErr = "No element matched for edit in step \(idx)"; failCode = 3
-                            stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
-                            break
-                        }
-                        if checkAmbig && (res.controls.count > 1 || res.truncated || res.readErrors > 0) {
-                            failedStep = idx; failErr = "Ambiguous or incomplete scan for edit in step \(idx)"; failCode = 4
-                            stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
-                            break
-                        }
-                        let target = res.controls[0]
-                        let (curRaw, curErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
-                        if curErr != .success && curErr != .noValue {
-                            failedStep = idx; failErr = "Failed to read AXValue before edit in step \(idx) (AXError \(curErr.rawValue))"; failCode = 3
-                            stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
-                            break
-                        }
-                        var nextVal = stringValue(of: curRaw)
-                        if let rep = step.replaceStr, let withS = step.withStr {
-                            if !rep.isEmpty && !nextVal.contains(rep) {
-                                failedStep = idx; failErr = "edit replace target '\(rep)' not found in step \(idx)"; failCode = 3
-                                stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
-                                break
-                            }
-                            if !rep.isEmpty { nextVal = nextVal.replacingOccurrences(of: rep, with: withS) }
-                        }
-                        if let appS = step.appendStr {
-                            nextVal += appS
-                        }
-                        let setErr = AXUIElementSetAttributeValue(target.element, kAXValueAttribute as CFString, nextVal as CFTypeRef)
-                        _ = gStateStore.bumpEpoch(for: resolved.pid)
-                        if setErr != .success {
-                            failedStep = idx; failErr = "AXSetValue failed in edit step \(idx) with AXError \(setErr.rawValue)"; failCode = 3
-                            stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
-                            break
-                        }
-                        var verified = false
-                        var readBack = nextVal
-                        if step.verify {
-                            let waitStart = nowMs()
-                            while nowMs() - waitStart < 300.0 {
-                                let (raw, rErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
-                                if rErr == .success {
-                                    readBack = stringValue(of: raw)
-                                    if readBack == nextVal { verified = true; break }
-                                }
-                                usleep(25_000)
-                            }
-                        }
-                        let stepOk = !step.verify || verified
-                        var entry: [String: Any] = ["step": idx, "op": "edit", "ok": stepOk, "matched": target.haystack, "role": target.role, "value": readBack, "verified": verified]
-                        if !stepOk {
-                            entry["readBack"] = readBack
-                            failedStep = idx; failErr = "edit verification mismatch in step \(idx)"; failCode = 3
-                        }
-                        stepResults.append(entry)
-                        if !stepOk { break }
-                    } else if step.op == "get" {
-                        let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: true, pruneAbove: step.visible ? 0 : nil, filter: matcher)
-                        if res.controls.isEmpty {
-                            failedStep = idx; failErr = "No element matched for get in step \(idx)"; failCode = 3
-                            stepResults.append(["step": idx, "op": "get", "ok": false, "error": failErr!])
-                            break
-                        }
-                        if checkAmbig && (res.controls.count > 1 || res.truncated || res.readErrors > 0) {
-                            failedStep = idx; failErr = "Ambiguous or incomplete scan for get in step \(idx)"; failCode = 4
-                            stepResults.append(["step": idx, "op": "get", "ok": false, "error": failErr!])
-                            break
-                        }
-                        let target = res.controls[0]
-                        let got = readAxFieldChecked(target.element, field: step.field)
-                        if got.error != .success {
-                            failedStep = idx; failErr = "Failed to read \(step.field) in step \(idx) (AXError \(got.error.rawValue))"; failCode = 3
-                            stepResults.append(["step": idx, "op": "get", "ok": false, "error": failErr!])
-                            break
-                        }
-                        stepResults.append(["step": idx, "op": "get", "ok": true, "matched": target.haystack, "role": target.role, "field": got.field, "value": got.value])
-                    }
+        case "inspect-resume":
+            guard args.count >= 2 else {
+                try fail("Usage: mac-ax-ctl inspect-resume <checkpoint-id> [--compact]", code: 1)
+            }
+            var cpId: String? = nil
+            var compact = false
+            var i = 1
+            while i < args.count {
+                if args[i] == "--compact" { compact = true; i += 1; continue }
+                if args[i].hasPrefix("-") { try fail("Unknown flag '\(args[i])' for inspect-resume", code: 1) }
+                if cpId == nil { cpId = args[i] } else { try fail("Unexpected extra argument '\(args[i])'", code: 1) }
+                i += 1
+            }
+            guard let id = cpId else { try fail("Usage: mac-ax-ctl inspect-resume <checkpoint-id> [--compact]", code: 1) }
+            let doc = try loadAxCheckpoint(id, stateDirOverride: stateDirOverride)
+            let status = doc["status"] as? String ?? "unknown"
+            let nextAct = doc["nextAction"] as? String ?? "resume"
+            let appSpec = doc["app"] as? String ?? ""
+            let totalSteps = doc["totalSteps"] as? Int ?? 0
+            let doneSteps = doc["completedSteps"] as? Int ?? 0
+            let errStr = doc["error"] as? String ?? ""
+            var remOps: [[String: Any]] = []
+            if let rem = doc["remainingSteps"] as? [[String: Any]] {
+                for (ri, st) in rem.enumerated() {
+                    remOps.append(["step": doneSteps + ri, "op": st["op"] as? String ?? ""])
                 }
             }
-
-            if hasMutatingStep && !noActivate {
-                try withOsInputLock {
-                    try gStateStore.withPidMutationLock(resolved.pid) {
-                        try runBatchBody()
-                    }
-                }
-            } else {
-                try gStateStore.withPidMutationLock(resolved.pid) {
-                    try runBatchBody()
-                }
+            if compact {
+                var line = "checkpoint \(id) status=\(status) completed=\(doneSteps)/\(totalSteps) next=\(nextAct) app=\(escapeCompactField(appSpec))"
+                if !errStr.isEmpty { line += " error=\(escapeCompactField(errStr))" }
+                throw AxReturn(code: 0, stdout: line + "\n", stderr: "")
             }
-
-            var out: [String: Any] = [
-                "ok": failedStep == nil,
-                "app": appName,
-                "pid": Int(resolved.pid),
-                "steps": stepResults,
-                "totalMs": Int((nowMs() - t0).rounded())
+            var view: [String: Any] = [
+                "ok": true,
+                "checkpointId": id,
+                "status": status,
+                "app": appSpec,
+                "totalSteps": totalSteps,
+                "completedSteps": doneSteps,
+                "nextAction": nextAct,
+                "remainingStepOps": remOps
             ]
-            if let fs = failedStep {
-                out["failedStep"] = fs
-                out["error"] = failErr ?? "Batch step failed"
+            if let fs = doc["failedStep"] { view["failedStep"] = fs }
+            if !errStr.isEmpty { view["error"] = errStr }
+            // C12/G4: Expose only condition key names, never raw doneWhen values.
+            if let dw = doc["doneWhen"] as? [String: Any] { view["doneWhenKeys"] = Array(dw.keys).sorted() }
+            if let dwr = doc["doneWhenResult"] { view["doneWhenResult"] = dwr }
+            if let cr = doc["completedReceipt"] { view["completedReceipt"] = cr }
+            try printJSON(view)
+
+        case "resume":
+            guard args.count >= 2 else {
+                try fail("Usage: mac-ax-ctl resume <checkpoint-id> [--allow-submit] [--done-when <json>] [--no-activate] [--all-panes] [--compact] [--inspect [--all-roles] [--query <regex>] [--compact] [--diff]]", code: 1)
             }
-            if inspectAfter && failedStep == nil {
-                var options = InspectOptions()
-                options.allPanes = allPanes
-                options.allRoles = inspectAllRoles
-                options.query = inspectQuery
-                options.compact = compactInspect
-                options.diff = diffInspect
-                options.maxNodes = maxNodes
-                do {
-                    let obsWin: AXUIElement? = isBackgroundTarget ? lastStepWindow : nil
-                    let obs = try observeWindow(resolved: resolved, window: obsWin, windowFilter: obsWin == nil ? windowFilter : nil, options: options, isDaemon: isDaemon, settleMs: 300)
-                    out["observation"] = obs.compactText ?? obs.dict
-                } catch let e as AxReturn {
-                    out["observation"] = NSNull()
-                    let payload = try? JSONSerialization.jsonObject(with: Data(e.stderr.utf8)) as? [String: Any]
-                    out["observationError"] = payload?["error"] as? String ?? e.stderr
+            var cpId: String? = nil
+            var allowSubmit = false
+            var overrideNoActivate: Bool? = nil
+            var overrideAllPanes: Bool? = nil
+            var inspectAfter = false
+            var inspectAllRoles = false
+            var inspectQuery: String? = nil
+            var compactInspect = false
+            var diffInspect = false
+            var maxNodes = 4000
+            var doneWhenStr: String? = nil
+            var i = 1
+            while i < args.count {
+                switch args[i] {
+                case "--allow-submit": allowSubmit = true; i += 1; continue
+                case "--no-activate": overrideNoActivate = true; i += 1; continue
+                case "--all-panes": overrideAllPanes = true; i += 1; continue
+                case "--all-roles": inspectAllRoles = true; i += 1; continue
+                case "--inspect": inspectAfter = true; i += 1; continue
+                case "--compact": compactInspect = true; i += 1; continue
+                case "--diff": diffInspect = true; i += 1; continue
+                case "--query":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --query", code: 1) }
+                    inspectQuery = args[i]; i += 1; continue
+                case "--max-nodes":
+                    i += 1
+                    guard i < args.count, let v = Int(args[i]), v > 0 else { try fail("Invalid value for --max-nodes", code: 1) }
+                    maxNodes = v; i += 1; continue
+                case "--done-when":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --done-when", code: 1) }
+                    doneWhenStr = args[i]; i += 1; continue
+                default:
+                    if args[i].hasPrefix("-") { try fail("Unknown flag '\(args[i])' for resume", code: 1) }
+                    if cpId == nil { cpId = args[i] } else { try fail("Unexpected extra argument '\(args[i])'", code: 1) }
+                    i += 1
                 }
             }
-            if failedStep != nil {
-                let data = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
+            if diffInspect && !inspectAfter { try fail("--diff requires --inspect on resume", code: 1) }
+            if inspectQuery != nil && !inspectAfter { try fail("--query requires --inspect on resume", code: 1) }
+            guard let id = cpId else { try fail("Usage: mac-ax-ctl resume <checkpoint-id> ...", code: 1) }
+            let overrideDw: AxDoneWhenSpec? = try doneWhenStr.map { try parseAxDoneWhenSpec($0) }
+            // G20: Lock per checkpoint ID across load and status transition so concurrent resumes cannot replay steps.
+            let cpLockFd = try lockAxCheckpoint(id, stateDirOverride: stateDirOverride)
+            defer { unlockAxCheckpoint(cpLockFd) }
+            let doc = try loadAxCheckpoint(id, stateDirOverride: stateDirOverride)
+            let status = doc["status"] as? String ?? ""
+            let appSpec = doc["app"] as? String ?? ""
+            let totalSteps = doc["totalSteps"] as? Int ?? 0
+            let prevDone = doc["completedSteps"] as? Int ?? 0
+            if status == "running" || status == "indeterminate" {
+                let errCode = (status == "running") ? "CHECKPOINT_INTERRUPTED" : "CHECKPOINT_INDETERMINATE"
+                let intr: [String: Any] = [
+                    "ok": false,
+                    "checkpointId": id,
+                    "error": errCode,
+                    "status": status,
+                    "completedSteps": prevDone,
+                    "totalSteps": totalSteps,
+                    "hint": "Previous mutating step outcome is unknown; inspect live state before retrying"
+                ]
+                let data = try JSONSerialization.data(withJSONObject: intr, options: [.sortedKeys])
                 let s = (String(data: data, encoding: .utf8) ?? "{\"ok\":false}") + "\n"
-                throw AxReturn(code: Int32(failCode), stdout: s, stderr: "")
+                throw AxReturn(code: 3, stdout: s, stderr: "")
             }
-            if compactInspect && !inspectAfter {
-                var summary = "ok app=\(escapeCompactField(appName)) steps=\(stepResults.count) ms=\(Int((nowMs() - t0).rounded()))"
-                var extraLines: [String] = []
-                for sr in stepResults {
-                    if let sop = sr["op"] as? String, let idx = sr["step"] as? Int {
-                        if sop == "get" {
-                            let fld = sr["field"] as? String ?? "AXValue"
-                            let val = escapeCompactField(sr["value"] as? String ?? "")
-                            extraLines.append("[\(idx)] get \(fld)=\"\(val)\"")
-                        } else if sop == "edit" {
-                            let val = escapeCompactField(sr["value"] as? String ?? "")
-                            extraLines.append("[\(idx)] edit value=\"\(val)\"")
-                        }
-                    }
+            if status == "completed" && overrideDw == nil {
+                if compactInspect {
+                    throw AxReturn(code: 0, stdout: "resume ok (\(id) already completed \(prevDone)/\(totalSteps))\n", stderr: "")
                 }
-                if !extraLines.isEmpty {
-                    summary += "\n" + extraLines.joined(separator: "\n")
-                }
-                throw AxReturn(code: 0, stdout: summary + "\n", stderr: "")
+                try printJSON([
+                    "ok": true,
+                    "checkpointId": id,
+                    "alreadyCompleted": true,
+                    "completedSteps": prevDone,
+                    "totalSteps": totalSteps,
+                    "app": appSpec
+                ])
             }
-            try printJSON(out)
+            guard !appSpec.isEmpty else { try fail("Corrupt checkpoint '\(id)': missing app", code: 1) }
+            let remSteps = doc["remainingSteps"] as? [[String: Any]] ?? []
+            let prevRec = doc["completedReceipt"] as? [[String: Any]] ?? []
+            let savedDw: AxDoneWhenSpec?
+            if let odw = overrideDw {
+                savedDw = odw
+            } else if let rawDw = doc["doneWhen"] as? [String: Any],
+                      let dwData = try? JSONSerialization.data(withJSONObject: rawDw),
+                      let dwStr = String(data: dwData, encoding: .utf8) {
+                savedDw = try parseAxDoneWhenSpec(dwStr)
+            } else {
+                savedDw = nil
+            }
+            let res = try executeAxBatch(
+                appSpec: appSpec, parsed: remSteps, stepOffset: prevDone, totalSteps: totalSteps,
+                prevCompletedReceipt: prevRec, windowFilter: doc["windowFilter"] as? String,
+                allPanes: overrideAllPanes ?? (doc["allPanes"] as? Bool ?? false),
+                noActivate: overrideNoActivate ?? (doc["noActivate"] as? Bool ?? false),
+                allowSubmit: allowSubmit, inspectAfter: inspectAfter, inspectAllRoles: inspectAllRoles,
+                inspectQuery: inspectQuery, compactInspect: compactInspect, diffInspect: diffInspect,
+                maxNodes: maxNodes, doneWhen: savedDw, checkpointId: id, stateDirOverride: stateDirOverride,
+                isResume: true, isDaemon: isDaemon, clientFd: clientFd
+            )
+            throw res
 
         case "get":
             guard args.count >= 2 else {

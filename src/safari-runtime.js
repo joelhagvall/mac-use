@@ -5329,6 +5329,43 @@
     return false;
   };
 
-  window.__sctl = { v: 7, build: WANTED_BUILD, safeStringify, snapshot, read, click, setChecked, fill, select, pickOption, press, scroll, upload, runDomBatch, checkWaitState, locateForOs, locatePairForOs, net, scrollInfo, obstacles, dismiss, dismissStatus, guardAtPoint };
+  const checkDoneWhen = (spec) => {
+    const s = spec || {};
+    const failed = [];
+    if (typeof s.url === 'string' && s.url) {
+      if (String(location.href || '').indexOf(s.url) === -1) failed.push('url');
+    }
+    const hasSel = typeof s.selector === 'string' && s.selector.length > 0;
+    const hasTxt = typeof s.text === 'string' && s.text.length > 0;
+    const st = (typeof s.state === 'string' && s.state) ? s.state : 'visible';
+    if (hasSel) {
+      // G19: Validate CSS selector syntax upfront so invalid selectors never falsely pass negative states (gone/hidden).
+      try {
+        document.querySelector(s.selector);
+      } catch (e) {
+        return safeStringify({ ok: false, invalidSelector: true, failedChecks: ['selector_invalid'], url: location.href });
+      }
+    }
+    const negState = (st === 'gone' || st === 'hidden');
+    if (hasSel && hasTxt && !negState) {
+      // G8: Require the SAME element to match selector, text, and positive state (visible/enabled/present).
+      if (!checkWaitState({ selector: s.selector, text: s.text, state: st })) failed.push('selector_text');
+    } else {
+      if (hasSel) {
+        if (!checkWaitState({ selector: s.selector, state: st })) failed.push('selector');
+      }
+      if (hasTxt) {
+        // C3: When selector state is gone/hidden (or no selector), evaluate text across the whole page.
+        if (!checkWaitState({ text: s.text, state: 'visible' })) failed.push('text');
+      }
+    }
+    if (typeof s.absent === 'string' && s.absent) {
+      // C3: Always evaluate absent across the whole page so outside matches are never missed.
+      if (!checkWaitState({ text: s.absent, state: 'gone' })) failed.push('absent');
+    }
+    return safeStringify({ ok: failed.length === 0, failedChecks: failed, url: location.href });
+  };
+
+  window.__sctl = { v: 7, build: WANTED_BUILD, safeStringify, snapshot, read, click, setChecked, fill, select, pickOption, press, scroll, upload, runDomBatch, checkWaitState, checkDoneWhen, locateForOs, locatePairForOs, net, scrollInfo, obstacles, dismiss, dismissStatus, guardAtPoint };
   return 'ok';
 })();

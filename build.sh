@@ -13,7 +13,7 @@ printf '#define MAC_USE_VERSION "%s"\n' "$MAC_USE_VERSION" > "$BUILD_DIR/mac-use
 
 pids=()
 
-# Compile all 8 native targets in parallel (~7 s on Apple Silicon, dominated by swiftc)
+# Compile all 9 native targets in parallel (~7 s on Apple Silicon, dominated by swiftc)
 clang -O3 -Wall -Wextra \
   -DCTL_NAME=\"safari-ctl\" \
   -DDAEMON_NAME=\"safari-ctld\" \
@@ -67,6 +67,11 @@ clang -O3 -fobjc-arc -Wall -Wextra -framework Foundation -framework AppKit \
   "$DIR/src/mac-notify.m" -o "$BUILD_DIR/mac-notify" &
 pids+=($!)
 
+clang -O3 -Wall -Wextra \
+  "-DMAC_USE_VERSION=\"$MAC_USE_VERSION\"" \
+  "$DIR/src/mac-use-mcp.c" -o "$BUILD_DIR/mac-use-mcp" &
+pids+=($!)
+
 rc=0
 for pid in "${pids[@]}"; do
   if ! wait "$pid"; then
@@ -80,7 +85,7 @@ fi
 cp "$DIR/src/safari-runtime.js" "$BUILD_DIR/safari-runtime.js"
 chmod +x "$BUILD_DIR/safari-ctl" "$BUILD_DIR/safari-ctld" "$BUILD_DIR/mac-ax-ctl" "$BUILD_DIR/mac-ax-ctld" \
          "$BUILD_DIR/clip-ctl" "$BUILD_DIR/mac-files-ctl" "$BUILD_DIR/mac-notify" \
-         "$BUILD_DIR/chrome-ctl"
+         "$BUILD_DIR/chrome-ctl" "$BUILD_DIR/mac-use-mcp"
 
 if [[ "${INSTALL:-0}" == "1" ]]; then
   mkdir -p "$BIN_DIR" "$SHARE_DIR"
@@ -114,11 +119,11 @@ if [[ "${INSTALL:-0}" == "1" ]]; then
     atomic_install "$BUILD_DIR/$d" "$SHARE_DIR" "$d" "0755"
   done
 
-  for bin in safari-ctl mac-ax-ctl chrome-ctl clip-ctl mac-files-ctl mac-notify; do
+  for bin in safari-ctl mac-ax-ctl chrome-ctl clip-ctl mac-files-ctl mac-notify mac-use-mcp; do
     atomic_install "$BUILD_DIR/$bin" "$BIN_DIR" "$bin" "0755"
   done
 
-  echo "Installed mac-use (safari-ctl+safari-ctld, safari_ctl_client.py, chrome-ctl, mac-ax-ctl+mac-ax-ctld, clip-ctl, mac-files-ctl, mac-notify) to $BIN_DIR"
+  echo "Installed mac-use (safari-ctl+safari-ctld, safari_ctl_client.py, chrome-ctl, mac-ax-ctl+mac-ax-ctld, clip-ctl, mac-files-ctl, mac-notify, mac-use-mcp) to $BIN_DIR"
 else
   echo "Built mac-use staging binaries in $BUILD_DIR (pass INSTALL=1 to install to $BIN_DIR)"
 fi

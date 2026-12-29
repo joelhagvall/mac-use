@@ -73,12 +73,22 @@ static NSArray<NSString *> *writeTagsVerified(NSURL *url, NSArray<NSString *> *t
 static void printUsage(void) {
     puts("mac-files-ctl: Finder tags and headless Numbers/Pages/Keynote export\n\n"
          "Commands:\n"
-         "  mac-files-ctl tags-get <path...>\n"
-         "  mac-files-ctl tags-add <tag> <path...>\n"
-         "  mac-files-ctl tags-rm <tag> <path...>\n"
+         "  mac-files-ctl tags-get [--compact] <path...>\n"
+         "  mac-files-ctl tags-add [--compact] <tag> <path...>\n"
+         "  mac-files-ctl tags-rm [--compact] <tag> <path...>\n"
+         "  mac-files-ctl tags-edit [--add <tag>]... [--rm <tag>]... [--compact] <path...>\n"
          "  mac-files-ctl tags-find <tag> <dir> [--missing]\n"
          "  mac-files-ctl export <in.numbers|pages|key> <out.pdf|csv|xlsx|docx|pptx>\n"
          "  mac-files-ctl --version");
+}
+
+static void printTagsCompact(NSArray<NSDictionary *> *files) {
+    for (NSDictionary *entry in files) {
+        NSString *p = entry[@"path"] ?: @"";
+        NSArray<NSString *> *tags = entry[@"tags"] ?: @[];
+        NSString *tStr = tags.count > 0 ? [tags componentsJoinedByString:@", "] : @"(none)";
+        printf("%s: %s\n", p.lastPathComponent.UTF8String, tStr.UTF8String);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -105,29 +115,32 @@ int main(int argc, char **argv) {
 
         if ([cmd isEqualToString:@"tags-get"]) {
             NSMutableArray<NSString *> *paths = [NSMutableArray array];
-            BOOL stopFlags = NO;
+            BOOL compact = NO, stopFlags = NO;
             for (int i = 2; i < argc; i++) {
                 if (!stopFlags && strcmp(argv[i], "--") == 0) { stopFlags = YES; continue; }
+                if (!stopFlags && strcmp(argv[i], "--compact") == 0) { compact = YES; continue; }
                 if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
                 NSString *p = expandPath(argv[i]);
                 if (![fm fileExistsAtPath:p]) fail([NSString stringWithFormat:@"Path does not exist: %@", p], 1);
                 [paths addObject:p];
             }
-            if (paths.count == 0) fail(@"Usage: mac-files-ctl tags-get <path...>", 1);
+            if (paths.count == 0) fail(@"Usage: mac-files-ctl tags-get [--compact] <path...>", 1);
             NSMutableArray *out = [NSMutableArray array];
             for (NSString *p in paths) {
                 [out addObject:@{@"path": p, @"tags": readTagsOrFail([NSURL fileURLWithPath:p])}];
             }
-            puts(jsonStr(out, YES).UTF8String);
+            if (compact) printTagsCompact(out);
+            else puts(jsonStr(out, YES).UTF8String);
             return 0;
         }
 
         if ([cmd isEqualToString:@"tags-add"]) {
             NSString *tag = nil;
             NSMutableArray<NSString *> *paths = [NSMutableArray array];
-            BOOL stopFlags = NO;
+            BOOL compact = NO, stopFlags = NO;
             for (int i = 2; i < argc; i++) {
                 if (!stopFlags && strcmp(argv[i], "--") == 0) { stopFlags = YES; continue; }
+                if (!stopFlags && strcmp(argv[i], "--compact") == 0) { compact = YES; continue; }
                 if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
                 if (!tag) tag = validateTagArg(argv[i]);
                 else {
@@ -136,7 +149,7 @@ int main(int argc, char **argv) {
                     [paths addObject:p];
                 }
             }
-            if (!tag || paths.count == 0) fail(@"Usage: mac-files-ctl tags-add <tag> <path...>", 1);
+            if (!tag || paths.count == 0) fail(@"Usage: mac-files-ctl tags-add [--compact] <tag> <path...>", 1);
             NSMutableArray *out = [NSMutableArray array];
             NSString *tagLower = tag.lowercaseString;
             for (NSString *p in paths) {
@@ -153,16 +166,18 @@ int main(int argc, char **argv) {
                 }
                 [out addObject:@{@"path": p, @"tags": finalTags}];
             }
-            puts(jsonStr(@{@"ok": @YES, @"added": tag, @"files": out}, YES).UTF8String);
+            if (compact) printTagsCompact(out);
+            else puts(jsonStr(@{@"ok": @YES, @"added": tag, @"files": out}, YES).UTF8String);
             return 0;
         }
 
         if ([cmd isEqualToString:@"tags-rm"]) {
             NSString *tag = nil;
             NSMutableArray<NSString *> *paths = [NSMutableArray array];
-            BOOL stopFlags = NO;
+            BOOL compact = NO, stopFlags = NO;
             for (int i = 2; i < argc; i++) {
                 if (!stopFlags && strcmp(argv[i], "--") == 0) { stopFlags = YES; continue; }
+                if (!stopFlags && strcmp(argv[i], "--compact") == 0) { compact = YES; continue; }
                 if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
                 if (!tag) tag = utf8Arg(argv[i], @"Tag");
                 else {
@@ -171,7 +186,7 @@ int main(int argc, char **argv) {
                     [paths addObject:p];
                 }
             }
-            if (!tag || paths.count == 0) fail(@"Usage: mac-files-ctl tags-rm <tag> <path...>", 1);
+            if (!tag || paths.count == 0) fail(@"Usage: mac-files-ctl tags-rm [--compact] <tag> <path...>", 1);
             NSMutableArray *out = [NSMutableArray array];
             for (NSString *p in paths) {
                 NSURL *u = [NSURL fileURLWithPath:p];
@@ -183,7 +198,63 @@ int main(int argc, char **argv) {
                 NSArray *finalTags = writeTagsVerified(u, next);
                 [out addObject:@{@"path": p, @"tags": finalTags}];
             }
-            puts(jsonStr(@{@"ok": @YES, @"removed": tag, @"files": out}, YES).UTF8String);
+            if (compact) printTagsCompact(out);
+            else puts(jsonStr(@{@"ok": @YES, @"removed": tag, @"files": out}, YES).UTF8String);
+            return 0;
+        }
+
+        if ([cmd isEqualToString:@"tags-edit"]) {
+            NSMutableArray<NSString *> *toAdd = [NSMutableArray array];
+            NSMutableArray<NSString *> *toRm = [NSMutableArray array];
+            NSMutableArray<NSString *> *paths = [NSMutableArray array];
+            BOOL compact = NO, stopFlags = NO;
+            for (int i = 2; i < argc; i++) {
+                if (!stopFlags && strcmp(argv[i], "--") == 0) { stopFlags = YES; continue; }
+                if (!stopFlags && strcmp(argv[i], "--compact") == 0) { compact = YES; continue; }
+                if (!stopFlags && strcmp(argv[i], "--add") == 0) {
+                    if (i + 1 >= argc) fail(@"--add requires a tag", 1);
+                    [toAdd addObject:validateTagArg(argv[++i])];
+                    continue;
+                }
+                if (!stopFlags && strcmp(argv[i], "--rm") == 0) {
+                    if (i + 1 >= argc) fail(@"--rm requires a tag", 1);
+                    [toRm addObject:utf8Arg(argv[++i], @"Tag")];
+                    continue;
+                }
+                if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
+                NSString *p = expandPath(argv[i]);
+                if (![fm fileExistsAtPath:p]) fail([NSString stringWithFormat:@"Path does not exist: %@", p], 1);
+                [paths addObject:p];
+            }
+            if ((toAdd.count == 0 && toRm.count == 0) || paths.count == 0) {
+                fail(@"Usage: mac-files-ctl tags-edit [--add <tag>]... [--rm <tag>]... [--compact] <path...>", 1);
+            }
+            NSMutableSet<NSString *> *rmLower = [NSMutableSet set];
+            for (NSString *t in toRm) [rmLower addObject:t.lowercaseString];
+            NSMutableArray *out = [NSMutableArray array];
+            for (NSString *p in paths) {
+                NSURL *u = [NSURL fileURLWithPath:p];
+                NSMutableArray<NSString *> *next = [NSMutableArray array];
+                NSMutableSet<NSString *> *seenLower = [NSMutableSet set];
+                for (NSString *t in readTagsOrFail(u)) {
+                    NSString *tl = t.lowercaseString;
+                    if (![rmLower containsObject:tl]) {
+                        [next addObject:t];
+                        [seenLower addObject:tl];
+                    }
+                }
+                for (NSString *t in toAdd) {
+                    NSString *tl = t.lowercaseString;
+                    if (![seenLower containsObject:tl]) {
+                        [next addObject:t];
+                        [seenLower addObject:tl];
+                    }
+                }
+                NSArray *finalTags = writeTagsVerified(u, next);
+                [out addObject:@{@"path": p, @"tags": finalTags}];
+            }
+            if (compact) printTagsCompact(out);
+            else puts(jsonStr(@{@"ok": @YES, @"added": toAdd, @"removed": toRm, @"files": out}, YES).UTF8String);
             return 0;
         }
 

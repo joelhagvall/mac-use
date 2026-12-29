@@ -609,18 +609,18 @@ func usage() -> String {
 
     Commands:
       mac-ax-ctl doctor
-      mac-ax-ctl apps
+      mac-ax-ctl apps [<AppName>] [--compact]
       mac-ax-ctl launch <AppName|BundleId|Path.app> [--activate] [--hide]
       mac-ax-ctl inspect <AppName|pid:N> [--all-panes] [--limit 80] [--max-nodes 4000] [--window <substr>] [--query <regex>] [--all-roles] [--all-rows] [--enable-ax] [--compact] [--diff] [--state-ttl 60]
-      mac-ax-ctl click <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--strict] [--visible] [--no-activate] [--inspect [--compact] [--diff]] [--state-id <id>]
-      mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--compact] [--inspect [--compact] [--diff]]
+      mac-ax-ctl click <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--strict] [--visible] [--no-activate] [--inspect [--all-roles] [--query <regex>] [--compact] [--diff]] [--state-id <id>]
+      mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--compact] [--inspect [--all-roles] [--query <regex>] [--compact] [--diff]]
       mac-ax-ctl click-xy <x> <y> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--double] [--right] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl move-xy <x> <y> [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl drag-xy <x1> <y1> <x2> <y2> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--steps 12] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl type [--timeout <sec>] [--state-id <id>] [--dry-run] [--] <text>   (pass --timeout for >10k chars)
       mac-ax-ctl hotkey <combo> [--hold-ms <ms>] [--timeout <sec>] [--state-id <id>] [--dry-run]
-      mac-ax-ctl get <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--field AXValue|AXTitle|AXDescription|AXEnabled] [--all-panes] [--window <substr>] [--strict] [--visible]
-      mac-ax-ctl set <AppName|pid:N> [<regex>] <value> [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--visible] [--no-verify] [--state-id <id>]
+      mac-ax-ctl get <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--field auto|AXValue|AXTitle|AXDescription|AXEnabled] [--all-panes] [--window <substr>] [--strict] [--visible] [--compact]
+      mac-ax-ctl set <AppName|pid:N> [<regex>] [<value>] [--id <axId>] [--role <role>] [--replace <old> --with <new>] [--append <text>] [--all-panes] [--window <substr>] [--visible] [--no-verify] [--compact] [--state-id <id>]
       mac-ax-ctl screenshot <AppName|pid:N> <out.png> [--window <substr>] [--grid] [--step <px>]
       mac-ax-ctl grid <in.png> <out.png> [--scale <dpr>] [--step <px>]
       mac-ax-ctl ocr [<AppName|pid:N>] [--window <substr>] [--image <path>] [--scale <dpr>] [--query <text>] [--exact] [--fast] [--compact] [--min-confidence <0..1>]
@@ -2749,6 +2749,30 @@ struct OcrHit {
     }
 }
 
+func readAxFieldChecked(_ element: AXUIElement, field: String) -> (field: String, value: String, error: AXError) {
+    if field != "auto" {
+        let (rawVal, axErr) = fetchSingleAttributeChecked(element, field)
+        if axErr != .success && axErr != .noValue {
+            return (field, "", axErr)
+        }
+        return (field, stringValue(of: rawVal), .success)
+    }
+    var lastHardErr: AXError? = nil
+    for cand in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+        let (rv, ae) = fetchSingleAttributeChecked(element, cand)
+        if ae == .success {
+            let s = stringValue(of: rv)
+            if !s.isEmpty { return (cand, s, .success) }
+        } else if ae != .noValue && ae != .attributeUnsupported {
+            lastHardErr = ae
+        }
+    }
+    if let err = lastHardErr {
+        return ("auto", "", err)
+    }
+    return ("auto", "", .success)
+}
+
 func runVisionOCR(image: CGImage, frame: CGRect, fast: Bool, minConfidence: Double, allowFastFallback: Bool = true) throws -> [OcrHit] {
     func performOCR(cpuOnly: Bool, fastLevel: Bool, primaryError: Error? = nil) throws -> [VNRecognizedTextObservation] {
         return try autoreleasepool {
@@ -3802,12 +3826,29 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             ])
 
         case "apps":
-            if args.count > 1 {
-                try fail("Unknown flag '\(args[1])' for apps", code: 1)
+            var appFilter: String? = nil
+            var compact = false
+            var stopFlags = false
+            var ai = 1
+            while ai < args.count {
+                let arg = args[ai]
+                if !stopFlags && arg == "--" { stopFlags = true; ai += 1; continue }
+                if !stopFlags && arg == "--compact" { compact = true; ai += 1; continue }
+                if !stopFlags && arg.hasPrefix("-") {
+                    try fail("Unknown flag '\(arg)' for apps", code: 1)
+                }
+                if appFilter == nil { appFilter = arg }
+                else { try fail("Unexpected extra argument '\(arg)' for apps", code: 1) }
+                ai += 1
             }
             try requireTrust()
             let frontPid = currentFocusedPid()
-            let apps = liveRunningApplications().filter { $0.activationPolicy == .regular }
+            var apps = liveRunningApplications().filter { $0.activationPolicy == .regular }
+            if let flt = appFilter?.trimmingCharacters(in: .whitespacesAndNewlines), !flt.isEmpty {
+                let low = flt.lowercased()
+                let exact = apps.filter { ($0.localizedName ?? "").lowercased() == low || ($0.bundleIdentifier ?? "").lowercased() == low }
+                apps = exact.isEmpty ? apps.filter { ($0.localizedName ?? "").lowercased().contains(low) || ($0.bundleIdentifier ?? "").lowercased().contains(low) } : exact
+            }
             final class AppResultsBox: @unchecked Sendable {
                 let lock = NSLock()
                 var items: [[String: Any]?]
@@ -3841,7 +3882,20 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 ]
                 box.set(idx, entry)
             }
-            try printJSON(box.items.compactMap { $0 })
+            let list = box.items.compactMap { $0 }
+            if compact {
+                var lines: [String] = []
+                for entry in list {
+                    let nm = escapeCompactField(entry["name"] as? String ?? "")
+                    let pid = entry["pid"] as? Int ?? 0
+                    let fm = (entry["frontmost"] as? Bool ?? false) ? "*" : ""
+                    let wins = (entry["windows"] as? [String] ?? []).map { "\"\(escapeCompactField($0))\"" }
+                    let wStr = wins.isEmpty ? "" : " " + wins.joined(separator: " | ")
+                    lines.append("\(nm) pid=\(pid)\(fm)\(wStr)")
+                }
+                throw AxReturn(code: 0, stdout: lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n"), stderr: "")
+            }
+            try printJSON(list)
 
         case "launch":
             var targetSpec: String? = nil
@@ -4081,6 +4135,8 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             var visibleOnly = false
             var noActivate = false
             var inspectAfter = false
+            var inspectAllRoles = false
+            var inspectQuery: String? = nil
             var compactInspect = false
             var diffInspect = false
             var maxNodes = 4000
@@ -4091,12 +4147,17 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 if !stopFlags {
                     switch args[i] {
                     case "--all-panes": allPanes = true; i += 1; continue
+                    case "--all-roles": inspectAllRoles = true; i += 1; continue
                     case "--strict": strict = true; i += 1; continue
                     case "--visible": visibleOnly = true; i += 1; continue
                     case "--no-activate": noActivate = true; i += 1; continue
                     case "--inspect": inspectAfter = true; i += 1; continue
                     case "--compact": compactInspect = true; i += 1; continue
                     case "--diff": diffInspect = true; i += 1; continue
+                    case "--query":
+                        i += 1
+                        guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --query", code: 1) }
+                        inspectQuery = args[i]; i += 1; continue
                     case "--id":
                         i += 1
                         guard i < args.count else { try fail("Missing value for --id", code: 1) }
@@ -4137,6 +4198,9 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             }
             if diffInspect && !inspectAfter {
                 try fail("--diff requires --inspect on click", code: 1)
+            }
+            if inspectQuery != nil && !inspectAfter {
+                try fail("--query requires --inspect on click", code: 1)
             }
             if pattern == nil && idFilter == nil {
                 try fail("Usage: mac-ax-ctl click <AppName|pid:N> <regex> (or pass --id <axId>)")
@@ -4273,6 +4337,8 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 // The press already happened, so a failed observation (e.g. the window closed) must not fail the click.
                 var options = InspectOptions()
                 options.allPanes = allPanes
+                options.allRoles = inspectAllRoles
+                options.query = inspectQuery
                 options.compact = compactInspect
                 options.diff = diffInspect
                 options.maxNodes = maxNodes
@@ -4299,6 +4365,8 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             var payloadArg: String? = nil
             var windowFilter: String? = nil
             var allPanes = false
+            var inspectAllRoles = false
+            var inspectQuery: String? = nil
             var noActivate = false
             var allowSubmit = false
             var inspectAfter = false
@@ -4312,11 +4380,16 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 if !stopFlags {
                     switch args[i] {
                     case "--all-panes": allPanes = true; i += 1; continue
+                    case "--all-roles": inspectAllRoles = true; i += 1; continue
                     case "--no-activate": noActivate = true; i += 1; continue
                     case "--allow-submit": allowSubmit = true; i += 1; continue
                     case "--inspect": inspectAfter = true; i += 1; continue
                     case "--compact": compactInspect = true; i += 1; continue
                     case "--diff": diffInspect = true; i += 1; continue
+                    case "--query":
+                        i += 1
+                        guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --query", code: 1) }
+                        inspectQuery = args[i]; i += 1; continue
                     case "--window":
                         i += 1
                         guard i < args.count else { try fail("Missing value for --window", code: 1) }
@@ -4337,6 +4410,9 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             }
             if diffInspect && !inspectAfter {
                 try fail("--diff requires --inspect on batch", code: 1)
+            }
+            if inspectQuery != nil && !inspectAfter {
+                try fail("--query requires --inspect on batch", code: 1)
             }
             guard let rawArg = payloadArg else {
                 try fail("Missing JSON array payload for batch", code: 1)
@@ -4367,17 +4443,21 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 try fail("batch supports at most 64 steps per call (got \(parsed.count))", code: 1)
             }
             // Validate all steps and compile all regex matchers before mutating anything.
-            let allowedGetFields = Set(["AXValue", "AXTitle", "AXDescription", "AXEnabled", "AXRole", "AXSubrole", "AXIdentifier"])
+            let allowedGetFields = Set(["auto", "AXValue", "AXTitle", "AXDescription", "AXEnabled", "AXRole", "AXSubrole", "AXIdentifier"])
             struct CompiledBatchStep {
                 let op: String
                 let allPanes: Bool
                 let visible: Bool
                 let strict: Bool
+                let optional: Bool
                 let allowSubmit: Bool
                 let verify: Bool
                 let idFilter: String?
                 let roleFilter: String?
                 let value: String
+                let replaceStr: String?
+                let withStr: String?
+                let appendStr: String?
                 let field: String
                 let sleepMs: Double
                 let matcher: ((ControlInfo) -> Bool)?
@@ -4399,6 +4479,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 let stepAllPanes = try parseOptBool(st, "allPanes", defaultVal: allPanes, idx: idx)
                 let stepVisible = try parseOptBool(st, "visible", defaultVal: false, idx: idx)
                 let stepStrict = try parseOptBool(st, "strict", defaultVal: false, idx: idx)
+                let stepOptional = try parseOptBool(st, "optional", defaultVal: false, idx: idx)
                 let stepAllowSubmit = try parseOptBool(st, "allowSubmit", defaultVal: false, idx: idx)
                 let stepVerify = try parseOptBool(st, "verify", defaultVal: true, idx: idx)
                 switch op {
@@ -4411,7 +4492,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                         try fail("batch step \(idx) (click) requires 'pattern'/'query' or 'id'", code: 1)
                     }
                     let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
-                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", field: "AXValue", sleepMs: 0, matcher: m))
+                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: stepOptional, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", replaceStr: nil, withStr: nil, appendStr: nil, field: "AXValue", sleepMs: 0, matcher: m))
                 case "set":
                     hasMutatingStep = true
                     guard let valStr = st["value"] as? String else {
@@ -4424,7 +4505,44 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                         try fail("batch step \(idx) (set) requires 'pattern'/'query', 'id', or 'role'", code: 1)
                     }
                     let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
-                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: valStr, field: "AXValue", sleepMs: 0, matcher: m))
+                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: valStr, replaceStr: nil, withStr: nil, appendStr: nil, field: "AXValue", sleepMs: 0, matcher: m))
+                case "edit":
+                    hasMutatingStep = true
+                    var repS: String? = nil
+                    var withS: String? = nil
+                    var appS: String? = nil
+                    if let rawRep = st["replace"] {
+                        guard let s = rawRep as? String, !s.isEmpty else {
+                            try fail("batch step \(idx) (edit) 'replace' must be a non-empty string", code: 1)
+                        }
+                        repS = s
+                    }
+                    if let rawWith = st["with"] {
+                        guard let s = rawWith as? String else {
+                            try fail("batch step \(idx) (edit) 'with' must be a string", code: 1)
+                        }
+                        withS = s
+                    }
+                    if let rawApp = st["append"] {
+                        guard let s = rawApp as? String else {
+                            try fail("batch step \(idx) (edit) 'append' must be a string", code: 1)
+                        }
+                        appS = s
+                    }
+                    if (repS != nil) != (withS != nil) {
+                        try fail("batch step \(idx) (edit) requires both 'replace' and 'with' together", code: 1)
+                    }
+                    if repS == nil && appS == nil {
+                        try fail("batch step \(idx) (edit) requires 'replace'+'with' and/or 'append'", code: 1)
+                    }
+                    let pat = st["pattern"] as? String ?? st["query"] as? String
+                    let idf = st["id"] as? String
+                    let rf = st["role"] as? String
+                    if (pat == nil || pat!.isEmpty) && (idf == nil || idf!.isEmpty) && (rf == nil || rf!.isEmpty) {
+                        try fail("batch step \(idx) (edit) requires 'pattern'/'query', 'id', or 'role'", code: 1)
+                    }
+                    let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
+                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", replaceStr: repS, withStr: withS, appendStr: appS, field: "AXValue", sleepMs: 0, matcher: m))
                 case "get":
                     let pat = st["pattern"] as? String ?? st["query"] as? String
                     let idf = st["id"] as? String
@@ -4442,14 +4560,14 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                         fld = "AXValue"
                     }
                     let m = try makeMatcher(pattern: pat, idFilter: idf, roleFilter: rf)
-                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", field: fld, sleepMs: 0, matcher: m))
+                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: stepAllowSubmit, verify: stepVerify, idFilter: idf, roleFilter: rf, value: "", replaceStr: nil, withStr: nil, appendStr: nil, field: fld, sleepMs: 0, matcher: m))
                 case "sleep":
                     guard let ms = jsonStrictNumber(st["ms"]), ms >= 0, ms <= 5000 else {
                         try fail("batch step \(idx) (sleep) requires numeric 'ms' in 0..5000", code: 1)
                     }
-                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, allowSubmit: false, verify: false, idFilter: nil, roleFilter: nil, value: "", field: "AXValue", sleepMs: ms, matcher: nil))
+                    compiledSteps.append(CompiledBatchStep(op: op, allPanes: stepAllPanes, visible: stepVisible, strict: stepStrict, optional: false, allowSubmit: false, verify: false, idFilter: nil, roleFilter: nil, value: "", replaceStr: nil, withStr: nil, appendStr: nil, field: "AXValue", sleepMs: ms, matcher: nil))
                 default:
-                    try fail("batch step \(idx) has unsupported op '\(op)' (supported: click, set, get, sleep)", code: 1)
+                    try fail("batch step \(idx) has unsupported op '\(op)' (supported: click, set, edit, get, sleep)", code: 1)
                 }
             }
             try requireTrust()
@@ -4490,7 +4608,15 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                     if step.op == "click" {
                         let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: (step.idFilter != nil || step.roleFilter != nil), pruneAbove: step.visible ? 0 : nil, filter: matcher)
                         if res.controls.isEmpty {
-                            failedStep = idx; failErr = "No control matched in step \(idx)"; failCode = 3
+                            if step.optional && !res.truncated && res.readErrors == 0 {
+                                stepResults.append(["step": idx, "op": "click", "ok": true, "skipped": true])
+                                continue
+                            }
+                            if step.optional {
+                                failedStep = idx; failErr = "Scan incomplete (truncated=\(res.truncated), readErrors=\(res.readErrors)); refusing optional skip in step \(idx)"; failCode = 4
+                            } else {
+                                failedStep = idx; failErr = "No control matched in step \(idx)"; failCode = 3
+                            }
                             stepResults.append(["step": idx, "op": "click", "ok": false, "error": failErr!])
                             break
                         }
@@ -4578,6 +4704,65 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                         }
                         stepResults.append(entry)
                         if !stepOk { break }
+                    } else if step.op == "edit" {
+                        let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: true, pruneAbove: step.visible ? 0 : nil, filter: matcher)
+                        if res.controls.isEmpty {
+                            failedStep = idx; failErr = "No element matched for edit in step \(idx)"; failCode = 3
+                            stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                            break
+                        }
+                        if checkAmbig && (res.controls.count > 1 || res.truncated || res.readErrors > 0) {
+                            failedStep = idx; failErr = "Ambiguous or incomplete scan for edit in step \(idx)"; failCode = 4
+                            stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                            break
+                        }
+                        let target = res.controls[0]
+                        let (curRaw, curErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
+                        if curErr != .success && curErr != .noValue {
+                            failedStep = idx; failErr = "Failed to read AXValue before edit in step \(idx) (AXError \(curErr.rawValue))"; failCode = 3
+                            stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                            break
+                        }
+                        var nextVal = stringValue(of: curRaw)
+                        if let rep = step.replaceStr, let withS = step.withStr {
+                            if !rep.isEmpty && !nextVal.contains(rep) {
+                                failedStep = idx; failErr = "edit replace target '\(rep)' not found in step \(idx)"; failCode = 3
+                                stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                                break
+                            }
+                            if !rep.isEmpty { nextVal = nextVal.replacingOccurrences(of: rep, with: withS) }
+                        }
+                        if let appS = step.appendStr {
+                            nextVal += appS
+                        }
+                        let setErr = AXUIElementSetAttributeValue(target.element, kAXValueAttribute as CFString, nextVal as CFTypeRef)
+                        _ = gStateStore.bumpEpoch(for: resolved.pid)
+                        if setErr != .success {
+                            failedStep = idx; failErr = "AXSetValue failed in edit step \(idx) with AXError \(setErr.rawValue)"; failCode = 3
+                            stepResults.append(["step": idx, "op": "edit", "ok": false, "error": failErr!])
+                            break
+                        }
+                        var verified = false
+                        var readBack = nextVal
+                        if step.verify {
+                            let waitStart = nowMs()
+                            while nowMs() - waitStart < 300.0 {
+                                let (raw, rErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
+                                if rErr == .success {
+                                    readBack = stringValue(of: raw)
+                                    if readBack == nextVal { verified = true; break }
+                                }
+                                usleep(25_000)
+                            }
+                        }
+                        let stepOk = !step.verify || verified
+                        var entry: [String: Any] = ["step": idx, "op": "edit", "ok": stepOk, "matched": target.haystack, "role": target.role, "value": readBack, "verified": verified]
+                        if !stepOk {
+                            entry["readBack"] = readBack
+                            failedStep = idx; failErr = "edit verification mismatch in step \(idx)"; failCode = 3
+                        }
+                        stepResults.append(entry)
+                        if !stepOk { break }
                     } else if step.op == "get" {
                         let res = scanWindow(window: win, allPanes: step.allPanes, maxNodes: maxNodes, limit: checkAmbig ? 2 : 1, allRoles: true, pruneAbove: step.visible ? 0 : nil, filter: matcher)
                         if res.controls.isEmpty {
@@ -4591,13 +4776,13 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                             break
                         }
                         let target = res.controls[0]
-                        let (rawVal, axErr) = fetchSingleAttributeChecked(target.element, step.field)
-                        if axErr != .success && axErr != .noValue {
-                            failedStep = idx; failErr = "Failed to read \(step.field) in step \(idx) (AXError \(axErr.rawValue))"; failCode = 3
+                        let got = readAxFieldChecked(target.element, field: step.field)
+                        if got.error != .success {
+                            failedStep = idx; failErr = "Failed to read \(step.field) in step \(idx) (AXError \(got.error.rawValue))"; failCode = 3
                             stepResults.append(["step": idx, "op": "get", "ok": false, "error": failErr!])
                             break
                         }
-                        stepResults.append(["step": idx, "op": "get", "ok": true, "matched": target.haystack, "role": target.role, "field": step.field, "value": stringValue(of: rawVal)])
+                        stepResults.append(["step": idx, "op": "get", "ok": true, "matched": target.haystack, "role": target.role, "field": got.field, "value": got.value])
                     }
                 }
             }
@@ -4628,6 +4813,8 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             if inspectAfter && failedStep == nil {
                 var options = InspectOptions()
                 options.allPanes = allPanes
+                options.allRoles = inspectAllRoles
+                options.query = inspectQuery
                 options.compact = compactInspect
                 options.diff = diffInspect
                 options.maxNodes = maxNodes
@@ -4648,16 +4835,21 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             }
             if compactInspect && !inspectAfter {
                 var summary = "ok app=\(escapeCompactField(appName)) steps=\(stepResults.count) ms=\(Int((nowMs() - t0).rounded()))"
-                var getLines: [String] = []
+                var extraLines: [String] = []
                 for sr in stepResults {
-                    if (sr["op"] as? String) == "get", let idx = sr["step"] as? Int {
-                        let fld = sr["field"] as? String ?? "AXValue"
-                        let val = escapeCompactField(sr["value"] as? String ?? "")
-                        getLines.append("[\(idx)] get \(fld)=\"\(val)\"")
+                    if let sop = sr["op"] as? String, let idx = sr["step"] as? Int {
+                        if sop == "get" {
+                            let fld = sr["field"] as? String ?? "AXValue"
+                            let val = escapeCompactField(sr["value"] as? String ?? "")
+                            extraLines.append("[\(idx)] get \(fld)=\"\(val)\"")
+                        } else if sop == "edit" {
+                            let val = escapeCompactField(sr["value"] as? String ?? "")
+                            extraLines.append("[\(idx)] edit value=\"\(val)\"")
+                        }
                     }
                 }
-                if !getLines.isEmpty {
-                    summary += "\n" + getLines.joined(separator: "\n")
+                if !extraLines.isEmpty {
+                    summary += "\n" + extraLines.joined(separator: "\n")
                 }
                 throw AxReturn(code: 0, stdout: summary + "\n", stderr: "")
             }
@@ -4679,6 +4871,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             var allPanes = false
             var strict = false
             var visibleOnly = false
+            var compact = false
             var maxNodes = 4000
             var stopFlags = false
             var i = 2
@@ -4689,6 +4882,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                     case "--all-panes": allPanes = true; i += 1; continue
                     case "--strict": strict = true; i += 1; continue
                     case "--visible": visibleOnly = true; i += 1; continue
+                    case "--compact": compact = true; i += 1; continue
                     case "--id":
                         i += 1
                         guard i < args.count else { try fail("Missing value for --id", code: 1) }
@@ -4725,7 +4919,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             if pattern == nil && idFilter == nil && roleFilter == nil {
                 try fail("Usage: mac-ax-ctl get <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>]")
             }
-            let allowedFields = Set(["AXValue", "AXTitle", "AXDescription", "AXEnabled", "AXRole", "AXSubrole", "AXIdentifier"])
+            let allowedFields = Set(["auto", "AXValue", "AXTitle", "AXDescription", "AXEnabled", "AXRole", "AXSubrole", "AXIdentifier"])
             guard allowedFields.contains(field) else {
                 try fail("Unsupported --field '\(field)'. Allowed: \(allowedFields.sorted().joined(separator: ", "))")
             }
@@ -4759,16 +4953,19 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 try fail("Scan incomplete (truncated=\(res.truncated), readErrors=\(res.readErrors)); cannot guarantee unique match", code: 4)
             }
             let target = res.controls[0]
-            let (rawValue, axErr) = fetchSingleAttributeChecked(target.element, field)
-            if axErr != .success && axErr != .noValue {
-                try fail("Failed to read \(field) (AXError \(axErr.rawValue))", code: 3)
+            let got = readAxFieldChecked(target.element, field: field)
+            if got.error != .success {
+                try fail("Failed to read \(field) (AXError \(got.error.rawValue))", code: 3)
+            }
+            if compact {
+                throw AxReturn(code: 0, stdout: got.value + "\n", stderr: "")
             }
             try printJSON([
                 "ok": true,
                 "app": appName,
                 "pid": Int(resolved.pid),
-                "field": field,
-                "value": stringValue(of: rawValue),
+                "field": got.field,
+                "value": got.value,
                 "role": target.role,
                 "id": target.id,
                 "matched": target.haystack,
@@ -4778,7 +4975,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
 
         case "set":
             guard args.count >= 3 else {
-                try fail("Usage: mac-ax-ctl set <AppName|pid:N> [<regex>] <value> [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--visible] [--no-verify] [--state-id <id>]")
+                try fail("Usage: mac-ax-ctl set <AppName|pid:N> [<regex>] [<value>] [--id <axId>] [--role <role>] [--replace <old> --with <new>] [--append <text>] [--all-panes] [--window <substr>] [--visible] [--no-verify] [--compact] [--state-id <id>]")
             }
             let appSpec = args[1]
             if appSpec.hasPrefix("-") {
@@ -4789,9 +4986,13 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             var roleFilter: String? = nil
             var windowFilter: String? = nil
             var stateId: String? = nil
+            var replaceStr: String? = nil
+            var withStr: String? = nil
+            var appendStr: String? = nil
             var allPanes = false
             var verify = true
             var visibleOnly = false
+            var compact = false
             var maxNodes = 4000
             var stopFlags = false
             var i = 2
@@ -4802,6 +5003,19 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                     case "--all-panes": allPanes = true; i += 1; continue
                     case "--no-verify": verify = false; i += 1; continue
                     case "--visible": visibleOnly = true; i += 1; continue
+                    case "--compact": compact = true; i += 1; continue
+                    case "--replace":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --replace", code: 1) }
+                        replaceStr = args[i]; i += 1; continue
+                    case "--with":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --with", code: 1) }
+                        withStr = args[i]; i += 1; continue
+                    case "--append":
+                        i += 1
+                        guard i < args.count else { try fail("Missing value for --append", code: 1) }
+                        appendStr = args[i]; i += 1; continue
                     case "--id":
                         i += 1
                         guard i < args.count else { try fail("Missing value for --id", code: 1) }
@@ -4833,9 +5047,26 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 positionals.append(args[i])
                 i += 1
             }
+            if (replaceStr != nil) != (withStr != nil) {
+                try fail("--replace and --with must be provided together on set", code: 1)
+            }
+            if let rep = replaceStr, rep.isEmpty {
+                try fail("--replace cannot be empty on set", code: 1)
+            }
+            let isEditMode = (replaceStr != nil || appendStr != nil)
             var pattern: String? = nil
             var newValue: String = ""
-            if idFilter != nil || roleFilter != nil {
+            if isEditMode {
+                if idFilter != nil || roleFilter != nil {
+                    if positionals.count == 1 { pattern = positionals[0] }
+                    else if positionals.count > 1 { try fail("Unexpected extra arguments with --replace/--append on set", code: 1) }
+                } else {
+                    guard positionals.count == 1 else {
+                        try fail("Usage: mac-ax-ctl set <AppName|pid:N> <regex> --replace <old> --with <new> [--append <text>] (or pass --id/--role)", code: 1)
+                    }
+                    pattern = positionals[0]
+                }
+            } else if idFilter != nil || roleFilter != nil {
                 if positionals.count == 1 {
                     newValue = positionals[0]
                 } else if positionals.count == 2 {
@@ -4882,7 +5113,24 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                     try fail("Scan incomplete (truncated=\(res.truncated), readErrors=\(res.readErrors)); cannot guarantee unique --id match", code: 4)
                 }
                 let target = res.controls[0]
-                let setErr = AXUIElementSetAttributeValue(target.element, kAXValueAttribute as CFString, newValue as CFString)
+                var finalVal = newValue
+                if isEditMode {
+                    let (curRaw, curErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
+                    if curErr != .success && curErr != .noValue {
+                        try fail("Failed to read AXValue before edit (AXError \(curErr.rawValue))", code: 3)
+                    }
+                    finalVal = stringValue(of: curRaw)
+                    if let rep = replaceStr, let w = withStr {
+                        if !rep.isEmpty && !finalVal.contains(rep) {
+                            try fail("--replace target '\(rep)' not found in current AXValue", code: 3)
+                        }
+                        if !rep.isEmpty { finalVal = finalVal.replacingOccurrences(of: rep, with: w) }
+                    }
+                    if let appText = appendStr {
+                        finalVal += appText
+                    }
+                }
+                let setErr = AXUIElementSetAttributeValue(target.element, kAXValueAttribute as CFString, finalVal as CFString)
                 // Bump epoch on every AXSet dispatch even if AX returns an error.
                 let mutatedEpoch = gStateStore.bumpEpoch(for: resolved.pid)
                 if setErr != .success {
@@ -4890,14 +5138,14 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 }
 
                 var verified = false
-                var readBack = newValue
+                var readBack = finalVal
                 if verify {
                     let waitStart = nowMs()
                     while nowMs() - waitStart < 300.0 {
                         let (raw, rErr) = fetchSingleAttributeChecked(target.element, kAXValueAttribute)
                         if rErr == .success {
                             readBack = stringValue(of: raw)
-                            if readBack == newValue {
+                            if readBack == finalVal {
                                 verified = true
                                 break
                             }
@@ -4905,13 +5153,17 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                         usleep(25_000)
                     }
                     if !verified {
-                        try fail("AXSet verification mismatch: expected '\(newValue)', read '\(readBack)'", code: 3)
+                        try fail("AXSet verification mismatch: expected '\(finalVal)', read '\(readBack)'", code: 3)
                     }
                 }
                 let nextId: Any? = rec.map { captureSuccessorStateId(from: $0, expectedEpoch: mutatedEpoch) }
                 return (target, verified, readBack, nextId)
             }
 
+            if compact {
+                let hdr = "ok app=\(escapeCompactField(appName)) verified=\(verified)"
+                throw AxReturn(code: 0, stdout: hdr + "\n" + readBack + "\n", stderr: "")
+            }
             var out: [String: Any] = [
                 "ok": true,
                 "app": appName,
@@ -5128,9 +5380,15 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             let elapsed = ((nowMs() - t0) * 10.0).rounded() / 10.0
             if compact {
                 var lines: [String] = []
+                if let appNm = sourceMeta["app"] as? String {
+                    let pidVal = sourceMeta["pid"] as? Int ?? 0
+                    let wt = escapeCompactField(sourceMeta["window"] as? String ?? "")
+                    lines.append("# \(escapeCompactField(appNm)) pid:\(pidVal) \"\(wt)\" regions:\(filtered.count)")
+                }
                 for (h, _) in filtered {
                     let qText = h.text.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: " ")
-                    lines.append("\"\(qText)\" \(Int(h.cx.rounded())),\(Int(h.cy.rounded())) \(Int(h.w.rounded()))x\(Int(h.h.rounded())) \(String(format: "%.2f", h.confidence))")
+                    let confTag = h.confidence < 0.40 ? " low-conf=\(String(format: "%.2f", h.confidence))" : ""
+                    lines.append("\"\(qText)\" \(Int(h.cx.rounded())),\(Int(h.cy.rounded())) \(Int(h.w.rounded()))x\(Int(h.h.rounded()))\(confTag)")
                 }
                 throw AxReturn(code: 0, stdout: lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n"), stderr: "")
             }

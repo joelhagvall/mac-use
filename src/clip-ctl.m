@@ -84,6 +84,7 @@ static void printUsage(void) {
     puts("clip-ctl: macOS clipboard CLI (HTML, images, Finder files, text)\n\n"
          "Commands:\n"
          "  clip-ctl info\n"
+         "  clip-ctl set-text <text|@file|->\n"
          "  clip-ctl set-html <html|@file|-> [--text FALLBACK]\n"
          "  clip-ctl set-image <path>\n"
          "  clip-ctl set-files <path1> [path2 ...]\n"
@@ -140,6 +141,29 @@ int main(int argc, char **argv) {
                 @"image": image,
                 @"files": files,
             }, YES).UTF8String);
+            return 0;
+        }
+
+        if ([cmd isEqualToString:@"set-text"]) {
+            NSString *spec = nil;
+            BOOL stopFlags = NO;
+            for (int i = 2; i < argc; i++) {
+                if (!stopFlags && strcmp(argv[i], "--") == 0) { stopFlags = YES; continue; }
+                if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') {
+                    fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
+                } else if (!spec) {
+                    spec = utf8Arg(argv[i], @"Text");
+                } else {
+                    fail([NSString stringWithFormat:@"Unexpected argument: %s", argv[i]], 1);
+                }
+            }
+            if (!spec) fail(@"Usage: clip-ctl set-text <text|@file|->", 1);
+            NSString *plain = resolvePayload(spec);
+            [board clearContents];
+            [board declareTypes:@[NSPasteboardTypeString] owner:nil];
+            BOOL okPlain = [board setString:plain forType:NSPasteboardTypeString];
+            if (!okPlain) fail(@"Failed to write text to NSPasteboard", 1);
+            puts(jsonStr(@{@"ok": @YES, @"textLength": @(plain.length)}, NO).UTF8String);
             return 0;
         }
 

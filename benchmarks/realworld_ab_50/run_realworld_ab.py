@@ -55,34 +55,33 @@ STRICT BACKGROUND RULE:
 - NEVER activate, focus, or raise any GUI window, and NEVER call `open -a` without `-g`.
 - All required macOS apps are already open in the background for you.
 
-Available `mac-use` CLIs (minimize turns & tokens!):
-1. High-leverage Chrome patterns (`chrome-ctl`, connected via CHROME_CDP_PORT):
+High-leverage `mac-use` CLIs (minimize turns & tokens; chain independent shell commands with `&&`):
+1. Chrome (`chrome-ctl`, via `CHROME_CDP_PORT`):
    - **Multi-step UI on one page -> ONE `batch` call:**
-     `chrome-ctl batch active '[{"op":"fill","values":{"@e2":"Item 1"},"press":"Enter"},{"op":"fill","values":{"@e2":"Item 2"},"press":"Enter"},{"op":"click","text":"Toggle Todo: Item 1"},{"op":"wait","selector":"#done","state":"visible"}]' --snapshot --interactive --compact --diff`
-     (ops: `click`, `dblclick`, `fill` [with inline `press`/`click`], `select`, `press`, `scroll`, `wait` [text/selector/state:visible|enabled|gone|hidden|present], `sleep`, `navigate`, `read`, `snapshot`; pass `--compact` alone for a 1-line receipt!)
-   - **Multi-URL reading -> ONE `parallel --compact` call (opens all URLs in parallel with `--fast` and returns filtered compact text):**
-     `chrome-ctl parallel '[{"op":"open","url":"https://...","fast":true,"read":true,"main":true,"find":"term1|term2","context":1},{"op":"open","url":"https://...","fast":true,"read":true,"main":true,"find":"term1|term2","context":1}]' --compact`
-   - **Single-page open/navigate + read in ONE call:**
-     `chrome-ctl open <url> --wait --fast --read --main --find "term1|term2" --context 1 --compact`
-     `chrome-ctl read active --main --find "term1|term2|term3" --context 1 --compact` (`|` matches ANY term; `--main` strips nav/aside/footer noise and includes `meta:` description!)
-   - **Interactive inspection (ALWAYS pass `--diff` on follow-up `--snapshot` to keep `@eN` refs stable & cut tokens ~90%):**
+     `chrome-ctl batch active '[{"op":"fill","values":{"@e2":"Item 1"},"press":"Enter"},{"op":"click","selector":"#card","text":"Add"},{"op":"select","selector":".sort","option":"Low"},{"op":"check","selector":"#cb"},{"op":"wait","selector":"#done","state":"visible"},{"op":"read","selector":"#tbl tbody","compact":true}]' --compact`
+     Ops: `click` (supports `selector`+`text` scoping), `dblclick`, `check`/`uncheck` (idempotent), `fill` (inline `press`/`click`), `select`, `press`, `scroll`, `read` (`selector`/`rows`/`main`/`find`/`compact`), `snapshot`, `wait` (`text`/`selector`/`state:visible|enabled|gone|hidden|present`), `sleep`, `navigate`, `click-xy`, `drag-xy` (`x1`,`y1`,`x2`,`y2`,`steps`), `screenshot`.
+     Snapshot marks submit-guarded elements `guarded` — when the user explicitly requests login/checkout/remove, pass `--allow-submit` on CLI (and `"allowSubmit":true` on guarded batch steps) on the first try.
+   - **Multi-URL reading -> ONE `parallel --compact` call:**
+     `chrome-ctl parallel '[{"op":"open","url":"https://...","fast":true,"read":true,"main":true,"find":"a|b","context":1},{"op":"open","url":"https://...","fast":true,"read":true,"rows":".item","limit":20}]' --compact`
+   - **Single-page reading & structured cards/tables:**
+     `chrome-ctl open <url> --wait --fast --read --main --find "a|b" --context 1 --compact`
+     `chrome-ctl read active --rows "<CSS>" [--limit 50] [--links] --compact` (expands truncated `a[title]` attributes automatically; `--selector CSS` returns all matches)
+   - **Interactive inspection (ALWAYS pass `--diff` on follow-up `--snapshot`):**
      `chrome-ctl snapshot active --interactive --compact [--selector CSS|--main] [--query STR] [--diff]`
-     `chrome-ctl click active <@ref|text> [--double] [--heal] [--allow-submit] [--snapshot --interactive --compact --diff]`
-     `chrome-ctl fill active --set @e1=val1 --set @e2=val2 [--press Enter] [--click Q] [--snapshot --interactive --compact --diff]`
-     `chrome-ctl press active <Key> [selector] [--snapshot --interactive --compact --diff]` / `scroll active <down|up|px> [--snapshot --interactive --compact --diff]`
-     `chrome-ctl screenshot active ./view.png` -> `mac-ax-ctl grid ./view.png ./grid.png --scale 1 --step 50` -> Read `./grid.png` -> `chrome-ctl click-xy` / `drag-xy`
-     `chrome-ctl eval active '<js>'` / `tabs --compact`
-2. Native macOS Accessibility (`mac-ax-ctl`, works silently in background):
-   - `mac-ax-ctl apps` / `mac-ax-ctl inspect <App> --compact [--query <regex>] [--all-roles] [--limit 80] [--diff]`
-   - `mac-ax-ctl batch <App> '[{"op":"click","id":"Four"},{"op":"click","id":"Multiply"},{"op":"get","id":"output"}]' --no-activate --compact [--inspect --diff]`
-   - `mac-ax-ctl click <App> <regex> --no-activate [--inspect --compact --diff]` (or `--id <axId> --no-activate`)
-   - `mac-ax-ctl get <App> --role AXTextArea --field AXValue` / `set <App> --role AXTextArea "<text>"`
-   - `mac-ax-ctl ocr <App> [--query <text>]` / `screenshot <App> ./app.png --grid`
-3. Finder tags & isolated clipboard:
-   - `mac-files-ctl tags-get <path>` / `tags-add <tag> <path>` / `tags-rm <tag> <path>`
-   - `clip-ctl get [--html|--text]` / `clip-ctl set-html "<p>...</p>" --text <plain>` (uses `$CLIP_CTL_PASTEBOARD`)
+     `chrome-ctl click|select|check|uncheck|fill|press|scroll ... [--snapshot --interactive --compact --diff]`
+     Canvas/whiteboard: batch `press` tool shortcut + `drag-xy` directly in ONE `batch` call!
+2. Native macOS Accessibility (`mac-ax-ctl`, silent in background):
+   - `mac-ax-ctl apps [AppName] --compact` (1-line window titles)
+   - `mac-ax-ctl inspect <App> --compact [--all-roles] [--query <regex>] [--limit 80] [--diff]`
+   - `mac-ax-ctl batch <App> '[{"op":"click","id":"AllClear","optional":true},{"op":"click","id":"Clear","optional":true},{"op":"click","id":"Four"},{"op":"click","id":"Multiply"},{"op":"click","id":"Two"},{"op":"click","id":"Equals"},{"op":"get","query":"StandardInputView","field":"auto"}]' --no-activate --compact`
+     (ops: `click` [`optional:true`], `set`, `edit` [`replace`/`with`/`append`], `get` [`field:"auto"`], `sleep`; add `--inspect --all-roles --query <re>` only if needed)
+   - `mac-ax-ctl set <App> --role AXTextArea --replace "<old>" --with "<new>" --append "<text>" --compact` (atomic read-modify-write-verify; prints verified full text so you can read & append in 1 call; skip extra read-back!)
+   - `mac-ax-ctl get <App> --role AXTextArea --compact` / `mac-ax-ctl ocr <App> --compact` (includes `# App pid:N "window"` header; accurate Vision OCR — skip extra screenshot verification!)
+3. Finder tags & isolated clipboard (both verify writes automatically — skip read-back):
+   - `mac-files-ctl tags-edit --add Tag1 --add Tag2 [--rm OldTag] --compact <path>`
+   - `clip-ctl set-text "<text>"` / `clip-ctl set-html "<p>...</p>" --text "<plain>"` / `clip-ctl get [--html|--text]`
 
-Use Chrome (not just curl) for all web tasks so browser DOM state is updated when requested. Do not waste a turn checking `which`/`tabs` when `active` is already open; act directly, batch dependent UI steps into ONE `batch`, and open+read multiple URLs in ONE `parallel --compact`. Finish concisely.
+Use Chrome (not just curl) for web tasks. Never waste a turn on `which`/`tabs` when `active` is open; combine reads/inspections in turn 1 and mutations+file writes+tags in turn 2. Finish concisely.
 """
 
 GUIDE_BASELINE = """You are an autonomous macOS computer-use agent running WITHOUT `mac-use`.
@@ -503,6 +502,7 @@ def run_one_task(
     arm: str,
     model: str,
     timeout_sec: int,
+    raw_dir: Path | None = None,
 ) -> dict[str, Any]:
     tid = task["id"]
     cat = task["category"]
@@ -583,6 +583,13 @@ def run_one_task(
             timed_out = True
             stdout = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
             stderr = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+
+        if raw_dir is not None:
+            try:
+                raw_dir.mkdir(parents=True, exist_ok=True)
+                (raw_dir / f"{tid}.jsonl").write_text(stdout, encoding="utf-8")
+            except Exception as e:
+                print(f"WARNING: failed to write raw trace for {tid} to {raw_dir}: {e}", file=sys.stderr)
 
         text_parts: list[str] = []
         tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
@@ -695,6 +702,34 @@ def run_one_task(
         shutil.rmtree(exec_cwd, ignore_errors=True)
 
 
+_CACHED_MOTOR_VERSION: str | None = None
+
+
+def _detect_motor_version() -> str:
+    global _CACHED_MOTOR_VERSION
+    if _CACHED_MOTOR_VERSION is not None:
+        return _CACHED_MOTOR_VERSION
+    try:
+        p = subprocess.run([CHROME_CTL, "--version"], capture_output=True, text=True, timeout=5)
+        if p.returncode == 0:
+            v = str(json.loads(p.stdout).get("version") or "").strip()
+            if v:
+                _CACHED_MOTOR_VERSION = v
+                return v
+    except Exception:
+        pass
+    vf = HERE.parent.parent / "VERSION"
+    try:
+        v = vf.read_text(encoding="utf-8").strip()
+        if v:
+            _CACHED_MOTOR_VERSION = v
+            return v
+    except Exception:
+        pass
+    _CACHED_MOTOR_VERSION = "dev"
+    return "dev"
+
+
 def summarize_arm(arm: str, model: str, results: list[dict[str, Any]], total_wall: float, expected: int) -> dict[str, Any]:
     rs = sorted(results, key=lambda x: x["id"])
     total = len(rs)
@@ -746,7 +781,7 @@ def summarize_arm(arm: str, model: str, results: list[dict[str, Any]], total_wal
         "arm": arm,
         "model": model,
         "claude_isolation": "setting_sources_empty_no_hooks_no_mcp_no_skills_fresh_chrome_profile_per_task",
-        "motor_version": "0.1.8",
+        "motor_version": _detect_motor_version(),
         "status": "completed" if is_done else "running",
         "completed": is_done,
         "expected_total": expected,
@@ -901,6 +936,7 @@ def main() -> int:
     ap.add_argument("--ids", default=None, help="Optional comma-separated task IDs (e.g. RW001,RW017,RW031)")
     ap.add_argument("--workers", type=int, default=4, help="Parallel Chrome workers for web-only tasks")
     ap.add_argument("--timeout", type=int, default=150, help="Per-task wall timeout seconds")
+    ap.add_argument("--raw-dir", default=None, help="Optional directory to save per-task raw stream-json logs")
     ap.add_argument("--out", required=True, help="Output JSON path")
     args = ap.parse_args()
 
@@ -971,6 +1007,10 @@ def main() -> int:
         except Exception:
             caff_proc = None
 
+    raw_dir = Path(args.raw_dir) if args.raw_dir else None
+    if raw_dir is not None:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
     try:
         print(f"Starting {n_workers} headless Chrome workers for arm={args.arm} model={args.model} ({len(tasks)} tasks)...", flush=True)
 
@@ -984,7 +1024,7 @@ def main() -> int:
                         if not q:
                             return
                         t = q.pop(0)
-                    record(run_one_task(w, t, args.arm, args.model, args.timeout))
+                    record(run_one_task(w, t, args.arm, args.model, args.timeout, raw_dir=raw_dir))
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
                 for f in [ex.submit(wloop, w) for w in workers]:
@@ -995,7 +1035,7 @@ def main() -> int:
                 if is_screen_locked():
                     print(f"ERROR: macOS screen became locked before {t['id']}; aborting to avoid confounded native timeouts.", file=sys.stderr)
                     return 2
-                record(run_one_task(workers[0], t, args.arm, args.model, args.timeout))
+                record(run_one_task(workers[0], t, args.arm, args.model, args.timeout, raw_dir=raw_dir))
     finally:
         for w in workers:
             w.stop()

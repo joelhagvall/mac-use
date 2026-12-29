@@ -130,6 +130,7 @@ class TestBuildAndSetup(unittest.TestCase):
             ".github/pull_request_template.md",
             "SETUP.md",
             "README.md",
+            "BENCHMARKS.md",
             "AGENTS.md",
             "Formula/mac-use.rb",
             "assets/logo-light.svg",
@@ -173,6 +174,7 @@ class TestBuildAndSetup(unittest.TestCase):
         setup = (REPO / "SETUP.md").read_text(encoding="utf-8")
         readme = (REPO / "README.md").read_text(encoding="utf-8")
         self.assertIn("[SETUP.md](SETUP.md)", readme)
+        self.assertIn("[BENCHMARKS.md](BENCHMARKS.md)", readme)
         self.assertIn("## Security", readme)
         self.assertIn("prompt injection", readme.lower())
         self.assertIn("INSTALL=1 ./build.sh", setup)
@@ -295,6 +297,7 @@ class TestBuildAndSetup(unittest.TestCase):
 
     def test_readme_matches_committed_benchmark_results(self) -> None:
         readme = (REPO / "README.md").read_text(encoding="utf-8")
+        bench_doc = (REPO / "BENCHMARKS.md").read_text(encoding="utf-8")
         res_dir = REPO / "benchmarks" / "results"
         comp_txt = (res_dir / "competitors_100_ac.json").read_text(encoding="utf-8")
         tail_txt = (res_dir / "tail_1000_ac.json").read_text(encoding="utf-8")
@@ -306,7 +309,7 @@ class TestBuildAndSetup(unittest.TestCase):
         tail = json.loads(tail_txt)
         hold = json.loads(hold_txt)
 
-        hero = readme.split("## What's included", 1)[0]
+        hero = readme.split("## Quick start", 1)[0]
         t2_us = int(round(tail["tasks"]["T2_snap_react"]["chrome_ctl_pipe"]["p50_ms"] * 1000))
         t5b_us = int(round(tail["tasks"]["T5b_sync_toggle_diff"]["chrome_ctl_pipe"]["p50_ms"] * 1000))
         t6_us = int(round(tail["tasks"]["T6_parallel_4tabs"]["chrome_ctl_pipe"]["p50_ms"] * 1000))
@@ -350,7 +353,7 @@ class TestBuildAndSetup(unittest.TestCase):
         def table_cells(line: str) -> list:
             return [c.strip() for c in line.strip().strip("|").split("|")]
 
-        comp_sec = readme.split("## Head-to-head benchmarks", 1)[1].split("## 1,000-repetition", 1)[0]
+        comp_sec = bench_doc.split("## Head-to-head benchmarks", 1)[1].split("## 1,000-repetition", 1)[0]
         comp_tkeys = ["T1_tabs", "T2_snap_react", "T3_snap_wiki_full", "T4_react_form_e2e", "T5_delta_update", "T6_parallel_4tabs"]
         comp_rows = [
             ("chrome_ctl_pipe", "chrome-ctl pipe"),
@@ -381,7 +384,7 @@ class TestBuildAndSetup(unittest.TestCase):
                     self.assertRegex(plain, rf"(?<![\d.,]){re.escape(fmt_ms(m['p50_ms']))} ms\b", (label, tk))
                     self.assertRegex(plain, rf"(?<![\d.,]){re.escape(fmt_tok(m['tokens_est']))} tok\b", (label, tk))
 
-        tail_sec = readme.split("## 1,000-repetition", 1)[1].split("## Additional 3-site holdout", 1)[0]
+        tail_sec = bench_doc.split("## 1,000-repetition", 1)[1].split("## Additional 3-site holdout", 1)[0]
         tail_col_runners = [
             ("chrome_ctl_pipe",),
             ("raw_cdp_same_js", "raw_cdp"),
@@ -408,7 +411,7 @@ class TestBuildAndSetup(unittest.TestCase):
                     want = " / ".join(fmt_ms(m[pk]) for pk in ("p50_ms", "p95_ms", "p99_ms", "p999_ms"))
                     self.assertEqual(plain, want, (tk, rkey))
 
-        hold_sec = readme.split("## Additional 3-site holdout", 1)[1].split("## Where competitors win", 1)[0]
+        hold_sec = bench_doc.split("## Additional 3-site holdout", 1)[1].split("## Where competitors win", 1)[0]
         hold_hkeys = ["H1_shadow_spa", "H2_hn_live", "H3_pydocs_live"]
         hold_intro = hold_sec.split("<details>", 1)[0]
         want_hold_seq = ", ".join(
@@ -436,7 +439,7 @@ class TestBuildAndSetup(unittest.TestCase):
                 )
                 self.assertEqual(plain, want_cell, (label, hk))
 
-        loss_sec = readme.split("## Where competitors win (individual losses)", 1)[1].split("## 10,000-workflow", 1)[0]
+        loss_sec = bench_doc.split("## Where competitors win (individual losses)", 1)[1].split("## 10,000-workflow", 1)[0]
         bullets = [ln for ln in loss_sec.splitlines() if ln.startswith("- **")]
         lat_bai = next(b for b in bullets if "Warm latency (`browser-ai`" in b)
         lat_cdp = next(b for b in bullets if "Warm latency (Raw CDP `same JS`" in b)
@@ -578,8 +581,8 @@ class TestBuildAndSetup(unittest.TestCase):
         luna_with_cw = luna_no_cw + luna["tokens"]["cache_write"] * 0.40 * 1.25 / 1_000_000.0
         haiku_no_cw = haiku["est_api_cost_usd"]
         haiku_with_cw = haiku_no_cw + haiku["tokens"]["cache_write"] * 1.00 * 1.25 / 1_000_000.0
-        self.assertIn(f"${luna_with_cw:.2f} (${luna_no_cw:.2f} excl. cache write)", readme)
-        self.assertIn(f"${haiku_with_cw:.2f} (${haiku_no_cw:.2f} excl. cache write)", readme)
+        self.assertIn(f"${luna_with_cw:.2f} (${luna_no_cw:.2f} excl. cache write)", bench_doc)
+        self.assertIn(f"${haiku_with_cw:.2f} (${haiku_no_cw:.2f} excl. cache write)", bench_doc)
 
         # Real-world 50-task A/B ablation parity: derive from raw arm files + check comparison & README
         import sys
@@ -602,7 +605,7 @@ class TestBuildAndSetup(unittest.TestCase):
             if added_ab and ab_dir in sys.path:
                 sys.path.remove(ab_dir)
 
-        ab_sec = readme.split("## Real-world external and native macOS A/B ablation", 1)[1].split("## 10,000-workflow", 1)[0]
+        ab_sec = bench_doc.split("## Real-world external and native macOS A/B ablation", 1)[1].split("## 10,000-workflow", 1)[0]
         ma, ba, dl = ab["mac_use"], ab["baseline"], ab["deltas"]
         ab_plain = ab_sec.replace("**", "")
         self.assertIn(f"{ma['passed']} / 50 ({ma['pass_rate_pct']:.1f}%)", ab_plain)

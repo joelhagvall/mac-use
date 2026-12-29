@@ -402,6 +402,7 @@ static int is_readonly_cmd(int argc, char **argv) {
         strcmp(c, "text") == 0 || strcmp(c, "read-all") == 0 || strcmp(c, "snapshot") == 0 ||
         strcmp(c, "snapshot-all") == 0 || strcmp(c, "wait-download") == 0 || strcmp(c, "doctor") == 0 ||
         strcmp(c, "apps") == 0 || strcmp(c, "inspect") == 0 || strcmp(c, "get") == 0 ||
+        strcmp(c, "ocr") == 0 || strcmp(c, "obstacles") == 0 ||
         strcmp(c, "-h") == 0 || strcmp(c, "--help") == 0 || strcmp(c, "help") == 0 ||
         strcmp(c, "--version") == 0 || strcmp(c, "-v") == 0 || strcmp(c, "version") == 0) {
         return 1;

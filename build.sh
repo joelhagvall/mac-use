@@ -41,7 +41,7 @@ clang -O3 -Wall -Wextra \
   "$DIR/src/ctl-client.c" -o "$BUILD_DIR/mac-ax-ctl" &
 pids+=($!)
 
-swiftc -O -framework AppKit -framework ApplicationServices \
+swiftc -O -framework AppKit -framework ApplicationServices -framework Vision -framework ImageIO \
   -import-objc-header "$BUILD_DIR/mac-use-version.h" \
   "$DIR/src/mac-ax-ctl.swift" -o "$BUILD_DIR/mac-ax-ctld" &
 pids+=($!)

@@ -40,10 +40,38 @@ static const uint32_t MAX_FRAME_BYTES = 32u * 1024u * 1024u;
 static const uint32_t REPLY_OK = 0;
 static const uint32_t REPLY_STALE = 1;
 
+#import <mach/mach.h>
+#import <dirent.h>
+
+static long daemonRssKb(void) {
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (long)(info.resident_size / 1024);
+}
+
+static long daemonOpenFdCount(void) {
+    DIR *d = opendir("/dev/fd");
+    if (!d) return -1;
+    long n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.' && (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) continue;
+        n++;
+    }
+    closedir(d);
+    return n > 0 ? (n - 1) : 0;
+}
+
 // Global daemon state (gLastActivity, gInFlight, gShouldExit, gTabCache, gKnownTabs, gRuntimeLoadedTabs, gActiveTab* protected by gStateLock)
 static dispatch_queue_t gAEQueue;
 static NSLock *gStateLock;
 static NSMutableDictionary<NSString *, NSDictionary *> *gTabCache; // needle -> {win, tab, matchType, url}
+static void putTabCacheEntry(NSString *needle, NSDictionary *entry) {
+    if (!needle || !entry) return;
+    if (gTabCache.count >= 256 && !gTabCache[needle]) [gTabCache removeAllObjects];
+    gTabCache[needle] = entry;
+}
 static NSArray<NSDictionary *> *gKnownTabs = nil; // [{win, tab, url, title}] speculative lookup hint (always verified in WebKit)
 static NSMutableSet<NSString *> *gRuntimeLoadedTabs = nil; // @"W:T|URL" tabs where gRuntimeBuild is already injected
 static int gActiveTabIdx = -1;
@@ -1230,7 +1258,7 @@ static BOOL isRuntimeLikelyLoaded(int w, int t, NSString *url) {
 static void markRuntimeLoaded(int w, int t, NSString *url) {
     NSString *key = runtimeTabKey(w, t, url);
     [gStateLock lock];
-    if (gRuntimeLoadedTabs.count > 256) [gRuntimeLoadedTabs removeAllObjects];
+    if (gRuntimeLoadedTabs.count >= 256 && ![gRuntimeLoadedTabs containsObject:key]) [gRuntimeLoadedTabs removeAllObjects];
     [gRuntimeLoadedTabs addObject:key];
     [gStateLock unlock];
 }
@@ -1441,7 +1469,7 @@ static BOOL resolveNeedleSyncDeadline(NSString *target, double absDeadline, int 
     }
     if (foundW > 0 && foundT > 0) {
         [gStateLock lock];
-        gTabCache[needle] = @{@"win": @(foundW), @"tab": @(foundT), @"matchType": matchType, @"url": foundU ?: @""};
+        putTabCacheEntry(needle, @{@"win": @(foundW), @"tab": @(foundT), @"matchType": matchType, @"url": foundU ?: @""});
         [gStateLock unlock];
         *outWin = foundW;
         *outTab = foundT;
@@ -1703,7 +1731,7 @@ static NSString *evalRawTarget(NSString *target, NSString *userJs, BOOL activate
         } else if (![res isEqualToString:missTok]) {
             atomic_fetch_add(&gTabCacheHits, 1);
             [gStateLock lock];
-            gTabCache[needle] = cached;
+            putTabCacheEntry(needle, cached);
             [gStateLock unlock];
             if (outWin) *outWin = cw;
             if (outTab) *outTab = ct;
@@ -1804,7 +1832,7 @@ static NSString *evalRuntimeTargetEx(NSString *target, NSString *callExpr, BOOL 
             } else if (![res isEqualToString:missTok]) {
                 atomic_fetch_add(&gTabCacheHits, 1);
                 [gStateLock lock];
-                gTabCache[needle] = cached;
+                putTabCacheEntry(needle, cached);
                 [gStateLock unlock];
                 if (outWin) *outWin = cw;
                 if (outTab) *outTab = ct;
@@ -3191,7 +3219,7 @@ static BOOL validateBatchSteps(NSArray *steps, NSString **errOut, NSInteger *bad
         @"select", @"press", @"scroll", @"upload", @"wait", @"net", @"eval", @"read", @"snapshot"
     ]];
     NSSet *netActions = [NSSet setWithArray:@[@"start", @"read", @"stop", @"clear"]];
-    NSArray *boolKeys = @[@"allowSubmit", @"css", @"fallbackCss", @"literalText", @"strict", @"skipIfVerified", @"interactiveOnly", @"interactive", @"diff", @"compact", @"links", @"forms", @"buttons", @"captureBodies", @"clear"];
+    NSArray *boolKeys = @[@"allowSubmit", @"css", @"fallbackCss", @"literalText", @"strict", @"heal", @"skipIfVerified", @"interactiveOnly", @"interactive", @"diff", @"compact", @"links", @"forms", @"buttons", @"captureBodies", @"clear"];
     NSArray *strKeys = @[@"url", @"js", @"expr", @"verify", @"ref", @"query", @"text", @"selector", @"fallback", @"target", @"dir", @"key", @"path", @"action", @"filter"];
     NSDictionary<NSString *, NSArray<NSNumber *> *> *numBounds = @{
         @"seconds":       @[@0.0, @300.0],
@@ -3597,7 +3625,9 @@ static NSString *usageText(void) {
     @"  safari-ctl eval <target> <js|@file|-> [--activate] [--timeout SEC]       (alias: js)\n"
     @"  safari-ctl wait <target> [js-expr] [--text STR] [--selector CSS] [--timeout 15] [--interval SEC]\n"
     @"  safari-ctl navigate <target> <url> [--wait] [--wait-expr EXPR] [--wait-text|--wait-until STR] [--wait-selector CSS] [--settle immediate|adaptive] [--timeout 15] [--activate] [--snapshot [--compact] [--diff] [--interactive-only] [--max-text N] [--max-refs N]]  (alias: goto)\n"
-    @"  safari-ctl click <target> <@eN|text-regex|css> [--css] [--literal|--text] [--strict] [--allow-submit] [--activate] [--wait-expr EXPR] [--wait-text|--wait-until STR] [--wait-selector CSS] [--settle immediate|adaptive] [--timeout 10] [--snapshot [--compact] [--diff] [--max-text N] [--max-refs N] [--interactive-only]]\n"
+    @"  safari-ctl click <target> <@eN|text-regex|css> [--css] [--literal|--text] [--strict] [--heal] [--allow-submit] [--activate] [--wait-expr EXPR] [--wait-text|--wait-until STR] [--wait-selector CSS] [--settle immediate|adaptive] [--timeout 10] [--snapshot [--compact] [--diff] [--max-text N] [--max-refs N] [--interactive-only]]\n"
+    @"  safari-ctl obstacles <target>\n"
+    @"  safari-ctl dismiss <target> [--allow-submit] [--activate]\n"
     @"  safari-ctl click-os <target> <@eN|text|css> [--css] [--literal|--text] [--strict] [--double] [--right] [--allow-submit] [--activate]\n"
     @"  safari-ctl hover <target> <@eN|text|css> [--css] [--literal|--text] [--strict] [--activate]\n"
     @"  safari-ctl drag <target> <from> <to> [--css] [--steps 12] [--activate]\n"
@@ -4068,6 +4098,8 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         if ([action isEqualToString:@"status"]) {
             [gStateLock lock];
             double lastAct = gLastActivity;
+            NSUInteger tabCacheSz = gTabCache.count;
+            NSUInteger rtLoadedSz = gRuntimeLoadedTabs.count;
             [gStateLock unlock];
             NSDictionary *resp = @{
                 @"ok": @YES,
@@ -4077,6 +4109,10 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 @"requests": @(atomic_load(&gRequests)),
                 @"tabCacheHits": @(atomic_load(&gTabCacheHits)),
                 @"tabCacheMisses": @(atomic_load(&gTabCacheMisses)),
+                @"tabCacheSize": @(tabCacheSz),
+                @"runtimeLoadedTabsSize": @(rtLoadedSz),
+                @"rssKb": @(daemonRssKb()),
+                @"openFds": @(daemonOpenFdCount()),
                 @"runtimeHits": @(atomic_load(&gRuntimeHits)),
                 @"runtimeInits": @(atomic_load(&gRuntimeInits)),
                 @"uptimeSec": @((long)llround(nowMono() - gStartedAt)),
@@ -4939,7 +4975,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     if (raw && ![raw isEqualToString:missTok]) {
                         atomic_fetch_add(&gTabCacheHits, 1);
                         [gStateLock lock];
-                        gTabCache[needleLower] = spec;
+                        putTabCacheEntry(needleLower, spec);
                         [gStateLock unlock];
                         NSDictionary *parsed = jsonParse(raw);
                         if ([parsed isKindOfClass:[NSDictionary class]] && [parsed[@"truthy"] boolValue]) {
@@ -5133,7 +5169,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableDictionary *vals = [NSMutableDictionary dictionary];
         NSString *argErr = nil;
         NSMutableArray *pos = parseCmdArgs(args, 1,
-            [NSSet setWithArray:@[@"--css", @"--text", @"--literal", @"--strict", @"--allow-submit", @"--activate",
+            [NSSet setWithArray:@[@"--css", @"--text", @"--literal", @"--strict", @"--heal", @"--allow-submit", @"--activate",
                                   @"--snapshot", @"--compact", @"--diff", @"--interactive-only", @"--interactive"]],
             [NSSet setWithArray:@[@"--wait-expr", @"--wait-text", @"--wait-until", @"--wait-selector", @"--settle", @"--timeout",
                                   @"--max-text", @"--max", @"--max-refs"]], YES, bools, vals, nil, &argErr);
@@ -5154,13 +5190,14 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         BOOL isCss = [bools containsObject:@"--css"];
         BOOL literalText = [bools containsObject:@"--text"] || [bools containsObject:@"--literal"];
         BOOL strict = [bools containsObject:@"--strict"];
+        BOOL heal = [bools containsObject:@"--heal"];
         BOOL allowSubmit = [bools containsObject:@"--allow-submit"];
         BOOL activate = [bools containsObject:@"--activate"];
         NSString *waitExpr = buildWaitConditionExpr(vals[@"--wait-expr"], waitTextVal, vals[@"--wait-selector"]);
         double waitTimeout = vals[@"--timeout"] ? [vals[@"--timeout"] doubleValue] : 10.0;
         NSString *call = [NSString stringWithFormat:@"window.__sctl.click(%@, %@, %@, \"\", false, %@)",
             jsonStringLiteral(query), isCss ? @"true" : @"false", allowSubmit ? @"true" : @"false",
-            jsonEncode(@{@"literalText": @(literalText), @"strict": @(strict)}, NO)];
+            jsonEncode(@{@"literalText": @(literalText), @"strict": @(strict), @"heal": @(heal)}, NO)];
         BOOL needSettle = wantSnapshot && !settleImmediate && waitExpr.length == 0;
         if (needSettle) {
             call = [NSString stringWithFormat:@"(()=>{%@return %@;})()", settleArmJS(), call];
@@ -5481,6 +5518,73 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSDictionary *parsed = jsonParse(raw);
         if (![parsed isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from press" code:3];
         if (![parsed[@"ok"] boolValue]) return [CmdResult rawErr:jsonEncode(parsed, NO) code:[parsed[@"blocked"] boolValue] ? 4 : 3];
+        return [CmdResult ok:jsonEncode(parsed, YES)];
+    }
+
+    if ([cmd isEqualToString:@"obstacles"]) {
+        NSMutableSet *bools = [NSMutableSet set];
+        NSMutableDictionary *vals = [NSMutableDictionary dictionary];
+        NSString *argErr = nil;
+        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet set], [NSSet set], YES, bools, vals, nil, &argErr);
+        if (!pos) return [CmdResult fail:argErr code:1];
+        if (pos.count > 1) return [CmdResult fail:@"Usage: safari-ctl obstacles [target]" code:1];
+        NSString *target = pos.count >= 1 ? pos[0] : @"active";
+        NSString *err = nil; int code = 0;
+        NSString *raw = evalRuntimeTarget(target, @"window.__sctl.obstacles()", NO, NO, 15.0, NULL, NULL, &err, &code);
+        if (!raw) return [CmdResult fail:err code:code];
+        return [CmdResult ok:raw];
+    }
+
+    if ([cmd isEqualToString:@"dismiss"]) {
+        NSMutableSet *bools = [NSMutableSet set];
+        NSMutableDictionary *vals = [NSMutableDictionary dictionary];
+        NSString *argErr = nil;
+        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--allow-submit", @"--activate"]], [NSSet set], YES, bools, vals, nil, &argErr);
+        if (!pos) return [CmdResult fail:argErr code:1];
+        if (pos.count > 1) return [CmdResult fail:@"Usage: safari-ctl dismiss [target] [--allow-submit] [--activate]" code:1];
+        NSString *target = pos.count >= 1 ? pos[0] : @"active";
+        BOOL allowSubmit = [bools containsObject:@"--allow-submit"];
+        BOOL activate = [bools containsObject:@"--activate"];
+        NSString *call = [NSString stringWithFormat:@"window.__sctl.dismiss(%@)", jsonEncode(@{@"allowSubmit": @(allowSubmit)}, NO)];
+        // G32: Resolve active target to a concrete W:T before the first call so dismissStatus() polling stays pinned even if active tab changes.
+        TabTarget dat;
+        if (parseFixedTarget(target, &dat) && dat.tab <= 0) {
+            __block int idx = 0;
+            dispatch_sync(gAEQueue, ^{ idx = aeGetCurrentTabIndexLocked(); });
+            if (idx <= 0) return [CmdResult fail:@"Could not resolve the active tab" code:2];
+            target = [NSString stringWithFormat:@"%d:%d", dat.win, idx];
+        }
+        int cw = 1, ct = 0;
+        NSString *err = nil; int code = 0;
+        NSString *raw = evalRuntimeTarget(target, call, activate, YES, 15.0, &cw, &ct, &err, &code);
+        if (!raw) return [CmdResult fail:err code:code];
+        NSDictionary *parsed = jsonParse(raw);
+        if (![parsed isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from dismiss" code:3];
+        if (![parsed[@"ok"] boolValue]) {
+            int ec = ([parsed[@"blocked"] boolValue] || [parsed[@"ambiguous"] boolValue]) ? 4 : 3;
+            return [CmdResult rawErr:jsonEncode(parsed, NO) code:ec];
+        }
+        // C9/C21/G24/N3: Poll the same pinned tab via dismissStatus() (up to 250ms) so async unmounts & stacked modals report accurately.
+        if (![parsed[@"dismissed"] boolValue] && [parsed[@"method"] isKindOfClass:[NSString class]]) {
+            NSString *pinnedTarget = (ct > 0) ? [NSString stringWithFormat:@"%d:%d", cw, ct] : target;
+            NSMutableDictionary *mut = [parsed mutableCopy];
+            double pollDl = nowMono() + 0.25;
+            while (nowMono() < pollDl) {
+                usleep(20000);
+                NSString *oErr = nil; int oCode = 0;
+                NSString *oRaw = evalRuntimeTarget(pinnedTarget, @"window.__sctl.dismissStatus()", NO, NO, 2.0, NULL, NULL, &oErr, &oCode);
+                if (!oRaw) break;
+                NSDictionary *oParsed = jsonParse(oRaw);
+                if ([oParsed isKindOfClass:[NSDictionary class]]) {
+                    if (oParsed[@"remainingObstacles"] != nil) mut[@"remainingObstacles"] = oParsed[@"remainingObstacles"];
+                    if ([oParsed[@"dismissed"] boolValue]) {
+                        mut[@"dismissed"] = @YES;
+                        break;
+                    }
+                }
+            }
+            parsed = mut;
+        }
         return [CmdResult ok:jsonEncode(parsed, YES)];
     }
 
@@ -6447,7 +6551,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 NSString *baseCall = [NSString stringWithFormat:@"window.__sctl.click(%@, %@, %@, %@, %@, %@)",
                     jsonStringLiteral([NSString stringWithFormat:@"%@", q]), isCss ? @"true" : @"false", stepAllow ? @"true" : @"false",
                     jsonStringLiteral([NSString stringWithFormat:@"%@", fb]), fbCss ? @"true" : @"false",
-                    jsonEncode(@{@"literalText": @(isStrictJsonTrue(s[@"literalText"])), @"strict": @(isStrictJsonTrue(s[@"strict"]))}, NO)];
+                    jsonEncode(@{@"literalText": @(isStrictJsonTrue(s[@"literalText"])), @"strict": @(isStrictJsonTrue(s[@"strict"])), @"heal": @(isStrictJsonTrue(s[@"heal"]))}, NO)];
                 NSString *call = needBatchSettle
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
@@ -7224,7 +7328,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     BOOL isCss = (isStrictJsonTrue(t[@"css"]) || (t[@"selector"] != nil && t[@"ref"] == nil)) && ![q hasPrefix:@"@e"];
                     NSString *base = [NSString stringWithFormat:@"window.__sctl.click(%@, %@, %@, \"\", false, %@)",
                         jsonStringLiteral(q), isCss ? @"true" : @"false", stepAllow ? @"true" : @"false",
-                        jsonEncode(@{@"literalText": @(isStrictJsonTrue(t[@"literalText"]) || isStrictJsonTrue(t[@"literal"])), @"strict": @(isStrictJsonTrue(t[@"strict"]))}, NO)];
+                        jsonEncode(@{@"literalText": @(isStrictJsonTrue(t[@"literalText"]) || isStrictJsonTrue(t[@"literal"])), @"strict": @(isStrictJsonTrue(t[@"strict"])), @"heal": @(isStrictJsonTrue(t[@"heal"]))}, NO)];
                     [waveCalls addObject:wantSnap ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", settleArmJS(), base] : base];
                     [waveNeedsRt addObject:@YES];
                 } else if ([op isEqualToString:@"fill"]) {
@@ -7905,7 +8009,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if (sRes && ![sRes isEqualToString:kickMiss]) {
                     atomic_fetch_add(&gTabCacheHits, 1);
                     [gStateLock lock];
-                    gTabCache[needleLower] = spec;
+                    putTabCacheEntry(needleLower, spec);
                     [gStateLock unlock];
                     w = cw; t = ct; verifyExpr = specVerify; kicked = YES;
                 } else if (!sRes && !isMissingTabAEError(sOs)) {

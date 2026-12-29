@@ -3,7 +3,7 @@
   const WANTED_BUILD = typeof window.__sctlWantedBuild === 'string' ? window.__sctlWantedBuild : 'v7-standalone';
   if (window.__sctl && window.__sctl.v === 7 && window.__sctl.build === WANTED_BUILD) return 'ok';
 
-  const SUBMIT_GUARD_RE = /(?:^|[^\p{L}\p{N}_])(submit|send(\s+application)?|apply\s+now|confirm|pay|purchase|checkout|check\s+out|place\s+(your\s+)?order|complete\s+(your\s+)?order|(make|complete)\s+(your\s+)?payment|order(\s+now)?|buy(\s+now)?|transfer(\s+funds)?|withdraw(\s+funds)?|publish|subscribe|delete|remove|destroy|bekräfta|skicka(\s+in)?|betala|(lägg|slutför|genomför)\s+(din\s+|ditt\s+)?(köp(et)?|beställning(en)?|betalning(en)?)|beställ|till\s+kassan|lägg\s+order|överför|publicera|prenumerera|radera|ta\s+bort|köp)(?=$|[^\p{L}\p{N}_])/iu;
+  const SUBMIT_GUARD_RE = /(?:^|[^\p{L}\p{N}_])(submit|send(\s+application)?|apply\s+now|confirm|pay|purchase|checkout|check\s+out|place\s+(your\s+)?order|complete\s+(your\s+)?order|(make|complete)\s+(your\s+)?payment|order(\s+now)?|buy(\s+now)?|transfer(\s+funds)?|withdraw(\s+funds)?|publish|subscribe|unsubscribe|cancel\s+subscription|close\s+account|deactivate|delete|remove|destroy|bekräfta|skicka(\s+in)?|betala|(lägg|slutför|genomför)\s+(din\s+|ditt\s+)?(köp(et)?|beställning(en)?|betalning(en)?)|beställ|till\s+kassan|lägg\s+order|överför|publicera|prenumerera|radera|ta\s+bort|köp)(?=$|[^\p{L}\p{N}_])/iu;
   const INVISIBLE_FORMAT_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
   const collapseWs = (s) => String(s).replace(/\s+/g, ' ').trim();
   // Used only inside checkSubmitGuard: collapses non-BOM whitespace while trimming edges (.trim()) so empty BOM labels still fall back,
@@ -1104,6 +1104,16 @@
     return collapseWs(raw);
   };
 
+  const isDelegationRoot = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    const nt = (node.tagName || '').toUpperCase();
+    const nid = String(node.id || '').toLowerCase();
+    const ndoc = node.ownerDocument || document;
+    return (nt === 'HTML' || nt === 'BODY' || nid === 'root' || nid === 'app' || nid === '__next' ||
+      Boolean(node.hasAttribute && (node.hasAttribute('data-reactroot') || node.hasAttribute('data-portal'))) ||
+      (node.parentElement === ndoc.body && Boolean(node.querySelector && node.querySelector('main, [role~="main" i], [role~="dialog" i], [role~="alertdialog" i]'))));
+  };
+
   // H1: Walk the full composed event ancestor chain (following assignedSlot, parentElement, and shadow host;
   // up to 1024 levels) AND label.control targets, using FULL untruncated labels/text.
   const checkSubmitGuard = (el, allowSubmit) => {
@@ -1160,11 +1170,7 @@
           if (ownSafe || ownRaw) {
             return { ok: false, blocked: true, reason: 'SUBMIT_GUARD', label: (sensHandler || ownRaw) ? '[REDACTED]' : safeSlice(ownSafe, 100) };
           }
-          const curId = String(cur.id || '').toLowerCase();
-          const curDoc = cur.ownerDocument || document;
-          const isRootOrPortal = (tag === 'HTML' || tag === 'BODY' || curId === 'root' || curId === 'app' || curId === '__next' ||
-            Boolean(cur.hasAttribute && (cur.hasAttribute('data-reactroot') || cur.hasAttribute('data-portal'))) ||
-            (cur.parentElement === curDoc.body && Boolean(cur.querySelector && cur.querySelector('main, [role~="main" i], [role~="dialog" i], [role~="alertdialog" i]'))));
+          const isRootOrPortal = isDelegationRoot(cur);
           if (!passedInteractive && !isRootOrPortal && !isOwnTextEntryRoot(cur) && !isSensitiveBodyNode(cur) && !isSensitiveInput(cur)) {
             const ownTextParts = [];
             const ownChildSepCandidates = [];
@@ -2150,7 +2156,7 @@
     const reuseRefs = Boolean(wantDiff && prevStore && prevStore.doc === document && prevStore.byEl);
     const startRefSeq = Number(window.__sctlRefSeq || 0);
     let refSeq = startRefSeq;
-    let store = { gen: prevGen + 1, doc: document, byId: Object.create(null), byEl: typeof WeakMap === 'function' ? new WeakMap() : null };
+    let store = { gen: prevGen + 1, doc: document, byId: Object.create(null), byMeta: Object.create(null), byEl: typeof WeakMap === 'function' ? new WeakMap() : null };
     let refs = [];
     let crossOriginFrames = [];
     let sensCeNodes = [];
@@ -2204,8 +2210,15 @@
       if (label && label !== text) entry.label = label;
       if (el.id) {
         entry.id = el.id;
-        if (!label && isLabelableTag(tagUpper)) deferredLabelRefs.push({ entry, el, root, text });
+        if (!label && isLabelableTag(tagUpper)) deferredLabelRefs.push({ entry, el, root, text, refId });
       }
+      store.byMeta[refId] = {
+        tag: tagUpper,
+        role,
+        name: String(text || label || '').trim().toLowerCase(),
+        id: el.id || '',
+        type: (el.type && tag === 'input') ? String(el.type).toLowerCase() : '',
+      };
       if (el.name) entry.name = el.name;
       if (tag === 'a') {
         const h = getAnchorHref(el);
@@ -2288,7 +2301,7 @@
       // Rare path: an open <dialog:modal> inside Shadow DOM or a same-origin iframe was found;
       // re-walk once with the full modal context so maxRefs, stacked modals, and labelMap stay exact.
       refSeq = startRefSeq;
-      store = { gen: prevGen + 1, doc: document, byId: Object.create(null), byEl: typeof WeakMap === 'function' ? new WeakMap() : null };
+      store = { gen: prevGen + 1, doc: document, byId: Object.create(null), byMeta: Object.create(null), byEl: typeof WeakMap === 'function' ? new WeakMap() : null };
       refs = [];
       crossOriginFrames = [];
       sensCeNodes = [];
@@ -2304,6 +2317,9 @@
       const d = deferredLabelRefs[i];
       const lbl = safeSlice(getLabelFor(d.el, d.root, labelMap, sensMemo), 90);
       if (lbl && lbl !== d.text) d.entry.label = lbl;
+      if (lbl && d.refId && store.byMeta && store.byMeta[d.refId] && !store.byMeta[d.refId].name) {
+        store.byMeta[d.refId].name = String(lbl).trim().toLowerCase();
+      }
       if (d.entry.value && d.entry.value !== '[REDACTED]' && lbl && matchesSensitiveMeta(lbl)) {
         d.entry.value = '[REDACTED]';
       }
@@ -2628,16 +2644,87 @@
     return safeStringify(out);
   };
 
+  const healStaleRef = (refId, modalCtx) => {
+    const store = window.__sctlRefs;
+    if (!store || !store.byMeta || !Object.prototype.hasOwnProperty.call(store.byMeta, refId)) {
+      return { ok: false, error: 'STALE_REF' };
+    }
+    const meta = store.byMeta[refId];
+    if (!meta || (!meta.name && !meta.id)) {
+      return { ok: false, error: 'STALE_REF' };
+    }
+    // C7: Check whether snapshot time already had multiple controls sharing this role+name,
+    // so removing row 2 never silently heals to row 1's identical button.
+    let snapRoleNameCount = 0;
+    if (meta.name) {
+      const metaKeys = Object.keys(store.byMeta);
+      for (let k = 0; k < metaKeys.length; k++) {
+        const m = store.byMeta[metaKeys[k]];
+        if (!m || m.name !== meta.name) continue;
+        if (meta.type && m.type !== meta.type) continue;
+        if (meta.role && m.role === meta.role) snapRoleNameCount++;
+      }
+    }
+    const all = queryAllDeep(
+      'button, a, input, textarea, select, [role~="button" i], [role~="tab" i], [role~="menuitem" i], [role~="menuitemcheckbox" i], [role~="menuitemradio" i], [role~="option" i], [role~="link" i], [role~="checkbox" i], [role~="radio" i], [role~="switch" i], [role~="treeitem" i], [role~="textbox" i], [role~="searchbox" i], [role~="combobox" i], summary, [tabindex]:not([tabindex="-1"]), [onclick], [jsaction]'
+    );
+    const exactRoleHits = [];
+    const idHits = [];
+    for (let i = 0; i < all.length; i++) {
+      const e = all[i];
+      if (!isVisible(e) || isInert(e, modalCtx)) continue;
+      // C7: Never steal an element that already owns a different live ref from the same snapshot.
+      if (store.byEl && store.byEl.has(e)) continue;
+      const eTag = (e.tagName || '').toUpperCase();
+      const eType = (eTag === 'INPUT' && e.type) ? String(e.type).toLowerCase() : '';
+      const eRoleToks = getRoleTokens(e);
+      const eRole = getFirstRoleInSet(e, INTERACTIVE_ROLES) || (eRoleToks[0] || '')
+        || (eTag === 'A' ? 'link' : eTag === 'BUTTON' ? 'button' : eTag === 'SELECT' ? 'combobox' : eTag === 'TEXTAREA' ? 'textbox' : (e.type || eTag.toLowerCase()));
+      // G23/N3: Exact parity with snapshot() — text is empty for input/textarea/select so label is used even when filled.
+      const rawTxt = (eTag === 'INPUT' || eTag === 'TEXTAREA' || eTag === 'SELECT') ? '' : safeSlice(getElText(e), 90);
+      const rawLbl = safeSlice(getLabelFor(e), 90);
+      const eTxt = String(rawTxt || rawLbl || '').trim().toLowerCase();
+      if (meta.type && eType !== meta.type) continue;
+      if (meta.role && eRole !== meta.role) continue;
+      if (meta.id && e.id === meta.id && (!meta.tag || eTag === meta.tag) && (!meta.name || eTxt === meta.name)) {
+        idHits.push(e);
+      }
+      if (meta.name && eTxt === meta.name && meta.role && eRole === meta.role) {
+        exactRoleHits.push(e);
+      }
+    }
+    if (idHits.length === 1) return { ok: true, el: idHits[0], strategy: 'id+tag' };
+    if (idHits.length > 1) return { ok: false, ambiguous: true, error: 'AMBIGUOUS_HEAL', count: idHits.length };
+    if (exactRoleHits.length === 1) {
+      if (snapRoleNameCount > 1) return { ok: false, ambiguous: true, error: 'AMBIGUOUS_HEAL', count: snapRoleNameCount };
+      return { ok: true, el: exactRoleHits[0], strategy: 'role+name' };
+    }
+    if (exactRoleHits.length > 1) return { ok: false, ambiguous: true, error: 'AMBIGUOUS_HEAL', count: exactRoleHits.length };
+    return { ok: false, error: 'STALE_REF' };
+  };
+
   const click = (query, isCss, allowSubmit, fallbackQuery, fallbackIsCss, opts) => {
     const o = opts || {};
     const literalText = Boolean(o.literalText);
     const strict = Boolean(o.strict);
+    const allowHeal = Boolean(o.heal);
     const modalCtx = createModalContext();
+    let healedInfo = null;
     const findTargets = (q, css) => {
       if (!q) return { matches: [] };
       if (isRefSpec(q)) {
         const r = resolveRef(q);
-        if (!r.ok) return { refError: r.error, matches: [] };
+        if (!r.ok) {
+          if (allowHeal && r.error === 'STALE_REF') {
+            const h = healStaleRef(q, modalCtx);
+            if (h.ok) {
+              healedInfo = { from: q, strategy: h.strategy };
+              return { matches: [h.el] };
+            }
+            if (h.ambiguous) return { refError: h.error, ambiguous: true, count: h.count, matches: [] };
+          }
+          return { refError: r.error, matches: [] };
+        }
         return { matches: [r.el] };
       }
       if (css) {
@@ -2695,7 +2782,11 @@
     };
     let usedFallback = false;
     let res = findTargets(query, isCss);
-    if (res.refError) return safeStringify({ ok: false, error: res.refError, query });
+    if (res.refError) {
+      const errOut = { ok: false, error: res.refError, query };
+      if (res.ambiguous) { errOut.ambiguous = true; errOut.count = res.count; }
+      return safeStringify(errOut);
+    }
     if (res.matches.length === 0 && fallbackQuery) {
       const fb = findTargets(fallbackQuery, fallbackIsCss);
       if (fb.refError) return safeStringify({ ok: false, error: fb.refError, query: fallbackQuery });
@@ -2730,14 +2821,20 @@
     }
     const clickErr = firePointerClick(el, allowSubmit === true);
     if (clickErr) return safeStringify(clickErr);
-    return safeStringify({
+    const clickOut = {
       ok: true,
       clicked: label,
       tag: el.tagName,
       url: location.href,
       usedFallback,
       matchCount: res.matches.length,
-    });
+    };
+    if (healedInfo) {
+      clickOut.healed = true;
+      clickOut.healedFrom = healedInfo.from;
+      clickOut.healStrategy = healedInfo.strategy;
+    }
+    return safeStringify(clickOut);
   };
 
   const fill = (values, files, checks, allowSubmit) => {
@@ -3216,7 +3313,7 @@
           Boolean(allowSubmit === true && s.allowSubmit === true),
           s.fallback || '',
           Boolean(s.fallbackCss),
-          { literalText: Boolean(s.literalText), strict: Boolean(s.strict) }
+          { literalText: Boolean(s.literalText), strict: Boolean(s.strict), heal: Boolean(s.heal) }
         ));
         receipt.push(Object.assign({ step: stepIdx, op }, r));
         if (!r.ok) {
@@ -3676,6 +3773,486 @@
     dpr: window.devicePixelRatio || 1,
   });
 
-  window.__sctl = { v: 7, build: WANTED_BUILD, safeStringify, snapshot, read, click, fill, select, pickOption, press, scroll, upload, runDomBatch, locateForOs, locatePairForOs, net, scrollInfo };
+  const SAFE_DISMISS_BTN_RE = /^(close|cancel|dismiss|reject|reject\s+all|decline|decline\s+all|deny|deny\s+all|not\s+now|no\s+thanks|no,\s*thanks|later|maybe\s+later|skip|skip\s+for\s+now|ignore|got\s+it|ok|okay|done|continue\s+without\s+accepting|only\s+essential|essential\s+only|necessary\s+only|accept\s+necessary|use\s+necessary\s+cookies\s+only|stäng|avbryt|neka|neka\s+alla|avvisa|avvisa\s+alla|bara\s+nödvändiga|endast\s+nödvändiga|inte\s+nu|senare|hoppa\s+över|nej\s+tack|[×✕✖✗x])$/i;
+  const SAFE_DISMISS_ARIA_RE = /^(close|dismiss|cancel|stäng|avbryt)(\s+(this\s+)?(dialog|modal|banner|popup|pop-up|notice|window|overlay|cookie\s+banner|alert|panel|drawer|sheet))?$/i;
+  const OBSTACLE_HINT_RE = /\b(cookie|consent|gdpr|privacy|banner|popup|pop-up|modal|overlay|backdrop|interstitial|newsletter|promo|announcement|notice|alertdialog|dialog)\b/i;
+
+  const findBlockingObstacles = () => {
+    const modalCtx = createModalContext();
+    const found = [];
+    const seen = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+    const addObstacle = (el, kind, priority, zIndex) => {
+      if (!el || (seen && seen.has(el))) return;
+      if (isInert(el, modalCtx)) return;
+      if (seen) seen.add(el);
+      const btns = [];
+      const btnSeen = typeof WeakSet === 'function' ? new WeakSet() : null;
+      walkElements(el, (b) => {
+        if (b === el) return true;
+        if (btnSeen && btnSeen.has(b)) return true;
+        const bt = (b.tagName || '').toUpperCase();
+        const isBtn = bt === 'BUTTON' || (bt === 'INPUT' && (b.type === 'button' || b.type === 'submit' || b.type === 'reset')) ||
+          (bt === 'A' && hasAnchorHref(b)) || hasRoleInSet(b, ACTIVATABLE_ROLES);
+        if (!isBtn) return true;
+        if (!isVisible(b) || isDisabledControl(b) || isInert(b, modalCtx)) return true;
+        if (btnSeen) btnSeen.add(b);
+        const rawTxt = safeSlice(getElText(b), 80);
+        const ariaLbl = (b.getAttribute && (b.getAttribute('aria-label') || b.getAttribute('title') || '')) || '';
+        const lbl = rawTxt || safeSlice(collapseWs(ariaLbl), 80);
+        const isDestructive = Boolean(checkSubmitGuard(b, false));
+        const isClose = Boolean(
+          (lbl && SAFE_DISMISS_BTN_RE.test(lbl.trim())) ||
+          (ariaLbl && (SAFE_DISMISS_BTN_RE.test(ariaLbl.trim()) || SAFE_DISMISS_ARIA_RE.test(collapseWs(ariaLbl))))
+        );
+        btns.push({
+          el: b,
+          text: lbl,
+          tag: bt.toLowerCase(),
+          id: b.id || '',
+          isClose,
+          isDestructive,
+          safeDismiss: !isDestructive && isClose,
+        });
+        return true;
+      }, 0, { inShadow: false, inFrame: false });
+
+      if (kind === 'overlay-banner' && btns.length === 0) return;
+
+      let heading = '';
+      try {
+        const hEl = el.querySelector && el.querySelector('h1, h2, h3, h4, [role="heading"]');
+        if (hEl && isVisible(hEl)) heading = safeSlice(getElText(hEl), 100);
+        if (!heading && el.getAttribute) {
+          heading = safeSlice(collapseWs(el.getAttribute('aria-label') || ''), 100);
+        }
+      } catch (e) {}
+      const text = safeSlice(extractLabelTextExcluding(el, null, true, false, false, false), 220);
+      found.push({
+        el,
+        kind,
+        role: (el.getAttribute && el.getAttribute('role')) || (el.tagName || '').toLowerCase(),
+        id: el.id || '',
+        heading,
+        text,
+        priority,
+        zIndex,
+        buttons: btns,
+      });
+    };
+
+    walkElements(document.body || document.documentElement, (el) => {
+      if (!el || el.nodeType !== 1) return true;
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'HEAD' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return true;
+      if (el.hidden) return true;
+      if (tag === 'DIALOG') {
+        if (!el.open) return true;
+        let isMod = false;
+        try { isMod = Boolean(el.matches && el.matches(':modal')); } catch (e) {}
+        if (isVisible(el) && !isInert(el, modalCtx)) {
+          addObstacle(el, isMod ? 'modal-dialog' : 'dialog', isMod ? 300 : 220, 999999);
+        }
+        return true;
+      }
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      let st = null;
+      try { st = win.getComputedStyle && win.getComputedStyle(el); } catch (e) {}
+      if (st && st.display === 'none') return true;
+      // Keep descending into 0x0 portal wrappers (e.g. <div id="portal-root">) that host position:fixed modals/banners!
+      if (!isVisible(el)) return true;
+      const roleToks = getRoleTokens(el);
+      const isAlertDlg = roleToks.indexOf('alertdialog') !== -1;
+      const isDlg = roleToks.indexOf('dialog') !== -1;
+      const ariaModal = (el.getAttribute && el.getAttribute('aria-modal')) === 'true';
+      if (isAlertDlg || (isDlg && ariaModal)) {
+        if (!isInert(el, modalCtx)) {
+          const zi = (st && parseInt(st.zIndex, 10)) || 0;
+          addObstacle(el, isAlertDlg ? 'alertdialog' : 'aria-modal', isAlertDlg ? 280 : 260, zi);
+        }
+        return true;
+      }
+      if (tag !== 'HTML' && tag !== 'BODY' && tag !== 'HEADER' && tag !== 'NAV' && tag !== 'MAIN') {
+        try {
+          if (st && (st.position === 'fixed' || st.position === 'sticky')) {
+            const zi = parseInt(st.zIndex, 10) || 0;
+            const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            const lvw = win.innerWidth || (el.ownerDocument && el.ownerDocument.documentElement && el.ownerDocument.documentElement.clientWidth) || 1024;
+            const lvh = win.innerHeight || (el.ownerDocument && el.ownerDocument.documentElement && el.ownerDocument.documentElement.clientHeight) || 768;
+            if (rect && rect.width >= 160 && rect.height >= 36) {
+              const clsId = String(el.id || '') + ' ' + String(typeof el.className === 'string' ? el.className : '') + ' ' + String((el.getAttribute && el.getAttribute('aria-label')) || '');
+              const covers = (rect.width * rect.height) / Math.max(1, lvw * lvh);
+              const isBannerHint = OBSTACLE_HINT_RE.test(clsId) || isDlg || (st.position === 'fixed' && zi >= 50 && covers >= 0.08);
+              if (isBannerHint && !isInert(el, modalCtx)) {
+                addObstacle(el, 'overlay-banner', 150, zi);
+              }
+            }
+          }
+        } catch (e) {}
+      }
+      return true;
+    }, 0, { inShadow: false, inFrame: false });
+
+    const filtered = [];
+    for (let i = 0; i < found.length; i++) {
+      let wrapsInner = false;
+      for (let j = 0; j < found.length; j++) {
+        if (i !== j && found[j].priority >= found[i].priority && composedContains(found[i].el, found[j].el)) {
+          wrapsInner = true;
+          break;
+        }
+      }
+      if (!wrapsInner) filtered.push(found[i]);
+    }
+    filtered.sort((a, b) => (b.priority - a.priority) || (b.zIndex - a.zIndex));
+    return filtered;
+  };
+
+  const serializeObstacles = (list) => {
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      const btns = [];
+      for (let j = 0; j < o.buttons.length; j++) {
+        const b = o.buttons[j];
+        btns.push({ text: b.text, tag: b.tag, id: b.id, isClose: b.isClose, isDestructive: b.isDestructive, safeDismiss: b.safeDismiss });
+      }
+      out.push({ kind: o.kind, role: o.role, id: o.id, heading: o.heading, text: o.text, buttons: btns });
+    }
+    return out;
+  };
+
+  const obstacles = () => {
+    const list = findBlockingObstacles();
+    return safeStringify({
+      ok: true,
+      count: list.length,
+      obstacles: serializeObstacles(list),
+      url: location.href,
+    });
+  };
+
+  // C21/G24/C32/C36/C4: Shared closure check for sync dismiss and async dismissStatus().
+  // For <dialog>, an open connected visible dialog is never dismissed (even if made inert by a confirmation modal on top).
+  // For non-dialog banners/sheets, inertness caused by a modal on top (not the banner's own `inert` attribute) means not dismissed;
+  // otherwise absent from `after` means disarmed/dismissed.
+  const isTargetObstacleDismissed = (el, after) => {
+    if (!el || !isConnectedToTop(el) || !isVisible(el)) return true;
+    if ((el.tagName || '').toUpperCase() === 'DIALOG') return !el.open;
+    const selfInert = (el.inert === true) || !!(el.hasAttribute && el.hasAttribute('inert'));
+    if (!selfInert && isInert(el)) return false;
+    for (let i = 0; i < after.length; i++) {
+      const ae = after[i] && after[i].el;
+      if (ae === el || (ae && composedContains(el, ae))) return false;
+    }
+    return true;
+  };
+
+  const dismiss = (opts) => {
+    const o = opts || {};
+    const allowSubmit = o.allowSubmit === true;
+    const list = findBlockingObstacles();
+    if (list.length === 0) {
+      return safeStringify({ ok: true, dismissed: false, reason: 'NO_OBSTACLE', remainingObstacles: 0, url: location.href });
+    }
+    const top = list[0];
+    const rankBtn = (b) => {
+      if (b.isDestructive && !allowSubmit) return -1;
+      const t = String(b.text || '').trim().toLowerCase();
+      if (/^(reject|reject\s+all|decline|decline\s+all|deny|deny\s+all|only\s+essential|essential\s+only|necessary\s+only|accept\s+necessary|continue\s+without\s+accepting|neka|neka\s+alla|avvisa|bara\s+nödvändiga|endast\s+nödvändiga)$/i.test(t)) return 110;
+      if (/^(cancel|close|dismiss|not\s+now|no\s+thanks|no,\s*thanks|later|maybe\s+later|skip|skip\s+for\s+now|stäng|avbryt|inte\s+nu|senare|hoppa\s+över|nej\s+tack|[×✕✖✗x])$/i.test(t)) return 100;
+      if (b.safeDismiss) return 80;
+      // C18: In --allow-submit fallback, exclude plain <a href> navigation links (unless role="button").
+      if (allowSubmit) {
+        if (b.tag === 'a' && !hasRoleInSet(b.el, { button: 1 })) return -1;
+        return 40;
+      }
+      return -1;
+    };
+    let best = null;
+    let bestScore = -1;
+    let bestTieCount = 0;
+    for (let i = 0; i < top.buttons.length; i++) {
+      const sc = rankBtn(top.buttons[i]);
+      if (sc > bestScore) { bestScore = sc; best = top.buttons[i]; bestTieCount = 1; }
+      else if (sc >= 0 && sc === bestScore) { bestTieCount++; }
+    }
+    if (best && bestScore === 40 && bestTieCount > 1) {
+      return safeStringify({
+        ok: false,
+        ambiguous: true,
+        error: 'AMBIGUOUS_DISMISS',
+        count: bestTieCount,
+        obstacleKind: top.kind,
+        heading: top.heading,
+        buttons: serializeObstacles([top])[0].buttons,
+      });
+    }
+    if (best) {
+      const guard = checkSubmitGuard(best.el, allowSubmit);
+      if (guard) return safeStringify(guard);
+      window.__sctlLastDismissedEl = top.el;
+      const clickErr = firePointerClick(best.el, allowSubmit);
+      if (clickErr) return safeStringify(clickErr);
+      const after = findBlockingObstacles();
+      return safeStringify({
+        ok: true,
+        dismissed: isTargetObstacleDismissed(top.el, after),
+        obstacleKind: top.kind,
+        method: 'click',
+        button: best.text,
+        initialObstacles: list.length,
+        remainingObstacles: after.length,
+        url: location.href,
+      });
+    }
+    let hasDestructive = false;
+    for (let i = 0; i < top.buttons.length; i++) {
+      if (top.buttons[i].isDestructive) { hasDestructive = true; break; }
+    }
+    if ((top.el.tagName || '').toUpperCase() === 'DIALOG' && top.el.open && !hasDestructive) {
+      window.__sctlLastDismissedEl = top.el;
+      try {
+        const doc = top.el.ownerDocument || document;
+        const win = doc.defaultView || window;
+        const escEvt = new win.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true });
+        const escNotPrevented = top.el.dispatchEvent(escEvt);
+        if (escNotPrevented && top.el.open && typeof top.el.close === 'function') {
+          const cancelEvt = new win.Event('cancel', { cancelable: true });
+          if (top.el.dispatchEvent(cancelEvt)) top.el.close();
+        }
+      } catch (e) {}
+      const after = findBlockingObstacles();
+      return safeStringify({
+        ok: true,
+        dismissed: isTargetObstacleDismissed(top.el, after),
+        obstacleKind: top.kind,
+        method: 'escape',
+        button: '',
+        initialObstacles: list.length,
+        remainingObstacles: after.length,
+        url: location.href,
+      });
+    }
+    if (hasDestructive) {
+      return safeStringify({
+        ok: false,
+        blocked: true,
+        reason: 'SUBMIT_GUARD',
+        obstacleKind: top.kind,
+        heading: top.heading,
+        buttons: serializeObstacles([top])[0].buttons,
+      });
+    }
+    return safeStringify({
+      ok: false,
+      error: 'NO_SAFE_DISMISS',
+      obstacleKind: top.kind,
+      heading: top.heading,
+      buttons: serializeObstacles([top])[0].buttons,
+    });
+  };
+
+  // C21/G24/C32: Check whether the specific previously dismissed obstacle element closed/detached/hid/stopped blocking.
+  const dismissStatus = () => {
+    const el = window.__sctlLastDismissedEl || null;
+    const after = findBlockingObstacles();
+    return safeStringify({ ok: true, dismissed: isTargetObstacleDismissed(el, after), remainingObstacles: after.length });
+  };
+
+  const guardAtPoint = (vx, vy, allowSubmit) => {
+    if (allowSubmit === true) return safeStringify({ ok: true });
+    let curDoc = document;
+    let cx = Number(vx), cy = Number(vy);
+    let el = null;
+    for (let depth = 0; depth < 12; depth++) {
+      let hit = null;
+      try { hit = curDoc && typeof curDoc.elementFromPoint === 'function' ? curDoc.elementFromPoint(cx, cy) : null; } catch (e) { hit = null; }
+      if (!hit) break;
+      el = hit;
+      // Pierce open Shadow DOM
+      let shDepth = 0;
+      while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && shDepth < 10) {
+        shDepth++;
+        let shHit = null;
+        try { shHit = el.shadowRoot.elementFromPoint(cx, cy); } catch (e) { shHit = null; }
+        if (!shHit || shHit === el) break;
+        el = shHit;
+      }
+      // Pierce same-origin iframe (C23/N7: subtract border + padding matching frameOffsetFor; G22: fail closed on cross-origin)
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        let fDoc = null;
+        try { fDoc = el.contentDocument; } catch (e) { fDoc = null; }
+        if (!fDoc) {
+          return safeStringify({
+            ok: false,
+            blocked: true,
+            reason: 'SUBMIT_GUARD',
+            error: 'CROSS_ORIGIN_FRAME',
+            label: safeSlice(el.title || el.getAttribute('aria-label') || el.getAttribute('src') || 'cross-origin iframe', 80),
+          });
+        }
+        if (fDoc !== curDoc) {
+          try {
+            const r = el.getBoundingClientRect();
+            if (!(r.width > 0 && r.height > 0)) {
+              return safeStringify({ ok: false, blocked: true, reason: 'SUBMIT_GUARD', error: 'IFRAME_TRANSFORM_UNRESOLVED' });
+            }
+            const docWin = (curDoc.defaultView || window);
+            const gcs = docWin.getComputedStyle || getComputedStyle;
+            const cs = gcs(el);
+            // G30/C34: Account for positive axis-aligned CSS scale transforms, and fail closed on rotated/skewed/negative-scale/3D transforms on the iframe or any ancestor.
+            let tAnc = el;
+            for (let th = 0; tAnc && tAnc.nodeType === 1 && th < 32; th++, tAnc = flatParentSameDoc(tAnc)) {
+              const acs = gcs(tAnc);
+              if (!acs) continue;
+              const rot = acs.rotate;
+              if (rot && rot !== 'none' && rot !== '0deg') {
+                return safeStringify({ ok: false, blocked: true, reason: 'SUBMIT_GUARD', error: 'IFRAME_TRANSFORM_UNRESOLVED' });
+              }
+              const sc = acs.scale;
+              if (sc && sc !== 'none' && /(?:^|\s)-/.test(sc)) {
+                return safeStringify({ ok: false, blocked: true, reason: 'SUBMIT_GUARD', error: 'IFRAME_TRANSFORM_UNRESOLVED' });
+              }
+              const tr = acs.transform;
+              if (tr && tr !== 'none') {
+                const m2 = /^matrix\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\s*\)$/.exec(tr);
+                if (!m2 || Math.abs(parseFloat(m2[2])) > 1e-4 || Math.abs(parseFloat(m2[3])) > 1e-4 || !(parseFloat(m2[1]) > 0) || !(parseFloat(m2[4]) > 0)) {
+                  return safeStringify({ ok: false, blocked: true, reason: 'SUBMIT_GUARD', error: 'IFRAME_TRANSFORM_UNRESOLVED' });
+                }
+              }
+            }
+            const ow = el.offsetWidth || 0;
+            const oh = el.offsetHeight || 0;
+            const sx = (ow > 0) ? (r.width / ow) : 1;
+            const sy = (oh > 0) ? (r.height / oh) : 1;
+            if (!(sx > 0 && sy > 0)) {
+              return safeStringify({ ok: false, blocked: true, reason: 'SUBMIT_GUARD', error: 'IFRAME_TRANSFORM_UNRESOLVED' });
+            }
+            const bl = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+            const bt = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+            cx = (cx - r.left) / sx - bl;
+            cy = (cy - r.top) / sy - bt;
+            curDoc = fDoc;
+            continue;
+          } catch (e) {
+            return safeStringify({ ok: false, blocked: true, reason: 'SUBMIT_GUARD', error: 'IFRAME_TRANSFORM_UNRESOLVED' });
+          }
+        }
+      }
+      break;
+    }
+    if (el) {
+      // C19/C30/C35/C2/G1/G3: Detect semantic activatable or non-root onclick/jsaction control ancestors first.
+      // Delegation roots (e.g. React #root / [data-reactroot] / <body> with noop onclick) route passive hits to the compact walk.
+      const LANDMARK_STOP = /^(BODY|HTML|MAIN|SECTION|ARTICLE|FORM|NAV|HEADER|FOOTER|DIALOG|TABLE|TBODY|UL|OL)$/;
+      let activatableHit = null;
+      let delegationRootHit = null;
+      let cur = el;
+      for (let hops = 0; cur && cur.nodeType === 1 && hops < 16; hops++) {
+        if (isSemanticActivatableAncestor(cur)) {
+          activatableHit = cur;
+          break;
+        }
+        if (isHandlerOnlyAncestor(cur)) {
+          if (isDelegationRoot(cur)) {
+            delegationRootHit = cur;
+          } else {
+            activatableHit = cur;
+          }
+          break;
+        }
+        if (cur.assignedSlot) { cur = cur.assignedSlot; continue; }
+        if (cur.parentElement) { cur = cur.parentElement; continue; }
+        const rn = cur.getRootNode ? cur.getRootNode() : null;
+        cur = (rn && rn.host) ? rn.host : null;
+      }
+      if (activatableHit) {
+        const guard = checkSubmitGuard(el, false);
+        if (guard) return safeStringify(guard);
+      } else {
+        // G1/C1/C5/C7/C8/G7/G8: Walk el and up to 4 non-landmark ancestors (ah = 0..4).
+        // Explicit labels (aria-label, aria-labelledby, title, alt via collectAllLabelSources) are checked up to 360x80
+        // (or any width with height <= 80 for cursor:pointer); passive text uses the tighter 64px non-pointer cap.
+        const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const elGcs = elWin.getComputedStyle || getComputedStyle;
+        const hitSensitive = isOwnTextEntryRoot(el) || isSensitiveBodyNode(el) || isSensitiveInput(el) || hasSensitiveAncestor(el);
+        const findGuardHit = (list) => {
+          for (let li = 0; li < list.length; li++) {
+            const s = list[li];
+            if (s && (matchesSubmitGuard(collapseWs(s)) || matchesSubmitGuard(collapseWsKeepBom(s)))) return s;
+          }
+          return '';
+        };
+        let aCur = el;
+        for (let ah = 0; aCur && aCur.nodeType === 1 && ah <= 4; ah++, aCur = flatParentSameDoc(aCur)) {
+          if (ah > 0 && delegationRootHit && aCur === delegationRootHit) break;
+          const aTag = (aCur.tagName || '').toUpperCase();
+          if (ah > 0 && LANDMARK_STOP.test(aTag)) break;
+          let ar = null;
+          if (typeof aCur.getBoundingClientRect === 'function') {
+            try { ar = aCur.getBoundingClientRect(); } catch (e) { ar = null; }
+          }
+          let isPointer = false;
+          try {
+            const acs = elGcs ? elGcs(aCur) : null;
+            isPointer = !!(acs && acs.cursor === 'pointer');
+          } catch (e) {}
+          const withinLabelBounds = !ar || (ar.height <= 80 && (isPointer || ar.width <= 360));
+          if (ah > 0 && !withinLabelBounds) break;
+          // G7/G8: Explicit label sources (aria-label, aria-labelledby, title, alt) with redaction parity.
+          const sensAnc = hitSensitive || isSensitiveInput(aCur) || hasSensitiveAncestor(aCur);
+          const lblSafe = findGuardHit(collectAllLabelSources(aCur, null, false, false, null, true));
+          const lblRaw = !lblSafe && Boolean(findGuardHit(collectAllLabelSources(aCur, null, false, true, null, true)));
+          if (lblSafe || lblRaw) {
+            return safeStringify({
+              ok: false,
+              blocked: true,
+              reason: 'SUBMIT_GUARD',
+              label: (sensAnc || lblRaw) ? '[REDACTED]' : safeSlice(collapseWs(lblSafe), 80),
+            });
+          }
+          if (hitSensitive) continue;
+          if (isOwnTextEntryRoot(aCur) || isSensitiveBodyNode(aCur) || isSensitiveInput(aCur) || hasSensitiveAncestor(aCur)) continue;
+          if (LANDMARK_STOP.test(aTag)) continue;
+          const maxH = isPointer ? 80 : 64;
+          const withinCompact = !ar || (ar.height <= maxH && (isPointer || ar.width <= 360));
+          // G3/C5: Check hop-0 direct text on compact elements or full-width pointer buttons (height <= 80),
+          // so 400x44 pointer "Delete account" blocks while 420x100 "Order 1042" cards pass.
+          if (ah === 0 && withinCompact && aCur.childNodes) {
+            let directParts = [];
+            for (let ci = 0; ci < aCur.childNodes.length; ci++) {
+              const cn = aCur.childNodes[ci];
+              if (cn && cn.nodeType === 3 && cn.nodeValue) directParts.push(cn.nodeValue);
+            }
+            if (directParts.length > 0) {
+              const rawDirect = directParts.join(' ');
+              const normDirect = collapseWs(rawDirect);
+              if (normDirect && normDirect.length <= 60 && (matchesSubmitGuard(normDirect) || matchesSubmitGuard(collapseWsKeepBom(rawDirect)))) {
+                return safeStringify({ ok: false, blocked: true, reason: 'SUBMIT_GUARD', label: safeSlice(normDirect, 80) });
+              }
+            }
+          }
+          const childCount = aCur.children ? aCur.children.length : 0;
+          if (withinCompact && (isPointer || childCount <= 3)) {
+            const hasNestedInteractive = !!(aCur.querySelector && aCur.querySelector('button, a[href], input, select, textarea, [role="button"]'));
+            if (!hasNestedInteractive) {
+              const compactTxt = extractLabelTextExcluding(aCur, null, false, false, true, false);
+              if (compactTxt && compactTxt.length <= 48) {
+                const compactBom = extractLabelTextExcluding(aCur, null, false, false, true, true);
+                if (matchesSubmitGuard(compactTxt) || matchesSubmitGuard(compactBom)) {
+                  return safeStringify({ ok: false, blocked: true, reason: 'SUBMIT_GUARD', label: safeSlice(compactTxt, 80) });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return safeStringify({ ok: true });
+  };
+
+  window.__sctl = { v: 7, build: WANTED_BUILD, safeStringify, snapshot, read, click, fill, select, pickOption, press, scroll, upload, runDomBatch, locateForOs, locatePairForOs, net, scrollInfo, obstacles, dismiss, dismissStatus, guardAtPoint };
   return 'ok';
 })();

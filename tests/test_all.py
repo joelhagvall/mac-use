@@ -7556,6 +7556,649 @@ PreB</div>
     return "v0.1.6 deep-hunt regressions ok (py-client/OS-CLIs/ctl-client-D02..D05/chrome-proto-C09..C11/runtime-B01..B07+S01..S08+C01..C08)"
 
 
+def test_v017_visual_healing_and_reliability():
+    """Verify v0.1.7 visual grounding (screenshot/click-xy/drag-xy/Vision OCR), self-healing (--heal/obstacles/dismiss), and daemon health."""
+    import http.server
+    import urllib.request
+    chrome_bin = CHROME_CTL_BIN
+    assert os.path.exists(chrome_bin), f"Missing {chrome_bin}"
+    chrome_app = _resolve_chrome_bin()
+    assert chrome_app, "Missing Chrome binary for headless CDP tests"
+
+    def run_cmd(cmd, timeout=15):
+        return run(cmd, timeout=timeout)[0]
+
+    # 1. CLI hygiene & argument validation for new commands (no live Safari mutation)
+    for bad_cmd in (
+        [AX_BIN, "ocr", "--scale", "0", "--image", "/tmp/nope.png"],
+        [AX_BIN, "ocr", "--scale", "1e-20", "--image", "/tmp/nope.png"],
+        [AX_BIN, "ocr", "--min-confidence", "2", "--image", "/tmp/nope.png"],
+        [AX_BIN, "ocr", "Finder", "--image", "/tmp/nope.png"],
+        [AX_BIN, "ocr", "--unknown-flag"],
+        [AX_BIN, "click-ocr", "--unknown-flag"],
+        [AX_BIN, "obstacles", "--unknown-flag"],
+        [AX_BIN, "dismiss", "Finder", "--prefer", "bogus"],
+        [SAFARI_BIN, "obstacles", "--unknown-flag"],
+        [SAFARI_BIN, "obstacles", "active", "extra_pos"],
+        [SAFARI_BIN, "dismiss", "--unknown-flag"],
+        [SAFARI_BIN, "dismiss", "active", "extra_pos"],
+    ):
+        r = run_cmd(bad_cmd, timeout=15)
+        assert r.returncode == 1, (bad_cmd, r.returncode, r.stdout, r.stderr)
+
+    # C14/G20/N12: Verify --help lists the new v0.1.7 commands & flags
+    h_ch = run_cmd([chrome_bin, "--help"], timeout=10).stdout
+    for tok in ("screenshot", "click-xy", "drag-xy", "obstacles", "dismiss", "--heal"):
+        assert tok in h_ch, (tok, h_ch)
+    h_saf = run_cmd([SAFARI_BIN, "--help"], timeout=10).stdout
+    for tok in ("obstacles", "dismiss", "--heal"):
+        assert tok in h_saf, (tok, h_saf)
+    h_ax = run_cmd([AX_BIN, "--help"], timeout=10).stdout
+    for tok in ("--no-activate", "--min-confidence", "obstacles", "dismiss", "click-ocr"):
+        assert tok in h_ax, (tok, h_ax)
+
+    # 2. Daemon status telemetry (rssKb, openFds, tabCacheSize, runtimeLoadedTabsSize)
+    r_doc = run_cmd([AX_BIN, "doctor"], timeout=15)
+    assert r_doc.returncode == 0, r_doc.stderr
+    r_ax_st = run_cmd([AX_BIN, "daemon", "status"], timeout=15)
+    assert r_ax_st.returncode == 0, r_ax_st.stderr
+    ax_st = json.loads(r_ax_st.stdout)
+    assert ax_st.get("running") is True and int(ax_st.get("rssKb", 0)) > 0 and int(ax_st.get("openFds", 0)) > 0, ax_st
+
+    if not os.environ.get("CI"):
+        r_st = run_cmd([SAFARI_BIN, "tabs"], timeout=15)
+        assert r_st.returncode == 0, r_st.stderr
+        r_saf_st = run_cmd([SAFARI_BIN, "daemon", "status"], timeout=15)
+        assert r_saf_st.returncode == 0, r_saf_st.stderr
+        saf_st = json.loads(r_saf_st.stdout)
+        assert saf_st.get("running") is True and int(saf_st.get("rssKb", 0)) > 0 and int(saf_st.get("openFds", 0)) > 0, saf_st
+        assert "tabCacheSize" in saf_st and "runtimeLoadedTabsSize" in saf_st, saf_st
+
+    # 3. Isolated headless Chrome CDP tests for visual primitives, obstacles/dismiss, --heal, and Vision OCR
+    v017_html = """<!doctype html>
+<html><head><meta charset="utf-8"><title>v0.1.7 Test Lab</title>
+<style>
+  .portal { width: 0; height: 0; overflow: visible; }
+  .banner { position: fixed; left: 0; right: 0; bottom: 0; padding: 16px; background: #111; color: #fff; z-index: 9000; }
+  canvas { display: block; border: 1px solid #333; margin: 8px 0; }
+  #xy-danger { width: 160px; height: 40px; }
+  #xy-swap { width: 160px; height: 40px; }
+  #xy-div-direct, #xy-div-span, #xy-confirm, #drag-confirm { width: 160px; height: 40px; display: block; }
+  #xy-svg-wrap { width: 44px; height: 44px; display: block; }
+  #xy-svg-72 { width: 72px; height: 72px; display: block; }
+  #xy-root-lblby { width: 44px; height: 44px; display: block; cursor: pointer; }
+  #xy-icon-ptr { width: 160px; height: 40px; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  #xy-icon-plain { width: 160px; height: 40px; display: flex; align-items: center; gap: 6px; }
+  #xy-deep-svg { width: 160px; height: 40px; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  #xy-wide-ptr { width: 400px; height: 44px; cursor: pointer; display: block; }
+  #xy-root-icon { width: 160px; height: 40px; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  #big-order-card, #root-big-card { width: 420px; height: 100px; cursor: pointer; border: 1px solid #ccc; }
+  #long-prose, #root-prose { width: 320px; height: 48px; }
+  #order-lane { width: 240px; height: 60px; padding-top: 24px; border: 1px solid #ccc; }
+  #pad-frame { display: block; padding: 24px; border: 4px solid #999; width: 200px; height: 80px; }
+  #scale-frame { display: block; border: 2px solid #999; width: 160px; height: 50px; transform: scale(1.5); transform-origin: top left; margin-bottom: 40px; }
+  #rot-frame { display: block; border: 2px solid #999; width: 160px; height: 50px; rotate: 180deg; margin-bottom: 12px; }
+  #xorig-frame { display: block; width: 180px; height: 50px; border: 1px solid #999; }
+  #tall-box { width: 140px; height: 1100px; background: #e2e8f0; }
+</style></head>
+<body>
+  <canvas id="cv" width="360" height="90"></canvas>
+  <canvas id="cv-line" width="460" height="70"></canvas>
+  <canvas id="cv-dup" width="460" height="70"></canvas>
+  <canvas id="sl" width="260" height="50"></canvas>
+  <button id="xy-danger" onclick="window.__t.xyDanger++">Delete Account</button>
+  <button id="xy-swap" onclick="swapToDanger(this)">Safe First</button>
+  <div id="xy-div-direct">Delete account</div>
+  <div id="xy-div-span"><span>Delete</span></div>
+  <div id="xy-svg-wrap" aria-label="Delete item"><svg width="40" height="40"><rect width="40" height="40" fill="#ef4444"/></svg></div>
+  <div id="xy-svg-72" aria-label="Delete item"><svg width="64" height="64"><rect width="64" height="64" fill="#ef4444"/></svg></div>
+  <div id="xy-icon-ptr"><svg width="24" height="24"><rect width="24" height="24" fill="#ef4444"/></svg><span>Delete account</span></div>
+  <div id="xy-icon-plain"><svg width="24" height="24"><rect width="24" height="24" fill="#ef4444"/></svg><span>Delete account</span></div>
+  <div id="xy-deep-svg"><span><svg width="24" height="24"><g><path d="M0 0h24v24H0z" fill="#ef4444"/></g></svg></span><span>Delete</span></div>
+  <div id="xy-wide-ptr">Delete account</div>
+  <span id="lbl-del-cap" hidden>Delete account</span>
+  <div id="fake-react-root" data-reactroot onclick="">
+    <div id="xy-root-icon"><svg width="24" height="24"><rect width="24" height="24" fill="#ef4444"/></svg><span>Delete item</span></div>
+    <div id="xy-root-lblby" aria-labelledby="lbl-del-cap"><svg width="40" height="40"><rect width="40" height="40" fill="#ef4444"/></svg></div>
+    <div id="root-big-card">Order 1042</div>
+    <p id="root-prose">Click anywhere in this paragraph in order to read the complete documentation guide.</p>
+  </div>
+  <div id="big-order-card">Order 1042</div>
+  <p id="long-prose">Click anywhere in this paragraph in order to read the complete documentation guide.</p>
+  <button id="xy-confirm" onclick="confirm('Proceed click?'); window.__t.xyConfirm++">Run Dialog</button>
+  <div id="drag-confirm">Drag Dialog</div>
+  <div id="order-lane"><span style="position:relative;top:22px">Order 1042</span></div>
+  <iframe id="pad-frame" src="/v017-pad"></iframe>
+  <iframe id="scale-frame" src="/v017-pad"></iframe>
+  <iframe id="rot-frame" src="/v017-pad"></iframe>
+  <iframe id="xorig-frame" sandbox="" srcdoc="<button>Hidden</button>"></iframe>
+  <div id="heal-box">
+    <button id="h-ok" onclick="window.__t.ok++">Apply Changes</button>
+    <button id="h-dup" onclick="window.__t.dup++">Archive Item</button>
+    <button id="h-del" onclick="window.__t.del++">Delete Account</button>
+    <button id="h-b1" onclick="window.__t.b1++; churnB2()">Trigger Step</button>
+    <button id="h-b2" onclick="window.__t.b2++">Finish Step</button>
+    <button id="row-1" onclick="window.__t.row1++">Edit</button>
+    <button id="row-2" onclick="window.__t.row2++">Edit</button>
+    <input id="reuse-id" type="text" aria-label="Reuse Field">
+    <input id="filled-city" type="text" aria-label="City" value="Oslo" onclick="window.__t.cityClicks++">
+    <button id="role-tab" role="tab" onclick="window.__t.roleTab++">Overview</button>
+  </div>
+  <div id="portal-host" class="portal"></div>
+  <div id="sh-modal"></div>
+  <iframe id="fr-sub" src="/v017-sub" width="200" height="80"></iframe>
+  <div id="tall-box">Tall box content</div>
+<script>
+window.__t = { ok: 0, dup: 0, del: 0, b1: 0, b2: 0, row1: 0, row2: 0, reuseHits: 0, cityClicks: 0, roleTab: 0, xyDanger: 0, xyDivDanger: 0, xyConfirm: 0, dragConfirm: 0, swapDanger: 0, padDanger: 0, linkHits: 0, confirmHits: 0, cvClick: 0, cvDbl: 0, cvRight: 0, slider: 10, obsDestr: 0, obsClosed: 0, stackOrder: [] };
+document.getElementById('xy-div-direct').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('xy-div-span').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('xy-svg-wrap').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('xy-svg-72').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('xy-root-lblby').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('xy-icon-ptr').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('xy-icon-plain').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('xy-deep-svg').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('xy-wide-ptr').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('xy-root-icon').addEventListener('click', () => { window.__t.xyDivDanger++; });
+document.getElementById('drag-confirm').addEventListener('mouseup', () => { confirm('Drop confirm?'); window.__t.dragConfirm++; });
+function swapToDanger(btn) {
+  btn.textContent = 'Delete Account';
+  btn.onclick = () => { window.__t.swapDanger++; };
+}
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 360, 90);
+ctx.fillStyle = '#111827'; ctx.fillRect(20, 20, 150, 50);
+ctx.fillStyle = '#fff'; ctx.font = 'bold 18px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+ctx.fillText('LAUNCH', 95, 45);
+cv.addEventListener('click', e => { const r = cv.getBoundingClientRect(); const x = e.clientX - r.left; if (x >= 20 && x <= 170) window.__t.cvClick++; });
+cv.addEventListener('dblclick', () => { window.__t.cvDbl++; });
+cv.addEventListener('contextmenu', e => { e.preventDefault(); window.__t.cvRight++; });
+
+// C3: Single horizontal line with multiple words so partial OCR match must use VNRecognizedText.boundingBox(for:)
+const cl = document.getElementById('cv-line');
+const lctx = cl.getContext('2d');
+lctx.fillStyle = '#fff'; lctx.fillRect(0, 0, 460, 70);
+lctx.fillStyle = '#0f172a'; lctx.font = 'bold 24px sans-serif'; lctx.textBaseline = 'middle';
+lctx.fillText('FILE   EDIT   VIEW', 30, 35);
+
+// C17/G25/N2: Duplicate words & substring-vs-whole-word on one line
+const cd = document.getElementById('cv-dup');
+const dctx = cd.getContext('2d');
+dctx.fillStyle = '#fff'; dctx.fillRect(0, 0, 460, 70);
+dctx.fillStyle = '#0f172a'; dctx.font = 'bold 22px sans-serif'; dctx.textBaseline = 'middle';
+dctx.fillText('APPLY   APPLY   REVIEW   VIEW', 12, 35);
+
+const sl = document.getElementById('sl');
+let sDrag = false;
+function updSl(e) { const r = sl.getBoundingClientRect(); window.__t.slider = Math.round(Math.max(0, Math.min(100, ((e.clientX - r.left) / r.width) * 100))); }
+sl.addEventListener('mousedown', e => { sDrag = true; updSl(e); });
+window.addEventListener('mousemove', e => { if (sDrag) updSl(e); });
+window.addEventListener('mouseup', () => { sDrag = false; });
+
+window.churnOk = () => {
+  const b = document.createElement('button');
+  b.id = 'h-ok-2'; b.textContent = 'Apply Changes'; b.onclick = () => window.__t.ok++;
+  document.getElementById('h-ok').replaceWith(b);
+};
+window.churnDup = () => {
+  document.getElementById('h-dup').remove();
+  for (let i = 0; i < 2; i++) {
+    const b = document.createElement('button'); b.textContent = 'Archive Item'; b.onclick = () => window.__t.dup++;
+    document.getElementById('heal-box').appendChild(b);
+  }
+};
+window.churnDel = () => {
+  const b = document.createElement('button');
+  b.id = 'h-del-2'; b.textContent = 'Delete Account'; b.onclick = () => window.__t.del++;
+  document.getElementById('h-del').replaceWith(b);
+};
+window.churnB2 = () => {
+  const b = document.createElement('button');
+  b.id = 'h-b2-2'; b.textContent = 'Finish Step'; b.onclick = () => window.__t.b2++;
+  document.getElementById('h-b2').replaceWith(b);
+};
+window.removeRow2AndSwapReuse = () => {
+  document.getElementById('row-2').remove();
+  const cb = document.createElement('input');
+  cb.id = 'reuse-id'; cb.type = 'checkbox'; cb.setAttribute('aria-label', 'Reuse Field');
+  cb.onclick = () => window.__t.reuseHits++;
+  document.getElementById('reuse-id').replaceWith(cb);
+  // G23/N3: Remount filled input with same id/label/value
+  const fc = document.createElement('input');
+  fc.id = 'filled-city'; fc.type = 'text'; fc.setAttribute('aria-label', 'City'); fc.value = 'Oslo';
+  fc.onclick = () => window.__t.cityClicks++;
+  document.getElementById('filled-city').replaceWith(fc);
+  // G11: Remount button changing role="tab" -> plain button
+  const rt = document.createElement('button');
+  rt.id = 'role-tab'; rt.textContent = 'Overview'; rt.onclick = () => window.__t.roleTab++;
+  document.getElementById('role-tab').replaceWith(rt);
+};
+window.clearObs = () => {
+  document.getElementById('portal-host').innerHTML = '';
+  document.querySelectorAll('dialog').forEach(d => { try { d.close(); } catch(e){} d.remove(); });
+  const sm = document.getElementById('sh-modal');
+  if (sm.shadowRoot) sm.shadowRoot.innerHTML = '';
+};
+window.spawnPortalBanner = () => {
+  const d = document.createElement('div'); d.className = 'banner'; d.setAttribute('aria-label', 'Cookie banner');
+  d.innerHTML = '<p>Cookies</p><button onclick="window.__t.obsClosed++; this.parentElement.remove()">Reject all</button>';
+  document.getElementById('portal-host').appendChild(d);
+};
+window.spawnAsyncBanner = () => {
+  const d = document.createElement('div'); d.className = 'banner'; d.setAttribute('aria-label', 'Async consent');
+  d.innerHTML = '<p>Async Banner</p><button onclick="const p=this.parentElement; setTimeout(()=>{ window.__t.obsClosed++; p.remove(); }, 45)">Dismiss</button>';
+  document.getElementById('portal-host').appendChild(d);
+};
+window.spawnAsyncStackedModals = () => {
+  const d1 = document.createElement('dialog');
+  d1.innerHTML = '<p>Lower</p><button onclick="this.closest(\\'dialog\\').close(); this.closest(\\'dialog\\').remove()">Close</button>';
+  const d2 = document.createElement('dialog');
+  d2.innerHTML = '<p>Upper</p><button onclick="const d=this.closest(\\'dialog\\'); setTimeout(()=>{ d.close(); d.remove(); }, 45)">Close</button>';
+  document.body.appendChild(d1); document.body.appendChild(d2);
+  d1.showModal(); d2.showModal();
+};
+window.spawnLinkAndConfirmDialog = () => {
+  const d = document.createElement('dialog');
+  d.innerHTML = '<p>Terms</p><a href="#privacy" onclick="event.preventDefault(); window.__t.linkHits++">Privacy policy</a><button onclick="window.__t.confirmHits++; this.closest(\\'dialog\\').close(); this.closest(\\'dialog\\').remove()">Confirm</button>';
+  document.body.appendChild(d); d.showModal();
+};
+window.spawnConfirmJsDialog = () => {
+  const d = document.createElement('div'); d.className = 'banner'; d.setAttribute('aria-label', 'Confirm banner');
+  d.innerHTML = '<p>Alert banner</p><button onclick="confirm(\\'Discard draft?\\'); this.parentElement.remove()">Close</button>';
+  document.getElementById('portal-host').appendChild(d);
+};
+window.spawnTrapAriaBanner = () => {
+  const d = document.createElement('div'); d.className = 'banner'; d.setAttribute('aria-label', 'Account modal');
+  d.innerHTML = '<p>Manage plan</p><button aria-label="Cancel subscription" onclick="window.__t.obsDestr++">Plan</button><button aria-label="Close account" onclick="window.__t.obsDestr++">Acct</button>';
+  document.getElementById('portal-host').appendChild(d);
+};
+window.spawnStickyTopAndVanishingBottom = () => {
+  const b1 = document.createElement('div'); b1.id = 'vanish-low'; b1.className = 'banner'; b1.setAttribute('aria-label', 'Lower banner');
+  b1.innerHTML = '<p>Low</p><button>Close</button>';
+  document.getElementById('portal-host').appendChild(b1);
+  const d2 = document.createElement('dialog');
+  d2.style.cssText = 'position:fixed;top:20px;left:20px;z-index:9500;';
+  d2.innerHTML = '<p>Sticky Top</p><button onclick="const lo=document.getElementById(\\'vanish-low\\'); if(lo) lo.remove();">Close</button>';
+  document.body.appendChild(d2);
+  d2.show();
+};
+window.spawnSelfDisarmingBanner = () => {
+  const b = document.createElement('div'); b.className = 'banner'; b.setAttribute('aria-label', 'Thanks banner');
+  b.innerHTML = '<p>Cookie notice</p><button onclick="this.parentElement.innerHTML=\\'<p>Thanks!</p>\\'">Dismiss</button>';
+  document.getElementById('portal-host').appendChild(b);
+};
+window.spawnConfirmOnCloseModal = () => {
+  const d1 = document.createElement('dialog');
+  d1.id = 'orig-modal';
+  d1.innerHTML = '<p>Unsaved draft</p><button onclick="const c=document.createElement(\\'dialog\\'); c.innerHTML=\\'<p>Discard?</p><button>Cancel</button>\\'; document.body.appendChild(c); c.showModal();">Close</button>';
+  document.body.appendChild(d1);
+  d1.showModal();
+};
+window.spawnConfirmOnCloseBanner = () => {
+  const b = document.createElement('div'); b.className = 'banner'; b.setAttribute('aria-label', 'Banner with confirm');
+  b.innerHTML = '<p>Banner draft</p><button onclick="const c=document.createElement(\\'dialog\\'); c.innerHTML=\\'<p>Confirm leave?</p><button>Cancel</button>\\'; document.body.appendChild(c); c.showModal();">Close</button>';
+  document.getElementById('portal-host').appendChild(b);
+};
+window.spawnStackedModals = () => {
+  const d1 = document.createElement('dialog');
+  d1.id = 'stk-a';
+  d1.innerHTML = '<p>Bottom modal</p><button onclick="window.__t.stackOrder.push(\\'A\\'); this.closest(\\'dialog\\').close(); this.closest(\\'dialog\\').remove()">Close</button>';
+  const d2 = document.createElement('dialog');
+  d2.id = 'stk-b';
+  d2.innerHTML = '<p>Top modal</p><button onclick="window.__t.stackOrder.push(\\'B\\'); this.closest(\\'dialog\\').close(); this.closest(\\'dialog\\').remove()">Close</button>';
+  document.body.appendChild(d1);
+  document.body.appendChild(d2);
+  d1.showModal();
+  d2.showModal();
+};
+window.spawnDestrDialog = () => {
+  const d = document.createElement('dialog');
+  d.innerHTML = '<p>Danger</p><button onclick="window.__t.obsDestr++; this.closest(\\'dialog\\').close(); this.closest(\\'dialog\\').remove()">Delete All</button>';
+  document.body.appendChild(d); d.showModal();
+};
+window.spawnEscDialog = () => {
+  const d = document.createElement('dialog'); d.innerHTML = '<p>Info only</p>';
+  d.addEventListener('close', () => { window.__t.obsClosed++; d.remove(); });
+  document.body.appendChild(d); d.showModal();
+};
+window.spawnShadowDlg = () => {
+  const host = document.getElementById('sh-modal');
+  const sr = host.shadowRoot || host.attachShadow({mode: 'open'});
+  sr.innerHTML = '<dialog id="sd"><p>Shadow</p><button id="sc">Close</button></dialog>';
+  const dlg = sr.getElementById('sd');
+  sr.getElementById('sc').onclick = () => { window.__t.obsClosed++; dlg.close(); sr.innerHTML = ''; };
+  dlg.showModal();
+};
+</script></body></html>"""
+    sub_html = "<!doctype html><html><body><dialog id='fd'><p>Frame</p><button id='fc' onclick='document.getElementById(\"fd\").close()'>Close Frame</button></dialog></body></html>"
+    pad_html = "<!doctype html><html><body style='margin:0'><button style='width:140px;height:40px' onclick='parent.window.__t.padDanger++'>Delete Record</button></body></html>"
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/v017-sub" or self.path == "/bg-other":
+                body = sub_html.encode()
+            elif self.path == "/v017-pad":
+                body = pad_html.encode()
+            else:
+                body = v017_html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    hport = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cport = free_port()
+    with _temp_chrome_dir("macuse-v017-") as td:
+        ch = subprocess.Popen(
+            [
+                chrome_app,
+                f"--remote-debugging-port={cport}",
+                f"--user-data-dir={os.path.join(td, 'prof')}",
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ready = False
+            dl_cdp = time.monotonic() + 15.0
+            while time.monotonic() < dl_cdp:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cport}/json/version", timeout=0.5) as resp:
+                        if resp.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.05)
+            assert ready, "headless Chrome CDP did not start"
+
+            def cc(*args):
+                return run([chrome_bin, "--port", str(cport), *args], timeout=20)[0]
+
+            assert cc("open", f"http://127.0.0.1:{hport}/v017", "--wait").returncode == 0
+
+            # Screenshot (viewport, --full-page, --selector, invalid CSS, >viewport tall selector) + top-level dpr (C12/C13/N1/G17)
+            import struct
+            vp_png = os.path.join(td, "vp.png")
+            r_vp = cc("screenshot", "/v017", vp_png)
+            vp_obj = json.loads(r_vp.stdout)
+            assert r_vp.returncode == 0 and vp_obj.get("ok") and vp_obj.get("dpr", 0) >= 1, vp_obj
+
+            tall_png = os.path.join(td, "tall_sel.png")
+            r_tall = cc("screenshot", "/v017", tall_png, "--selector", "#tall-box")
+            tall_obj = json.loads(r_tall.stdout)
+            assert r_tall.returncode == 0 and tall_obj.get("ok") and tall_obj.get("dpr", 0) >= 1, tall_obj
+            with open(tall_png, "rb") as f:
+                hdr = f.read(24)
+            assert hdr[:8] == b"\x89PNG\r\n\x1a\n"
+            _, tall_h = struct.unpack(">II", hdr[16:24])
+            assert tall_h >= 1000, f"captureBeyondViewport failed on tall selector: height={tall_h}"
+
+            # Invalid CSS selector must return exit 3 cleanly without breaking subsequent commands (N10)
+            assert cc("screenshot", "/v017", os.path.join(td, "bad.png"), "--selector", "[[").returncode == 3
+
+            cv_png = os.path.join(td, "cv.png")
+            r_sc = cc("screenshot", "/v017", cv_png, "--selector", "#cv")
+            assert r_sc.returncode == 0, (r_sc.stdout, r_sc.stderr)
+            sc_obj = json.loads(r_sc.stdout)
+            assert sc_obj.get("ok") and sc_obj.get("dpr", 0) >= 1 and os.path.getsize(cv_png) > 200, sc_obj
+            dpr = sc_obj["dpr"]
+
+            # G13: Relative --image paths resolved against two distinct client cwds on the SAME warm daemon
+            d_a = os.path.join(td, "cwd_a")
+            d_b = os.path.join(td, "cwd_b")
+            os.makedirs(d_a); os.makedirs(d_b)
+            shutil.copyfile(cv_png, os.path.join(d_a, "rel.png"))
+            r_ocr_a = run([AX_BIN, "ocr", "--image", "rel.png", "--scale", str(dpr), "--query", "LAUNCH"], cwd=d_a, timeout=60)[0]
+            assert r_ocr_a.returncode == 0 and json.loads(r_ocr_a.stdout).get("count") == 1, (r_ocr_a.stdout, r_ocr_a.stderr)
+            r_ocr_b = run([AX_BIN, "ocr", "--image", "rel.png", "--scale", str(dpr), "--query", "LAUNCH"], cwd=d_b, timeout=15)[0]
+            assert r_ocr_b.returncode == 1, "Relative image missing in cwd_b must fail instead of reading daemon cwd"
+
+            # C3: Partial Vision OCR match on multi-word line refines bounding box per substring
+            line_png = os.path.join(td, "line.png")
+            r_lsc = cc("screenshot", "/v017", line_png, "--selector", "#cv-line")
+            assert r_lsc.returncode == 0, r_lsc.stderr
+            ldpr = json.loads(r_lsc.stdout)["dpr"]
+            r_f = run_cmd([AX_BIN, "ocr", "--image", line_png, "--scale", str(ldpr), "--query", "FILE"], timeout=35)
+            r_v = run_cmd([AX_BIN, "ocr", "--image", line_png, "--scale", str(ldpr), "--query", "VIEW"], timeout=35)
+            assert r_f.returncode == 0 and r_v.returncode == 0, (r_f.stderr, r_v.stderr)
+            cx_file = json.loads(r_f.stdout)["matches"][0]["cx"]
+            cx_view = json.loads(r_v.stdout)["matches"][0]["cx"]
+            assert cx_view - cx_file > 80.0, f"Partial OCR substring box not refined: FILE cx={cx_file}, VIEW cx={cx_view}"
+
+            # C17/G25/N2: Duplicate tokens on one OCR line emit multiple hits; whole-word VIEW beats REVIEW substring
+            dup_png = os.path.join(td, "dup.png")
+            r_dsc = cc("screenshot", "/v017", dup_png, "--selector", "#cv-dup")
+            assert r_dsc.returncode == 0, r_dsc.stderr
+            ddpr = json.loads(r_dsc.stdout)["dpr"]
+            r_da = run_cmd([AX_BIN, "ocr", "--image", dup_png, "--scale", str(ddpr), "--query", "APPLY"], timeout=35)
+            r_dv = run_cmd([AX_BIN, "ocr", "--image", dup_png, "--scale", str(ddpr), "--query", "VIEW"], timeout=35)
+            da_obj = json.loads(r_da.stdout)
+            dv_obj = json.loads(r_dv.stdout)
+            assert da_obj["count"] == 2, da_obj
+            assert dv_obj["count"] == 1 and dv_obj["matches"][0]["text"].upper() == "VIEW", dv_obj
+
+            ocr_obj = json.loads(r_ocr_a.stdout)
+            hit = ocr_obj["matches"][0]
+            assert cc("click-xy", "/v017", str(hit["cx"]), str(hit["cy"]), "--selector", "#cv").returncode == 0
+            assert cc("click-xy", "/v017", str(hit["cx"]), str(hit["cy"]), "--selector", "#cv", "--double").returncode == 0
+            assert cc("click-xy", "/v017", str(hit["cx"]), str(hit["cy"]), "--selector", "#cv", "--right").returncode == 0
+            assert cc("click-xy", "/v017", "999", "999", "--selector", "#cv").returncode != 0
+            assert cc("drag-xy", "/v017", "20", "25", "220", "25", "--selector", "#sl", "--steps", "8").returncode == 0
+
+            # C1/G1/N10 + C19/G22/C23: click-xy/drag-xy SUBMIT_GUARD, double-click swap, empty container, cross-origin & padded iframe
+            p_xyd_blk = cc("click-xy", "/v017", "50", "20", "--selector", "#xy-danger")
+            assert p_xyd_blk.returncode == 3 and "SUBMIT_GUARD" in (p_xyd_blk.stdout + p_xyd_blk.stderr), (p_xyd_blk.returncode, p_xyd_blk.stdout)
+            p_drg_blk = cc("drag-xy", "/v017", "10", "20", "80", "20", "--selector", "#xy-danger", "--steps", "3")
+            assert p_drg_blk.returncode == 3 and "SUBMIT_GUARD" in (p_drg_blk.stdout + p_drg_blk.stderr), (p_drg_blk.returncode, p_drg_blk.stdout)
+            assert int(cc("eval", "/v017", "window.__t.xyDanger").stdout.strip()) == 0
+            p_xyd_ok = cc("click-xy", "/v017", "50", "20", "--selector", "#xy-danger", "--allow-submit")
+            assert p_xyd_ok.returncode == 0 and int(cc("eval", "/v017", "window.__t.xyDanger").stdout.strip()) == 1
+            # G1/C27: Double-click where 1st click swaps button to "Delete Account" MUST block 2nd click and report clicksDelivered: 1!
+            p_swp = cc("click-xy", "/v017", "50", "20", "--selector", "#xy-swap", "--double")
+            assert p_swp.returncode == 3 and "SUBMIT_GUARD" in (p_swp.stdout + p_swp.stderr), (p_swp.returncode, p_swp.stdout)
+            assert json.loads(p_swp.stdout).get("clicksDelivered") == 1, p_swp.stdout
+            assert int(cc("eval", "/v017", "window.__t.swapDanger").stdout.strip()) == 0
+            # C25/G1/C30: Non-activatable addEventListener <div> (direct text, nested span text, padding outside span, SVG inside aria-label parent) MUST block!
+            p_div1 = cc("click-xy", "/v017", "20", "10", "--selector", "#xy-div-direct")
+            assert p_div1.returncode == 3 and "SUBMIT_GUARD" in (p_div1.stdout + p_div1.stderr), (p_div1.returncode, p_div1.stdout)
+            p_div2 = cc("click-xy", "/v017", "12", "10", "--selector", "#xy-div-span")
+            assert p_div2.returncode == 3 and "SUBMIT_GUARD" in (p_div2.stdout + p_div2.stderr), (p_div2.returncode, p_div2.stdout)
+            p_div3 = cc("click-xy", "/v017", "120", "20", "--selector", "#xy-div-span")
+            assert p_div3.returncode == 3 and "SUBMIT_GUARD" in (p_div3.stdout + p_div3.stderr), (p_div3.returncode, p_div3.stdout)
+            p_svg = cc("click-xy", "/v017", "20", "20", "--selector", "#xy-svg-wrap")
+            assert p_svg.returncode == 3 and "SUBMIT_GUARD" in (p_svg.stdout + p_svg.stderr), (p_svg.returncode, p_svg.stdout)
+            p_svg72 = cc("click-xy", "/v017", "32", "32", "--selector", "#xy-svg-72")
+            assert p_svg72.returncode == 3 and "SUBMIT_GUARD" in (p_svg72.stdout + p_svg72.stderr), (p_svg72.returncode, p_svg72.stdout)
+            # C35/G1/C1/C2/G7/N-R5-1: Clicking icons inside addEventListener buttons (4-hop, full-width, React root, aria-labelledby) MUST block!
+            p_iptr = cc("click-xy", "/v017", "12", "20", "--selector", "#xy-icon-ptr")
+            assert p_iptr.returncode == 3 and "SUBMIT_GUARD" in (p_iptr.stdout + p_iptr.stderr), (p_iptr.returncode, p_iptr.stdout)
+            p_ipln = cc("click-xy", "/v017", "12", "20", "--selector", "#xy-icon-plain")
+            assert p_ipln.returncode == 3 and "SUBMIT_GUARD" in (p_ipln.stdout + p_ipln.stderr), (p_ipln.returncode, p_ipln.stdout)
+            p_deep = cc("click-xy", "/v017", "12", "20", "--selector", "#xy-deep-svg")
+            assert p_deep.returncode == 3 and "SUBMIT_GUARD" in (p_deep.stdout + p_deep.stderr), (p_deep.returncode, p_deep.stdout)
+            p_wide = cc("click-xy", "/v017", "40", "20", "--selector", "#xy-wide-ptr")
+            assert p_wide.returncode == 3 and "SUBMIT_GUARD" in (p_wide.stdout + p_wide.stderr), (p_wide.returncode, p_wide.stdout)
+            p_rroot = cc("click-xy", "/v017", "12", "20", "--selector", "#xy-root-icon")
+            assert p_rroot.returncode == 3 and "SUBMIT_GUARD" in (p_rroot.stdout + p_rroot.stderr), (p_rroot.returncode, p_rroot.stdout)
+            p_rlbl = cc("click-xy", "/v017", "20", "20", "--selector", "#xy-root-lblby")
+            assert p_rlbl.returncode == 3 and "SUBMIT_GUARD" in (p_rlbl.stdout + p_rlbl.stderr), (p_rlbl.returncode, p_rlbl.stdout)
+            assert int(cc("eval", "/v017", "window.__t.xyDivDanger").stdout.strip()) == 0
+            # C31/G3: Long prose ("in order to") and large 420x100 pointer cards ("Order 1042") pass both outside and under [data-reactroot]!
+            assert cc("click-xy", "/v017", "40", "15", "--selector", "#long-prose").returncode == 0
+            assert cc("click-xy", "/v017", "40", "20", "--selector", "#big-order-card").returncode == 0
+            assert cc("click-xy", "/v017", "40", "20", "--selector", "#root-big-card").returncode == 0
+            assert cc("click-xy", "/v017", "40", "15", "--selector", "#root-prose").returncode == 0
+            # N-R4-1: Empty/whitespace click-ocr query rejected with exit 1
+            assert run_cmd([AX_BIN, "click-ocr", "Safari", "   "]).returncode == 1
+            # C20/G27/N1: One-shot CLI click-xy and drag-xy report dialogDismissed when handler opens confirm()!
+            p_xyc = cc("click-xy", "/v017", "40", "15", "--selector", "#xy-confirm")
+            assert p_xyc.returncode == 0 and json.loads(p_xyc.stdout).get("dialogDismissed", {}).get("count", 0) >= 1, p_xyc.stdout
+            p_drgc = cc("drag-xy", "/v017", "10", "15", "80", "15", "--selector", "#drag-confirm", "--steps", "3")
+            assert p_drgc.returncode == 0 and json.loads(p_drgc.stdout).get("dialogDismissed", {}).get("count", 0) >= 1, p_drgc.stdout
+            # C19: Clicking empty space in non-activatable container holding "Order 1042" must NOT false-block!
+            assert cc("click-xy", "/v017", "10", "8", "--selector", "#order-lane").returncode == 0
+            # G22: Cross-origin sandboxed iframe fails closed without --allow-submit!
+            p_xo = cc("click-xy", "/v017", "40", "20", "--selector", "#xorig-frame")
+            assert p_xo.returncode == 3 and "CROSS_ORIGIN_FRAME" in (p_xo.stdout + p_xo.stderr), (p_xo.returncode, p_xo.stdout)
+            # C23/N7: Padded same-origin iframe (border 4 + padding 24 = 28px offset) guards inner Delete button!
+            p_pf = cc("click-xy", "/v017", "60", "40", "--selector", "#pad-frame")
+            assert p_pf.returncode == 3 and "SUBMIT_GUARD" in (p_pf.stdout + p_pf.stderr), (p_pf.returncode, p_pf.stdout)
+            # G30/C34: CSS-scaled (1.5x) iframe guards inner Delete button; CSS-rotated (180deg) iframe fails closed!
+            p_sf = cc("click-xy", "/v017", "160", "30", "--selector", "#scale-frame")
+            assert p_sf.returncode == 3 and "SUBMIT_GUARD" in (p_sf.stdout + p_sf.stderr), (p_sf.returncode, p_sf.stdout)
+            p_rf = cc("click-xy", "/v017", "40", "20", "--selector", "#rot-frame")
+            assert p_rf.returncode == 3 and "IFRAME_TRANSFORM_UNRESOLVED" in (p_rf.stdout + p_rf.stderr), (p_rf.returncode, p_rf.stdout)
+            assert int(cc("eval", "/v017", "window.__t.padDanger").stdout.strip()) == 0
+
+            # C22: Background-tab click-xy completes quickly (no 5s hidden-compositor stall)
+            assert cc("open", f"http://127.0.0.1:{hport}/bg-other", "--wait").returncode == 0
+            t_bg0 = time.monotonic()
+            p_bg = cc("click-xy", "/v017", str(hit["cx"]), str(hit["cy"]), "--selector", "#cv")
+            assert p_bg.returncode == 0, (p_bg.returncode, p_bg.stdout, p_bg.stderr)
+            bg_ms = (time.monotonic() - t_bg0) * 1000.0
+            assert bg_ms < 1500.0, f"Background-tab click-xy stalled: {bg_ms:.1f}ms"
+
+            # --heal self-recovery, AMBIGUOUS_HEAL, wrong-row refusal (C7), type mismatch (G11), filled input (G23/N3), role swap (G11), SUBMIT_GUARD, batch heal
+            snap_txt = cc("snapshot", "/v017", "--interactive", "--compact").stdout
+            def _ref(label):
+                for ln in snap_txt.splitlines():
+                    if label in ln and ln.startswith("@e"):
+                        return ln.split()[0]
+                raise AssertionError(f"missing {label!r} in {snap_txt}")
+
+            r_ok_ref = _ref("Apply Changes")
+            r_dup_ref = _ref("Archive Item")
+            r_del_ref = _ref("Delete Account")
+            r_b1_ref = _ref("Trigger Step")
+            r_b2_ref = _ref("Finish Step")
+            r_row2_ref = _ref("#row-2")
+            r_reuse_ref = _ref("#reuse-id")
+            r_city_ref = _ref("#filled-city")
+            r_rtab_ref = _ref("#role-tab")
+
+            assert cc("eval", "/v017", "churnOk(); churnDup(); churnDel(); removeRow2AndSwapReuse(); 'ok'").returncode == 0
+            p_heal = cc("click", "/v017", r_ok_ref, "--heal")
+            assert p_heal.returncode == 0 and json.loads(p_heal.stdout).get("healed") is True, p_heal.stdout
+            p_amb = cc("click", "/v017", r_dup_ref, "--heal")
+            assert p_amb.returncode != 0 and "AMBIGUOUS_HEAL" in (p_amb.stdout + p_amb.stderr), p_amb.stdout
+            # C7: Deleting row 2 must NOT heal row 2's ref onto row 1's identical "Edit" button!
+            p_row = cc("click", "/v017", r_row2_ref, "--heal")
+            assert p_row.returncode != 0, (p_row.returncode, p_row.stdout)
+            # G11: Reused #reuse-id changed from input[type=text] to input[type=checkbox] must NOT heal!
+            p_type = cc("click", "/v017", r_reuse_ref, "--heal")
+            assert p_type.returncode != 0, (p_type.returncode, p_type.stdout)
+            # G23/N3: Remounted filled input (#filled-city val="Oslo") MUST heal cleanly via label parity!
+            p_city = cc("click", "/v017", r_city_ref, "--heal")
+            assert p_city.returncode == 0 and json.loads(p_city.stdout).get("healed") is True, p_city.stdout
+            # G11: Role change (button role="tab" -> plain button) must NOT heal via exactTagHits!
+            p_rtab = cc("click", "/v017", r_rtab_ref, "--heal")
+            assert p_rtab.returncode != 0, (p_rtab.returncode, p_rtab.stdout)
+            p_grd = cc("click", "/v017", r_del_ref, "--heal")
+            assert p_grd.returncode == 3 and "SUBMIT_GUARD" in (p_grd.stdout + p_grd.stderr), (p_grd.returncode, p_grd.stdout)
+            p_bat = cc("batch", "/v017", json.dumps([{"op": "click", "ref": r_b1_ref}, {"op": "click", "ref": r_b2_ref, "heal": True}]))
+            assert p_bat.returncode == 0 and json.loads(p_bat.stdout).get("ok") is True, p_bat.stdout
+
+            # obstacles + dismiss: portal banner, async fadeout polling (C9), stacked async modal (C21/G24),
+            # confirm() JS dialog (C20/N5), link-exclusion in --allow-submit (C18), trap aria-label refusal (C8/N2),
+            # stacked modals top-most first (G10/N3), destructive SUBMIT_GUARD + --allow-submit (N6), Escape fallback, Shadow modal
+            assert cc("eval", "/v017", "clearObs(); spawnPortalBanner(); 'ok'").returncode == 0
+            assert json.loads(cc("obstacles", "/v017").stdout)["count"] >= 1
+            assert json.loads(cc("dismiss", "/v017").stdout).get("dismissed") is True
+
+            assert cc("eval", "/v017", "clearObs(); spawnAsyncBanner(); 'ok'").returncode == 0
+            p_async = json.loads(cc("dismiss", "/v017").stdout)
+            assert p_async.get("dismissed") is True and p_async.get("remainingObstacles") == 0, p_async
+
+            # C21/G24: Stacked async modal closing top-most returns dismissed:true even though remainingObstacles stays 1!
+            assert cc("eval", "/v017", "clearObs(); spawnAsyncStackedModals(); 'ok'").returncode == 0
+            p_as1 = json.loads(cc("dismiss", "/v017").stdout)
+            assert p_as1.get("dismissed") is True and p_as1.get("remainingObstacles") == 1, p_as1
+            p_as2 = json.loads(cc("dismiss", "/v017").stdout)
+            assert p_as2.get("dismissed") is True and p_as2.get("remainingObstacles") == 0, p_as2
+
+            # C18: dismiss --allow-submit skips plain <a href> link and presses Confirm <button>
+            assert cc("eval", "/v017", "clearObs(); spawnLinkAndConfirmDialog(); 'ok'").returncode == 0
+            p_lc = json.loads(cc("dismiss", "/v017", "--allow-submit").stdout)
+            assert p_lc.get("dismissed") is True and p_lc.get("button") == "Confirm", p_lc
+
+            # C20/N5: dismiss button calling window.confirm() auto-dismisses JS dialog without hanging
+            assert cc("eval", "/v017", "clearObs(); spawnConfirmJsDialog(); 'ok'").returncode == 0
+            p_cj = json.loads(cc("dismiss", "/v017").stdout)
+            assert p_cj.get("dismissed") is True and p_cj.get("dialogDismissed", {}).get("count", 0) >= 1, p_cj
+
+            # G24: Non-modal dialog (2 active obstacles): clicking top removes DIFFERENT lower obstacle -> initial=2, remaining=1, dismissed MUST be False!
+            assert cc("eval", "/v017", "clearObs(); spawnStickyTopAndVanishingBottom(); 'ok'").returncode == 0
+            p_stk = json.loads(cc("dismiss", "/v017").stdout)
+            assert p_stk.get("ok") is True and p_stk.get("initialObstacles") == 2 and p_stk.get("remainingObstacles") == 1 and p_stk.get("dismissed") is False, p_stk
+
+            # C32: Self-disarming banner (stays connected & visible with "Thanks!" and no buttons) -> dismissed: True immediately!
+            assert cc("eval", "/v017", "clearObs(); spawnSelfDisarmingBanner(); 'ok'").returncode == 0
+            p_sd = json.loads(cc("dismiss", "/v017").stdout)
+            assert p_sd.get("ok") is True and p_sd.get("dismissed") is True and p_sd.get("remainingObstacles") == 0, p_sd
+
+            # C36/G24/G4: Close button opening a confirmation showModal() on top of a dialog OR a banner -> dismissed MUST be False!
+            assert cc("eval", "/v017", "clearObs(); spawnConfirmOnCloseModal(); 'ok'").returncode == 0
+            p_cc = json.loads(cc("dismiss", "/v017").stdout)
+            assert p_cc.get("ok") is True and p_cc.get("dismissed") is False and p_cc.get("remainingObstacles") == 1, p_cc
+            assert cc("eval", "/v017", "clearObs(); spawnConfirmOnCloseBanner(); 'ok'").returncode == 0
+            p_ccb = json.loads(cc("dismiss", "/v017").stdout)
+            assert p_ccb.get("ok") is True and p_ccb.get("dismissed") is False and p_ccb.get("remainingObstacles") == 1, p_ccb
+
+            assert cc("eval", "/v017", "clearObs(); spawnTrapAriaBanner(); 'ok'").returncode == 0
+            p_trap = cc("dismiss", "/v017")
+            assert p_trap.returncode != 0 and "SUBMIT_GUARD" in (p_trap.stdout + p_trap.stderr), (p_trap.returncode, p_trap.stdout)
+
+            assert cc("eval", "/v017", "clearObs(); spawnStackedModals(); 'ok'").returncode == 0
+            assert json.loads(cc("dismiss", "/v017").stdout).get("dismissed") is True
+            assert json.loads(cc("dismiss", "/v017").stdout).get("dismissed") is True
+
+            assert cc("eval", "/v017", "clearObs(); spawnDestrDialog(); 'ok'").returncode == 0
+            p_dd = cc("dismiss", "/v017")
+            assert p_dd.returncode != 0 and "SUBMIT_GUARD" in (p_dd.stdout + p_dd.stderr), (p_dd.returncode, p_dd.stdout)
+            p_dd_ok = cc("dismiss", "/v017", "--allow-submit")
+            assert p_dd_ok.returncode == 0 and json.loads(p_dd_ok.stdout).get("dismissed") is True, p_dd_ok.stdout
+
+            assert cc("eval", "/v017", "clearObs(); spawnEscDialog(); 'ok'").returncode == 0
+            assert json.loads(cc("dismiss", "/v017").stdout).get("method") == "escape"
+
+            assert cc("eval", "/v017", "clearObs(); spawnShadowDlg(); 'ok'").returncode == 0
+            assert json.loads(cc("dismiss", "/v017").stdout).get("dismissed") is True
+
+            # Verify foundDeepModal re-walk preserves store.byMeta (regression from blind-100 T49)
+            assert cc("eval", "/v017", "document.getElementById('fr-sub').contentDocument.getElementById('fd').showModal(); 'ok'").returncode == 0
+            p_fm = cc("snapshot", "/v017", "--interactive", "--compact")
+            assert p_fm.returncode == 0 and "Close Frame" in p_fm.stdout, (p_fm.returncode, p_fm.stdout, p_fm.stderr)
+
+            st = json.loads(cc("eval", "/v017", "JSON.stringify(window.__t)").stdout)
+            assert st["ok"] == 1 and st["dup"] == 0 and st["del"] == 0 and st["b1"] == 1 and st["b2"] == 1, st
+            assert st["row1"] == 0 and st["row2"] == 0 and st["reuseHits"] == 0 and st["cityClicks"] == 1 and st["roleTab"] == 0, st
+            assert st["linkHits"] == 0 and st["confirmHits"] == 1, st
+            assert st["cvClick"] >= 2 and st["cvDbl"] == 1 and st["cvRight"] == 1 and st["slider"] >= 70, st
+            assert st["obsDestr"] == 1 and st["obsClosed"] == 4 and st["stackOrder"] == ["B", "A"], st
+        finally:
+            ch.terminate()
+            try:
+                ch.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ch.kill()
+            srv.shutdown()
+            srv.server_close()
+
+    return "v0.1.7 visual grounding + self-healing + daemon telemetry ok"
+
+
 if __name__ == "__main__":
     print(f"Testing AX_BIN={AX_BIN}")
     print(f"Testing SAFARI_BIN={SAFARI_BIN}")
@@ -7596,6 +8239,7 @@ if __name__ == "__main__":
     test("v0.1.1 adversarial regressions (URL/surrogates/guard/redaction/alert/client/Prototype)", test_v011_adversarial_regressions, ci=True)
     test("messy real-world sites + tabs --compact tokens (inert/dialog/ARIA/Shadow+iframe/press/ce)", test_messy_realworld_sites_and_compact_tokens, ci=True)
     test("v0.1.6 deep-hunt regressions (B01-B07/S01-S08/C01-C13/D01-D05/F7-F8/N-F1..N-F11)", test_v016_deep_hunt_regressions, ci=True)
+    test("v0.1.7 visual grounding, self-healing & daemon telemetry", test_v017_visual_healing_and_reliability, ci=True)
     test("harness-retro regressions (flags/fill-css/js/wait/TSV-parity/H1-py)", test_harness_retro_regressions)
 
     test("native CLIs + custom SHARE_DIR isolated install", test_standalone_native_clis_and_custom_install)

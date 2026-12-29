@@ -1,0 +1,766 @@
+{
+  "ok": true,
+  "timestamp": "2026-12-29T00:49:43.689753+00:00",
+  "machine": "arm64",
+  "macos": "27.3.1",
+  "passed": 100,
+  "total": 100,
+  "pass_rate_pct": 100.0,
+  "total_ms": 14831.2,
+  "median_task_ms": 14.81,
+  "by_category": {
+    "saas_forms": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 142.9
+    },
+    "self_healing_web": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 27.7
+    },
+    "web_obstacles": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 24.4
+    },
+    "visual_canvas_webgl": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 1483.4
+    },
+    "shadow_frames_editors": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 51.4
+    },
+    "parallel_net_spa": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 171.8
+    },
+    "native_macos_ax": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 1121.4
+    },
+    "native_obstacles": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 7428.6
+    },
+    "weak_ax_vision_ocr": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 2483.1
+    },
+    "cross_domain_security": {
+      "passed": 10,
+      "total": 10,
+      "total_ms": 1417.2
+    }
+  },
+  "failures": [],
+  "tasks": [
+    {
+      "id": "T01",
+      "category": "saas_forms",
+      "name": "Multi-step onboarding wizard",
+      "passed": true,
+      "ms": 15.83
+    },
+    {
+      "id": "T02",
+      "category": "saas_forms",
+      "name": "Conditional email validation recovery",
+      "passed": true,
+      "ms": 15.55
+    },
+    {
+      "id": "T03",
+      "category": "saas_forms",
+      "name": "Custom ARIA combobox selection",
+      "passed": true,
+      "ms": 1.79
+    },
+    {
+      "id": "T04",
+      "category": "saas_forms",
+      "name": "Switch, checkbox & radio synchronization",
+      "passed": true,
+      "ms": 2.17
+    },
+    {
+      "id": "T05",
+      "category": "saas_forms",
+      "name": "Async live search autocomplete",
+      "passed": true,
+      "ms": 59.42
+    },
+    {
+      "id": "T06",
+      "category": "saas_forms",
+      "name": "150-row filterable invoice table & drawer",
+      "passed": true,
+      "ms": 3.23
+    },
+    {
+      "id": "T07",
+      "category": "saas_forms",
+      "name": "Controlled input native setter event dispatch",
+      "passed": true,
+      "ms": 0.93
+    },
+    {
+      "id": "T08",
+      "category": "saas_forms",
+      "name": "Stepper & live calculation state",
+      "passed": true,
+      "ms": 1.86
+    },
+    {
+      "id": "T09",
+      "category": "saas_forms",
+      "name": "Lazy accordion expansion + wait",
+      "passed": true,
+      "ms": 39.72
+    },
+    {
+      "id": "T10",
+      "category": "saas_forms",
+      "name": "Keyboard Enter submit on filter input",
+      "passed": true,
+      "ms": 2.43
+    },
+    {
+      "id": "T11",
+      "category": "self_healing_web",
+      "name": "Heal remounted button with rotated ID/class",
+      "passed": true,
+      "ms": 11.67
+    },
+    {
+      "id": "T12",
+      "category": "self_healing_web",
+      "name": "Heal button moved across DOM subtrees",
+      "passed": true,
+      "ms": 1.25
+    },
+    {
+      "id": "T13",
+      "category": "self_healing_web",
+      "name": "Heal reordered list item button",
+      "passed": true,
+      "ms": 2.39
+    },
+    {
+      "id": "T14",
+      "category": "self_healing_web",
+      "name": "Heal button wrapped in new container hierarchy",
+      "passed": true,
+      "ms": 1.62
+    },
+    {
+      "id": "T15",
+      "category": "self_healing_web",
+      "name": "Refuse ambiguous heal when duplicates appear",
+      "passed": true,
+      "ms": 1.14
+    },
+    {
+      "id": "T16",
+      "category": "self_healing_web",
+      "name": "Fail cleanly with STALE_REF when target disappears",
+      "passed": true,
+      "ms": 0.81
+    },
+    {
+      "id": "T17",
+      "category": "self_healing_web",
+      "name": "Preserve SUBMIT_GUARD after healing destructive ref",
+      "passed": true,
+      "ms": 1.14
+    },
+    {
+      "id": "T18",
+      "category": "self_healing_web",
+      "name": "Batch step self-heals after prior step mutates DOM",
+      "passed": true,
+      "ms": 1.33
+    },
+    {
+      "id": "T19",
+      "category": "self_healing_web",
+      "name": "Heal anchor link with rotating query param",
+      "passed": true,
+      "ms": 5.17
+    },
+    {
+      "id": "T20",
+      "category": "self_healing_web",
+      "name": "Strict STALE_REF rejection without --heal flag",
+      "passed": true,
+      "ms": 1.3
+    },
+    {
+      "id": "T21",
+      "category": "web_obstacles",
+      "name": "Dismiss fixed cookie banner in 0x0 portal & resume",
+      "passed": true,
+      "ms": 14.07
+    },
+    {
+      "id": "T22",
+      "category": "web_obstacles",
+      "name": "Dismiss newsletter promo dialog safely",
+      "passed": true,
+      "ms": 1.72
+    },
+    {
+      "id": "T23",
+      "category": "web_obstacles",
+      "name": "Dismiss native <dialog:modal> without triggering Buy",
+      "passed": true,
+      "ms": 1.25
+    },
+    {
+      "id": "T24",
+      "category": "web_obstacles",
+      "name": "Dismiss ARIA alertdialog via Cancel over Delete",
+      "passed": true,
+      "ms": 0.92
+    },
+    {
+      "id": "T25",
+      "category": "web_obstacles",
+      "name": "Block dismissing destructive-only modal (SUBMIT_GUARD)",
+      "passed": true,
+      "ms": 1.02
+    },
+    {
+      "id": "T26",
+      "category": "web_obstacles",
+      "name": "Peel stacked modal + cookie banner in two dismisses",
+      "passed": true,
+      "ms": 1.44
+    },
+    {
+      "id": "T27",
+      "category": "web_obstacles",
+      "name": "Safe Escape fallback on buttonless notice <dialog>",
+      "passed": true,
+      "ms": 1.41
+    },
+    {
+      "id": "T28",
+      "category": "web_obstacles",
+      "name": "Dismiss localized Swedish banner (St\u00e4ng)",
+      "passed": true,
+      "ms": 1.01
+    },
+    {
+      "id": "T29",
+      "category": "web_obstacles",
+      "name": "Detect & dismiss Shadow-DOM <dialog:modal>",
+      "passed": true,
+      "ms": 1.12
+    },
+    {
+      "id": "T30",
+      "category": "web_obstacles",
+      "name": "No-op obstacle & dismiss check on clean page",
+      "passed": true,
+      "ms": 0.55
+    },
+    {
+      "id": "T31",
+      "category": "visual_canvas_webgl",
+      "name": "Canvas 2D Vision OCR + click-xy (START RUN)",
+      "passed": true,
+      "ms": 198.23
+    },
+    {
+      "id": "T32",
+      "category": "visual_canvas_webgl",
+      "name": "Canvas 2D Vision OCR + click-xy (EXPORT CSV)",
+      "passed": true,
+      "ms": 101.86
+    },
+    {
+      "id": "T33",
+      "category": "visual_canvas_webgl",
+      "name": "Canvas 2D Vision OCR + click-xy (ZOOM 2X)",
+      "passed": true,
+      "ms": 81.5
+    },
+    {
+      "id": "T34",
+      "category": "visual_canvas_webgl",
+      "name": "Two-step dynamic canvas redraw + Vision OCR",
+      "passed": true,
+      "ms": 167.17
+    },
+    {
+      "id": "T35",
+      "category": "visual_canvas_webgl",
+      "name": "Canvas 2D double-click via Vision OCR",
+      "passed": true,
+      "ms": 80.8
+    },
+    {
+      "id": "T36",
+      "category": "visual_canvas_webgl",
+      "name": "Canvas 2D right-click via Vision OCR",
+      "passed": true,
+      "ms": 83.51
+    },
+    {
+      "id": "T37",
+      "category": "visual_canvas_webgl",
+      "name": "Canvas 2D slider drag via Vision OCR + drag-xy",
+      "passed": true,
+      "ms": 314.22
+    },
+    {
+      "id": "T38",
+      "category": "visual_canvas_webgl",
+      "name": "Canvas 2D node drag-and-drop via Vision OCR + drag-xy",
+      "passed": true,
+      "ms": 366.18
+    },
+    {
+      "id": "T39",
+      "category": "visual_canvas_webgl",
+      "name": "WebGL framebuffer render + HUD Vision OCR click",
+      "passed": true,
+      "ms": 89.37
+    },
+    {
+      "id": "T40",
+      "category": "visual_canvas_webgl",
+      "name": "Canvas out-of-bounds click-xy rejected cleanly",
+      "passed": true,
+      "ms": 0.47
+    },
+    {
+      "id": "T41",
+      "category": "shadow_frames_editors",
+      "name": "Open Shadow DOM input fill & button click",
+      "passed": true,
+      "ms": 13.31
+    },
+    {
+      "id": "T42",
+      "category": "shadow_frames_editors",
+      "name": "Nested 2-level Shadow DOM slotted button click",
+      "passed": true,
+      "ms": 1.61
+    },
+    {
+      "id": "T43",
+      "category": "shadow_frames_editors",
+      "name": "Same-origin iframe fill & button click",
+      "passed": true,
+      "ms": 1.66
+    },
+    {
+      "id": "T44",
+      "category": "shadow_frames_editors",
+      "name": "Contenteditable rich editor fill",
+      "passed": true,
+      "ms": 1.29
+    },
+    {
+      "id": "T45",
+      "category": "shadow_frames_editors",
+      "name": "Sensitive contenteditable API key redacted",
+      "passed": true,
+      "ms": 1.47
+    },
+    {
+      "id": "T46",
+      "category": "shadow_frames_editors",
+      "name": "Password input value redacted across snapshot/read",
+      "passed": true,
+      "ms": 0.95
+    },
+    {
+      "id": "T47",
+      "category": "shadow_frames_editors",
+      "name": "SVG anchor href extraction in snapshot & read --links",
+      "passed": true,
+      "ms": 0.87
+    },
+    {
+      "id": "T48",
+      "category": "shadow_frames_editors",
+      "name": "Clipped 0px hidden excluded, fixed popover clickable",
+      "passed": true,
+      "ms": 0.85
+    },
+    {
+      "id": "T49",
+      "category": "shadow_frames_editors",
+      "name": "Same-origin iframe <dialog:modal> inert filtering",
+      "passed": true,
+      "ms": 1.26
+    },
+    {
+      "id": "T50",
+      "category": "shadow_frames_editors",
+      "name": "250-item DOM snapshot + compact --diff savings",
+      "passed": true,
+      "ms": 28.0
+    },
+    {
+      "id": "T51",
+      "category": "parallel_net_spa",
+      "name": "4-tab parallel interactive snapshot",
+      "passed": true,
+      "ms": 13.54
+    },
+    {
+      "id": "T52",
+      "category": "parallel_net_spa",
+      "name": "6-tab mixed parallel snapshot + read",
+      "passed": true,
+      "ms": 8.13
+    },
+    {
+      "id": "T53",
+      "category": "parallel_net_spa",
+      "name": "Compact tab list reflects all open tabs",
+      "passed": true,
+      "ms": 0.43
+    },
+    {
+      "id": "T54",
+      "category": "parallel_net_spa",
+      "name": "read-all --compact harvests all open tabs in one call",
+      "passed": true,
+      "ms": 3.6
+    },
+    {
+      "id": "T55",
+      "category": "parallel_net_spa",
+      "name": "snapshot-all --compact maps refs across all tabs",
+      "passed": true,
+      "ms": 11.28
+    },
+    {
+      "id": "T56",
+      "category": "parallel_net_spa",
+      "name": "Async fetch completion wait + viewport scroll",
+      "passed": true,
+      "ms": 23.31
+    },
+    {
+      "id": "T57",
+      "category": "parallel_net_spa",
+      "name": "Navigate + --wait-until + --snapshot in one call",
+      "passed": true,
+      "ms": 11.85
+    },
+    {
+      "id": "T58",
+      "category": "parallel_net_spa",
+      "name": "Multi-field form+click+wait+read batch in single RTT",
+      "passed": true,
+      "ms": 2.8
+    },
+    {
+      "id": "T59",
+      "category": "parallel_net_spa",
+      "name": "SPA pushState + history back/forward sync",
+      "passed": true,
+      "ms": 7.3
+    },
+    {
+      "id": "T60",
+      "category": "parallel_net_spa",
+      "name": "Full-page screenshot captures tall 2400px document",
+      "passed": true,
+      "ms": 89.72
+    },
+    {
+      "id": "T61",
+      "category": "native_macos_ax",
+      "name": "Inspect unseen AppKit window + mint stateId",
+      "passed": true,
+      "ms": 49.71
+    },
+    {
+      "id": "T62",
+      "category": "native_macos_ax",
+      "name": "Set native NSTextField (Project Title)",
+      "passed": true,
+      "ms": 148.99
+    },
+    {
+      "id": "T63",
+      "category": "native_macos_ax",
+      "name": "Set native NSTextField (Budget USD)",
+      "passed": true,
+      "ms": 139.8
+    },
+    {
+      "id": "T64",
+      "category": "native_macos_ax",
+      "name": "Set native NSTextField (Notes)",
+      "passed": true,
+      "ms": 138.32
+    },
+    {
+      "id": "T65",
+      "category": "native_macos_ax",
+      "name": "Toggle native NSButton checkbox (Auto Sync)",
+      "passed": true,
+      "ms": 107.02
+    },
+    {
+      "id": "T66",
+      "category": "native_macos_ax",
+      "name": "Press native Calculate button & verify computed status",
+      "passed": true,
+      "ms": 113.13
+    },
+    {
+      "id": "T67",
+      "category": "native_macos_ax",
+      "name": "Press native Save Draft button",
+      "passed": true,
+      "ms": 116.25
+    },
+    {
+      "id": "T68",
+      "category": "native_macos_ax",
+      "name": "Press native Clear Notes button",
+      "passed": true,
+      "ms": 113.89
+    },
+    {
+      "id": "T69",
+      "category": "native_macos_ax",
+      "name": "State-bound native mutation + stale stateId exit 5",
+      "passed": true,
+      "ms": 138.59
+    },
+    {
+      "id": "T70",
+      "category": "native_macos_ax",
+      "name": "Inspect 120-row native NSTableView records",
+      "passed": true,
+      "ms": 55.77
+    },
+    {
+      "id": "T71",
+      "category": "native_obstacles",
+      "name": "Detect & dismiss unexpected NSAlert update sheet",
+      "passed": true,
+      "ms": 793.95
+    },
+    {
+      "id": "T72",
+      "category": "native_obstacles",
+      "name": "Dismiss native notice sheet with --prefer ok",
+      "passed": true,
+      "ms": 689.0
+    },
+    {
+      "id": "T73",
+      "category": "native_obstacles",
+      "name": "Dismiss native notice sheet with --prefer cancel",
+      "passed": true,
+      "ms": 675.57
+    },
+    {
+      "id": "T74",
+      "category": "native_obstacles",
+      "name": "Safely pick Cancel over Delete Project on mixed sheet",
+      "passed": true,
+      "ms": 674.11
+    },
+    {
+      "id": "T75",
+      "category": "native_obstacles",
+      "name": "Safely pick Not Now over Buy Pro on promo sheet",
+      "passed": true,
+      "ms": 690.72
+    },
+    {
+      "id": "T76",
+      "category": "native_obstacles",
+      "name": "Block dismissing destructive-only NSAlert sheet",
+      "passed": true,
+      "ms": 742.95
+    },
+    {
+      "id": "T77",
+      "category": "native_obstacles",
+      "name": "Native dismiss --dry-run previews without pressing",
+      "passed": true,
+      "ms": 678.44
+    },
+    {
+      "id": "T78",
+      "category": "native_obstacles",
+      "name": "Recover mid-workflow sheet interruption & finish form",
+      "passed": true,
+      "ms": 937.21
+    },
+    {
+      "id": "T79",
+      "category": "native_obstacles",
+      "name": "Survive back-to-back unexpected sheets & save",
+      "passed": true,
+      "ms": 1533.11
+    },
+    {
+      "id": "T80",
+      "category": "native_obstacles",
+      "name": "No-op obstacle & dismiss check on clean native app",
+      "passed": true,
+      "ms": 13.54
+    },
+    {
+      "id": "T81",
+      "category": "weak_ax_vision_ocr",
+      "name": "Confirm Weak-AX custom window exposes 0 AX controls",
+      "passed": true,
+      "ms": 7.81
+    },
+    {
+      "id": "T82",
+      "category": "weak_ax_vision_ocr",
+      "name": "Live Vision OCR reads all painted custom-view controls",
+      "passed": true,
+      "ms": 259.65
+    },
+    {
+      "id": "T83",
+      "category": "weak_ax_vision_ocr",
+      "name": "Live Vision click-ocr hits LAUNCH button",
+      "passed": true,
+      "ms": 354.07
+    },
+    {
+      "id": "T84",
+      "category": "weak_ax_vision_ocr",
+      "name": "Live Vision click-ocr hits EXPORT button",
+      "passed": true,
+      "ms": 276.6
+    },
+    {
+      "id": "T85",
+      "category": "weak_ax_vision_ocr",
+      "name": "Live Vision click-ocr hits CALIBRATE button",
+      "passed": true,
+      "ms": 250.98
+    },
+    {
+      "id": "T86",
+      "category": "weak_ax_vision_ocr",
+      "name": "Live Vision click-ocr hits multi-word SYNC NOW",
+      "passed": true,
+      "ms": 250.85
+    },
+    {
+      "id": "T87",
+      "category": "weak_ax_vision_ocr",
+      "name": "Live Vision click-ocr hits FILTER button",
+      "passed": true,
+      "ms": 252.04
+    },
+    {
+      "id": "T88",
+      "category": "weak_ax_vision_ocr",
+      "name": "Live Vision click-ocr hits ARCHIVE button",
+      "passed": true,
+      "ms": 246.58
+    },
+    {
+      "id": "T89",
+      "category": "weak_ax_vision_ocr",
+      "name": "Live Vision click-ocr blocks DELETE ALL & partial ALL (SUBMIT_GUARD)",
+      "passed": true,
+      "ms": 396.33
+    },
+    {
+      "id": "T90",
+      "category": "weak_ax_vision_ocr",
+      "name": "Live Vision click-ocr blocks ERASE DATA (SUBMIT_GUARD)",
+      "passed": true,
+      "ms": 188.28
+    },
+    {
+      "id": "T91",
+      "category": "cross_domain_security",
+      "name": "Web -> isolated clip-ctl -> native Blind Studio pipeline",
+      "passed": true,
+      "ms": 188.65
+    },
+    {
+      "id": "T92",
+      "category": "cross_domain_security",
+      "name": "mac-files-ctl Finder tag add/dedup/get/rm pipeline",
+      "passed": true,
+      "ms": 70.62
+    },
+    {
+      "id": "T93",
+      "category": "cross_domain_security",
+      "name": "Web Canvas OCR (fresh token) -> read -> native Blind Studio calculation",
+      "passed": true,
+      "ms": 282.78
+    },
+    {
+      "id": "T94",
+      "category": "cross_domain_security",
+      "name": "Live RSS & openFD daemon telemetry on both daemons",
+      "passed": true,
+      "ms": 7.42
+    },
+    {
+      "id": "T95",
+      "category": "cross_domain_security",
+      "name": "SIGKILL daemon crash auto-recovery on next command",
+      "passed": true,
+      "ms": 114.14
+    },
+    {
+      "id": "T96",
+      "category": "cross_domain_security",
+      "name": "SUBMIT_GUARD blocks zero-width & BOM obfuscated buttons",
+      "passed": true,
+      "ms": 3.59
+    },
+    {
+      "id": "T97",
+      "category": "cross_domain_security",
+      "name": "SUBMIT_GUARD blocks Shadow-DOM slotted icon button",
+      "passed": true,
+      "ms": 1.02
+    },
+    {
+      "id": "T98",
+      "category": "cross_domain_security",
+      "name": "SUBMIT_GUARD permits explicit --allow-submit confirmation",
+      "passed": true,
+      "ms": 1.81
+    },
+    {
+      "id": "T99",
+      "category": "cross_domain_security",
+      "name": "click-ocr --dry-run plans coordinates with zero side effects",
+      "passed": true,
+      "ms": 324.53
+    },
+    {
+      "id": "T100",
+      "category": "cross_domain_security",
+      "name": "Vision OCR & click-ocr clean NOT_FOUND handling",
+      "passed": true,
+      "ms": 422.68
+    }
+  ]
+}

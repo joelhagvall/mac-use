@@ -753,6 +753,24 @@ class TestBuildAndSetup(unittest.TestCase):
             "gAEQueue guard must catch off-queue call to non-static/multi-line *Locked helper",
         )
 
+        # 2b. Cache-bound discipline in safari-ctld.m (C10/G2/N4) & native/JS SUBMIT_GUARD parity (C2/G4/C15/G5)
+        direct_tab_writes = re.findall(r"\bgTabCache\[[^\]]+\]\s*=", _strip_c_comments_and_strings(ctld_src))
+        self.assertEqual(
+            len(direct_tab_writes),
+            1,
+            f"All gTabCache writes must go through putTabCacheEntry (found {len(direct_tab_writes)} direct writes)",
+        )
+        self.assertIn(
+            "gRuntimeLoadedTabs.count >= 256",
+            ctld_src,
+            "gRuntimeLoadedTabs cap must use >= 256 so size never exceeds 256",
+        )
+        ax_src = (REPO / "src" / "mac-ax-ctl.swift").read_text(encoding="utf-8")
+        self.assertNotIn("don'?t\\s+save", ax_src.lower(), "axSafeDismissRe must not auto-discard unsaved work")
+        self.assertNotIn("spara\\s+inte", ax_src.lower(), "axSafeDismissRe must not auto-discard unsaved work")
+        for kw in ("publish", "subscribe", "unsubscribe", "withdraw", "apply\\s+now", "check\\s+out", "order", "överför", "publicera", "prenumerera", "till\\s+kassan"):
+            self.assertIn(kw, ax_src.lower(), f"axSubmitGuardRe missing JS SUBMIT_GUARD_RE term: {kw}")
+
         # 3. build.sh INSTALL=1 cleans up temporary files and preserves existing targets if install fails
         # AFTER mktemp succeeds and BEFORE mv completes (N-F12/G19), using isolated_env so repo build/ is never touched.
         with tempfile.TemporaryDirectory(prefix="macuse-atomic-fail-") as td:

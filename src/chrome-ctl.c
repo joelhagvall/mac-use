@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <locale.h>
 #include <mach-o/dyld.h>
+#include <math.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
@@ -2491,10 +2492,11 @@ static J *execParallelTaskOnConn(const ParallelJob *job, int idx, const J *task,
             const char *q = jText(qn);
             bool isCss = (jStrictBool(task, "css") || (jGet(task, "selector") != NULL && jGet(task, "ref") == NULL)) && strncmp(q, "@e", 2);
             bufStr(&actJs, "window.__sctl.click("); jsonString(&actJs, q, strlen(q));
-            bufFmt(&actJs, ", %s, %s, '', false, {\"literalText\": %s, \"strict\": %s})",
+            bufFmt(&actJs, ", %s, %s, '', false, {\"literalText\": %s, \"strict\": %s, \"heal\": %s})",
                    isCss ? "true" : "false", stepAllow ? "true" : "false",
                    (jStrictBool(task, "literalText") || jStrictBool(task, "literal")) ? "true" : "false",
-                   jStrictBool(task, "strict") ? "true" : "false");
+                   jStrictBool(task, "strict") ? "true" : "false",
+                   jStrictBool(task, "heal") ? "true" : "false");
         } else if (!strcmp(op, "fill")) {
             bufStr(&actJs, "(() => { const ss = window.__sctl.safeStringify || JSON.stringify; const f = JSON.parse(window.__sctl.fill(");
             jDump(&actJs, jGet(task, "values"), -1);
@@ -3218,7 +3220,7 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     static const char *const fReadAll[] = {"--max", "--max-text", "--compact", NULL};
     static const char *const fSnap[] = {"--max", "--max-text", "--max-refs", "--compact", "--diff", "--interactive", "--interactive-only", NULL};
     static const char *const fSnapAll[] = {"--max", "--max-text", "--max-refs", "--compact", "--interactive", "--interactive-only", NULL};
-    static const char *const fClick[] = {"--css", "--text", "--strict", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
+    static const char *const fClick[] = {"--css", "--text", "--strict", "--heal", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fFill[] = {"--click", "--css", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fBatch[] = {"--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fPress[] = {"--allow-submit", "--timeout", NULL};
@@ -3228,6 +3230,11 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     static const char *const fClose[] = {"--force", NULL};
     static const char *const fParallel[] = {"--allow-submit", "--timeout", NULL};
     static const char *const fWait[] = {"--timeout", NULL};
+    static const char *const fScreenshot[] = {"--selector", "--full-page", "--timeout", NULL};
+    static const char *const fClickXY[] = {"--selector", "--double", "--right", "--allow-submit", "--timeout", NULL};
+    static const char *const fDragXY[] = {"--selector", "--steps", "--allow-submit", "--timeout", NULL};
+    static const char *const fObstacles[] = {"--timeout", NULL};
+    static const char *const fDismiss[] = {"--allow-submit", "--timeout", NULL};
 
     const char *const *allowed = NULL;
     if (!strcmp(cmd, "launch")) allowed = fLaunch;
@@ -3247,6 +3254,11 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     else if (!strcmp(cmd, "close")) allowed = fClose;
     else if (!strcmp(cmd, "parallel")) allowed = fParallel;
     else if (!strcmp(cmd, "wait")) allowed = fWait;
+    else if (!strcmp(cmd, "screenshot")) allowed = fScreenshot;
+    else if (!strcmp(cmd, "click-xy")) allowed = fClickXY;
+    else if (!strcmp(cmd, "drag-xy")) allowed = fDragXY;
+    else if (!strcmp(cmd, "obstacles")) allowed = fObstacles;
+    else if (!strcmp(cmd, "dismiss")) allowed = fDismiss;
     else { setErr("Unknown command: %s", cmd); return false; }
 
     for (int i = 0; i < a->nflags; i++) {
@@ -3293,7 +3305,8 @@ static void printUsage(void) {
         "Usage: chrome-ctl [--port 9222] <command> [args...]\n"
         "Commands: launch [--headless] [--profile DIR] [url], status, stop, pipe,\n"
         "          tabs [--compact], read [--compact], read-all [--compact], snapshot [--compact] [--diff], snapshot-all [--compact],\n"
-        "          click [--snapshot], fill [--click Q] [--snapshot], press, scroll, batch [--snapshot], parallel, eval, wait,\n"
+        "          click [--heal] [--snapshot], fill [--click Q] [--snapshot], press, scroll, batch [--snapshot], parallel, eval, wait,\n"
+        "          screenshot [--selector CSS] [--full-page], click-xy, drag-xy (activates hidden tabs), obstacles, dismiss [--allow-submit],\n"
         "          open [--wait] [--fast] [--snapshot], navigate [--wait] [--fast] [--snapshot], close\n"
         "Options:  --settle immediate|adaptive, --wait-until STR, --timeout SEC\n"
         "Connects to Chrome/Chromium over CDP WebSockets (--remote-debugging-port).\n";
@@ -3479,7 +3492,7 @@ static bool validateBatchSteps(const J *st, const char *ctxPrefix, bool allowEmp
         return false;
     }
     static const char *const stepStrKeys[] = {"ref", "query", "text", "selector", "fallback", "target", "dir", "key", NULL};
-    static const char *const stepBoolKeys[] = {"allowSubmit", "css", "fallbackCss", "literalText", "strict", "interactiveOnly", "interactive", "diff", "compact", "links", "forms", "buttons", NULL};
+    static const char *const stepBoolKeys[] = {"allowSubmit", "css", "fallbackCss", "literalText", "strict", "heal", "interactiveOnly", "interactive", "diff", "compact", "links", "forms", "buttons", NULL};
     static const struct { const char *k; double lo; double hi; } stepNumBounds[] = {
         {"px", -100000.0, 100000.0}, {"max", 0.0, 500000.0}, {"maxText", 0.0, 500000.0}, {"maxRefs", 1.0, 5000.0}, {NULL, 0, 0}
     };
@@ -3747,14 +3760,383 @@ static int cmdParallel(const Client *cl, const Args *a, const char *timeoutStr) 
     return failed == 0 ? 0 : 3;
 }
 
+static int b64Val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static unsigned char *b64Decode(const char *in, size_t inLen, size_t *outLen) {
+    size_t cap = (inLen / 4 + 1) * 3 + 4;
+    unsigned char *out = malloc(cap);
+    if (!out) { setErr("Out of memory decoding base64 screenshot"); return NULL; }
+    size_t n = 0;
+    uint32_t buf = 0;
+    int bits = 0;
+    for (size_t i = 0; i < inLen; i++) {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch == '=' || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t') continue;
+        int v = b64Val(ch);
+        if (v < 0) { free(out); setErr("Invalid base64 data from Page.captureScreenshot"); return NULL; }
+        buf = ((buf << 6) | (uint32_t)v) & 0xFFFFu;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[n++] = (unsigned char)((buf >> bits) & 0xFFu);
+        }
+    }
+    *outLen = n;
+    return out;
+}
+
+static bool writeBytesAtomic(const char *path, const unsigned char *data, size_t len) {
+    if (!path || !*path) { setErr("Screenshot path cannot be empty"); return false; }
+    Buf tmp = {0};
+    bufFmt(&tmp, "%s.tmp.XXXXXX", path);
+    int fd = mkstemp(tmp.p);
+    if (fd < 0) { setErr("Cannot create temp file for %s: %s", path, strerror(errno)); free(tmp.p); return false; }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            setErr("Write failed on %s: %s", path, strerror(errno));
+            close(fd); unlink(tmp.p); free(tmp.p);
+            return false;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0 || rename(tmp.p, path) != 0) {
+        setErr("Failed to finalize %s: %s", path, strerror(errno));
+        unlink(tmp.p); free(tmp.p);
+        return false;
+    }
+    free(tmp.p);
+    return true;
+}
+
+static bool doubleArg(const char *name, const char *s, double *out) {
+    if (!s || !*s) { setErr("%s needs a finite number", name); return false; }
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0' || !isfinite(v)) {
+        setErr("%s needs a finite number, got \"%s\"", name, s);
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static J *resolveElementRectOnConn(Conn *c, const char *selector) {
+    Buf js = {0};
+    bufStr(&js, "(() => { let el = null; try { el = document.querySelector(");
+    addStr(&js, selector);
+    bufStr(&js, "); } catch(e) { return {ok:false, error:'INVALID_SELECTOR'}; } if (!el) return {ok:false, error:'NOT_FOUND'};"
+                "try { el.scrollIntoView({behavior:'instant', block:'center', inline:'center'}); } catch(e) {}"
+                "const r = el.getBoundingClientRect();"
+                "if (!r || !(r.width > 0) || !(r.height > 0)) return {ok:false, error:'EMPTY_RECT'};"
+                "return {ok:true, x:r.left, y:r.top, px:r.left+window.scrollX, py:r.top+window.scrollY, width:r.width, height:r.height, dpr:window.devicePixelRatio||1}; })()");
+    J *res = evalJs(c, js.p, js.n);
+    free(js.p);
+    if (!res || res->type != J_OBJ) return NULL;
+    if (!jTruthy(jGet(res, "ok"))) {
+        setErr("Selector \"%s\" failed: %s", selector, jText(jGet(res, "error")));
+        return NULL;
+    }
+    return res;
+}
+
+static double jNumVal(const J *obj, const char *k) {
+    J *v = jGet(obj, k);
+    return (v && v->type == J_NUM && v->s) ? strtod(v->s, NULL) : 0.0;
+}
+
+static bool dispatchCdpMouse(Conn *c, const char *type, double x, double y, const char *button, int buttons, int clickCount) {
+    Buf p = {0};
+    bufFmt(&p, "{\"type\": "); addStr(&p, type);
+    bufFmt(&p, ", \"x\": %.2f, \"y\": %.2f, \"button\": ", x, y); addStr(&p, button);
+    bufFmt(&p, ", \"buttons\": %d, \"clickCount\": %d}", buttons, clickCount);
+    J *r = cdpCall(c, "Input.dispatchMouseEvent", p.p, p.n);
+    free(p.p);
+    return r != NULL;
+}
+
+static J *evalRuntimeJsonOnConn(Conn *c, const Buf *call) {
+    J *raw = evalRuntimeOnConn(c, call);
+    if (!raw) return NULL;
+    if (raw->type == J_STR) return jParse(raw->s, raw->n);
+    return raw;
+}
+
+static int guardPointOnConn(Conn *c, double vx, double vy, bool allowSubmit, J **blockedOut) {
+    if (allowSubmit) return 0;
+    Buf call = {0};
+    bufFmt(&call, "window.__sctl.guardAtPoint(%.2f, %.2f, false)", vx, vy);
+    J *res = evalRuntimeJsonOnConn(c, &call);
+    free(call.p);
+    if (!res || res->type != J_OBJ) return -1;
+    if (!jTruthy(jGet(res, "ok"))) {
+        if (blockedOut) *blockedOut = res;
+        return 1;
+    }
+    return 0;
+}
+
+static void finishTabConn(const Client *cl, J *tab, Conn *c, bool borrowed, bool keep) {
+    c->deadline = 0;
+    if (borrowed && keep) connSetTimeout(c, cl->timeout);
+    releaseTabConn(tab, c, borrowed, keep);
+}
+
+static void ensureTabVisibleForInput(Conn *c) {
+    // C22/C29: Only call Page.bringToFront when the tab is hidden so Input.dispatchMouseEvent avoids 5s hidden-compositor stalls without disturbing already-visible tabs.
+    J *vis = evalJs(c, "document.visibilityState", 24);
+    if (vis && vis->type == J_STR && vis->n == 6 && !memcmp(vis->s, "hidden", 6)) {
+        (void)cdpCall(c, "Page.bringToFront", "{}", 2);
+    }
+}
+
+static int cmdScreenshot(const Client *cl, const char *target, const char *outPath, const char *selector, bool fullPage, double timeout) {
+    double dl = now() + timeout;
+    Conn c; bool borrowed = false;
+    J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+    if (!tab) return fail();
+    c.deadline = dl;
+    Buf params = {0};
+    J *rect = NULL;
+    J *dprNode = NULL;
+    if (selector && *selector) {
+        rect = resolveElementRectOnConn(&c, selector);
+        if (!rect) { finishTabConn(cl, tab, &c, borrowed, false); return failCode(3); }
+        dprNode = jGet(rect, "dpr");
+        double px = jNumVal(rect, "px"), py = jNumVal(rect, "py");
+        double rw = jNumVal(rect, "width"), rh = jNumVal(rect, "height");
+        bufFmt(&params, "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":%.2f,\"y\":%.2f,\"width\":%.2f,\"height\":%.2f,\"scale\":1}}", px, py, rw, rh);
+    } else {
+        J *d = evalJs(&c, "window.devicePixelRatio || 1", 28);
+        if (d && d->type == J_NUM) dprNode = d;
+        if (fullPage) {
+            bufStr(&params, "{\"format\":\"png\",\"captureBeyondViewport\":true}");
+        } else {
+            bufStr(&params, "{\"format\":\"png\"}");
+        }
+    }
+    J *shot = cdpCall(&c, "Page.captureScreenshot", params.p, params.n);
+    free(params.p);
+    finishTabConn(cl, tab, &c, borrowed, shot != NULL);
+    if (!shot) return fail();
+    J *dataNode = jGet(shot, "data");
+    if (!dataNode || dataNode->type != J_STR || dataNode->n == 0) {
+        setErr("Page.captureScreenshot returned no image data");
+        return fail();
+    }
+    size_t pngLen = 0;
+    unsigned char *png = b64Decode(dataNode->s, dataNode->n, &pngLen);
+    if (!png) return fail();
+    bool wrote = writeBytesAtomic(outPath, png, pngLen);
+    free(png);
+    if (!wrote) return fail();
+    J *out = jNew(J_OBJ);
+    jSet(out, "ok", jBool(true));
+    jSet(out, "path", jStr(outPath));
+    jSet(out, "bytes", jInt((long long)pngLen));
+    jSet(out, "dpr", dprNode ? jCopy(dprNode) : jInt(1));
+    if (rect) {
+        J *clip = jNew(J_OBJ);
+        J *fx = jGet(rect, "x"), *fy = jGet(rect, "y"), *fw = jGet(rect, "width"), *fh = jGet(rect, "height"), *fd = jGet(rect, "dpr");
+        if (fx) jSet(clip, "x", jCopy(fx));
+        if (fy) jSet(clip, "y", jCopy(fy));
+        if (fw) jSet(clip, "width", jCopy(fw));
+        if (fh) jSet(clip, "height", jCopy(fh));
+        jSet(clip, "dpr", fd ? jCopy(fd) : jInt(1));
+        jSet(out, "clip", clip);
+    }
+    return show(out);
+}
+
+static int cmdClickXY(const Client *cl, const char *target, double x, double y, const char *selector, bool isDouble, bool isRight, bool allowSubmit, double timeout) {
+    double dl = now() + timeout;
+    Conn c; bool borrowed = false;
+    J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+    if (!tab) return fail();
+    c.deadline = dl;
+    clearDismissedDialogs(&c);
+    ensurePageEnabledPipelined(&c);
+    ensureTabVisibleForInput(&c);
+    double vx = x, vy = y;
+    if (selector && *selector) {
+        J *rect = resolveElementRectOnConn(&c, selector);
+        if (!rect) { finishTabConn(cl, tab, &c, borrowed, false); return failCode(3); }
+        double rx = jNumVal(rect, "x"), ry = jNumVal(rect, "y");
+        double rw = jNumVal(rect, "width"), rh = jNumVal(rect, "height");
+        if (x < 0 || y < 0 || x > rw || y > rh) {
+            setErr("click-xy (%.1f, %.1f) outside selector \"%s\" bounds (%.1fx%.1f)", x, y, selector, rw, rh);
+            finishTabConn(cl, tab, &c, borrowed, true);
+            return failCode(1);
+        }
+        vx = rx + x;
+        vy = ry + y;
+    }
+    const char *btn = isRight ? "right" : "left";
+    int btnMask = isRight ? 2 : 1;
+    // G1: Move mouse first so hover-triggered DOM swaps are visible, then guard before EVERY press (including 2nd click of --double).
+    bool ok = dispatchCdpMouse(&c, "mouseMoved", vx, vy, "none", 0, 0);
+    int clicks = isDouble ? 2 : 1;
+    for (int k = 1; ok && k <= clicks; k++) {
+        J *blocked = NULL;
+        int gRc = guardPointOnConn(&c, vx, vy, allowSubmit, &blocked);
+        if (gRc != 0) {
+            if (gRc > 0 && blocked) {
+                if (isDouble) jSet(blocked, "clicksDelivered", jInt(k - 1));
+                attachDismissedDialogs(&c, blocked);
+            }
+            finishTabConn(cl, tab, &c, borrowed, gRc > 0);
+            if (gRc > 0 && blocked) { printJson(blocked); return 3; }
+            return fail();
+        }
+        ok = dispatchCdpMouse(&c, "mousePressed", vx, vy, btn, btnMask, k) &&
+             dispatchCdpMouse(&c, "mouseReleased", vx, vy, btn, 0, k);
+    }
+    J *out = NULL;
+    if (ok) {
+        Buf resBuf = {0};
+        bufFmt(&resBuf, "{\"ok\": true, \"action\": \"click-xy\", \"x\": %.2f, \"y\": %.2f, \"viewportX\": %.2f, \"viewportY\": %.2f, \"double\": %s, \"right\": %s}",
+               x, y, vx, vy, boolText(isDouble), boolText(isRight));
+        out = jParse(resBuf.p, resBuf.n);
+        free(resBuf.p);
+        attachDismissedDialogs(&c, out);
+    }
+    finishTabConn(cl, tab, &c, borrowed, ok);
+    if (!ok) return fail();
+    return show(out);
+}
+
+static int cmdDragXY(const Client *cl, const char *target, double x1, double y1, double x2, double y2, const char *selector, int steps, bool allowSubmit, double timeout) {
+    double dl = now() + timeout;
+    Conn c; bool borrowed = false;
+    J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+    if (!tab) return fail();
+    c.deadline = dl;
+    clearDismissedDialogs(&c);
+    ensurePageEnabledPipelined(&c);
+    ensureTabVisibleForInput(&c);
+    double vx1 = x1, vy1 = y1, vx2 = x2, vy2 = y2;
+    if (selector && *selector) {
+        J *rect = resolveElementRectOnConn(&c, selector);
+        if (!rect) { finishTabConn(cl, tab, &c, borrowed, false); return failCode(3); }
+        double rx = jNumVal(rect, "x"), ry = jNumVal(rect, "y");
+        double rw = jNumVal(rect, "width"), rh = jNumVal(rect, "height");
+        if (x1 < 0 || y1 < 0 || x1 > rw || y1 > rh || x2 < 0 || y2 < 0 || x2 > rw || y2 > rh) {
+            setErr("drag-xy coordinates outside selector \"%s\" bounds (%.1fx%.1f)", selector, rw, rh);
+            finishTabConn(cl, tab, &c, borrowed, true);
+            return failCode(1);
+        }
+        vx1 = rx + x1; vy1 = ry + y1;
+        vx2 = rx + x2; vy2 = ry + y2;
+    }
+    // G1: Move to start point before guard check so hover-swapped controls at drag start are caught.
+    if (!dispatchCdpMouse(&c, "mouseMoved", vx1, vy1, "none", 0, 0)) {
+        finishTabConn(cl, tab, &c, borrowed, false);
+        return fail();
+    }
+    J *blocked = NULL;
+    int g1 = guardPointOnConn(&c, vx1, vy1, allowSubmit, &blocked);
+    if (g1 != 0) {
+        if (g1 > 0 && blocked) attachDismissedDialogs(&c, blocked);
+        finishTabConn(cl, tab, &c, borrowed, g1 > 0);
+        if (g1 > 0 && blocked) { printJson(blocked); return 3; }
+        return fail();
+    }
+    int g2 = guardPointOnConn(&c, vx2, vy2, allowSubmit, &blocked);
+    if (g2 != 0) {
+        if (g2 > 0 && blocked) attachDismissedDialogs(&c, blocked);
+        finishTabConn(cl, tab, &c, borrowed, g2 > 0);
+        if (g2 > 0 && blocked) { printJson(blocked); return 3; }
+        return fail();
+    }
+    bool ok = dispatchCdpMouse(&c, "mousePressed", vx1, vy1, "left", 1, 1);
+    bool pressed = ok;
+    double lastX = vx1, lastY = vy1;
+    for (int s = 1; ok && s <= steps; s++) {
+        double frac = (double)s / (double)steps;
+        double mx = vx1 + (vx2 - vx1) * frac;
+        double my = vy1 + (vy2 - vy1) * frac;
+        ok = dispatchCdpMouse(&c, "mouseMoved", mx, my, "left", 1, 0);
+        if (ok) { lastX = mx; lastY = my; }
+    }
+    if (pressed) {
+        if (ok) {
+            ok = dispatchCdpMouse(&c, "mouseReleased", vx2, vy2, "left", 0, 1);
+        } else {
+            // C22: Best-effort mouse release so a mid-drag error never leaves the button stuck pressed.
+            char *savedErr = gErr ? strdup(gErr) : NULL;
+            c.deadline = now() + 0.5;
+            (void)dispatchCdpMouse(&c, "mouseReleased", lastX, lastY, "left", 0, 1);
+            free(gErr);
+            gErr = savedErr;
+        }
+    }
+    J *out = NULL;
+    if (ok) {
+        Buf resBuf = {0};
+        bufFmt(&resBuf, "{\"ok\": true, \"action\": \"drag-xy\", \"from\": [%.2f, %.2f], \"to\": [%.2f, %.2f], \"steps\": %d}", x1, y1, x2, y2, steps);
+        out = jParse(resBuf.p, resBuf.n);
+        free(resBuf.p);
+        attachDismissedDialogs(&c, out);
+    }
+    finishTabConn(cl, tab, &c, borrowed, ok);
+    if (!ok) return fail();
+    return show(out);
+}
+
+static int cmdDismiss(const Client *cl, const char *target, bool allowSubmit, double dl) {
+    Conn c; bool borrowed = false;
+    J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+    if (!tab) return fail();
+    c.deadline = dl;
+    clearDismissedDialogs(&c);
+    ensurePageEnabledPipelined(&c);
+    Buf call = {0};
+    bufFmt(&call, "window.__sctl.dismiss({\"allowSubmit\": %s})", boolText(allowSubmit));
+    J *out = evalRuntimeJsonOnConn(&c, &call);
+    free(call.p);
+    // C9/C21/G24: Poll the specific dismissed element via dismissStatus() so stacked async modals report dismissed:true.
+    if (out && out->type == J_OBJ && jTruthy(jGet(out, "ok")) && !jTruthy(jGet(out, "dismissed")) && jGet(out, "method") != NULL) {
+        double pollDl = now() + 0.25;
+        if (dl > 0 && pollDl > dl) pollDl = dl;
+        Buf stCall = {0};
+        bufStr(&stCall, "window.__sctl.dismissStatus()");
+        while (now() < pollDl) {
+            nap(0.02);
+            J *st = evalRuntimeJsonOnConn(&c, &stCall);
+            if (!st || st->type != J_OBJ) break;
+            J *remNode = jGet(st, "remainingObstacles");
+            if (remNode && remNode->type == J_NUM && remNode->s) {
+                jSet(out, "remainingObstacles", jInt(strtoll(remNode->s, NULL, 10)));
+            }
+            if (jTruthy(jGet(st, "dismissed"))) {
+                jSet(out, "dismissed", jBool(true));
+                break;
+            }
+        }
+        free(stCall.p);
+    }
+    attachDismissedDialogs(&c, out);
+    finishTabConn(cl, tab, &c, borrowed, out != NULL);
+    return showOk(out);
+}
+
 static int run(int port, const char *cmd, int argc, char **argv) {
     for (int k = 0; k < argc; k++) {
         if (!strcmp(argv[k], "--")) break;
         if (!strcmp(argv[k], "-h") || !strcmp(argv[k], "--help")) { printUsage(); return 0; }
     }
     Client client = {port, CDP_TIMEOUT_SEC}, *cl = &client;
-    static const char *const commonValued[] = {"--max", "--max-text", "--max-refs", "--timeout", "--profile", "--click", "--settle", "--wait-until", NULL};
-    const char *values[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    static const char *const commonValued[] = {"--max", "--max-text", "--max-refs", "--timeout", "--profile", "--click", "--settle", "--wait-until", "--selector", "--steps", NULL};
+    const char *values[10] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
     Args a;
     if (!parseArgs(argc, argv, commonValued, values, &a)) return usageFail();
     if (!validateCmdFlags(cmd, &a, commonValued, values)) return usageFail();
@@ -3765,6 +4147,8 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     const char *clickStr = values[5];
     const char *settleStr = values[6];
     const char *waitUntilStr = values[7];
+    const char *selectorStr = values[8];
+    const char *stepsStr = values[9];
     SettleMode settleMode = SETTLE_ADAPTIVE;
     if (settleStr && !parseSettleMode(settleStr, &settleMode)) return fail();
     if (waitUntilStr && !*waitUntilStr) { setErr("--wait-until requires non-empty text"); return fail(); }
@@ -3893,9 +4277,9 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         Buf clickJs = {0};
         bufStr(&clickJs, "window.__sctl.click("); addStr(&clickJs, a.pos[1]);
-        bufFmt(&clickJs, ", %s, %s, '', false, {\"literalText\": %s, \"strict\": %s})",
+        bufFmt(&clickJs, ", %s, %s, '', false, {\"literalText\": %s, \"strict\": %s, \"heal\": %s})",
                boolText(flag(&a, "--css") && strncmp(a.pos[1], "@e", 2)),
-               boolText(flag(&a, "--allow-submit")), boolText(flag(&a, "--text")), boolText(flag(&a, "--strict")));
+               boolText(flag(&a, "--allow-submit")), boolText(flag(&a, "--text")), boolText(flag(&a, "--strict")), boolText(flag(&a, "--heal")));
         if (!wantSnap && !waitUntilStr) {
             J *out = runtimeCallDl(cl, target, &clickJs, NULL, true, timeoutStr ? (now() + cmdTimeout) : 0);
             free(clickJs.p);
@@ -4071,6 +4455,35 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     }
     if (!strcmp(cmd, "close")) return cmdClose(cl, &a);
     if (!strcmp(cmd, "parallel")) return cmdParallel(cl, &a, timeoutStr);
+    if (!strcmp(cmd, "screenshot")) {
+        if (a.npos < 2) return usageErr("screenshot <target> <out.png> [--selector CSS] [--full-page]");
+        return cmdScreenshot(cl, target, a.pos[1], selectorStr, flag(&a, "--full-page"), cmdTimeout);
+    }
+    if (!strcmp(cmd, "click-xy")) {
+        if (a.npos < 3) return usageErr("click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--allow-submit]");
+        double x = 0, y = 0;
+        if (!doubleArg("x", a.pos[1], &x) || !doubleArg("y", a.pos[2], &y)) return usageFail();
+        return cmdClickXY(cl, target, x, y, selectorStr, flag(&a, "--double"), flag(&a, "--right"), flag(&a, "--allow-submit"), cmdTimeout);
+    }
+    if (!strcmp(cmd, "drag-xy")) {
+        if (a.npos < 5) return usageErr("drag-xy <target> <x1> <y1> <x2> <y2> [--selector CSS] [--steps 10] [--allow-submit]");
+        double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        long long steps = 10;
+        if (!doubleArg("x1", a.pos[1], &x1) || !doubleArg("y1", a.pos[2], &y1) ||
+            !doubleArg("x2", a.pos[3], &x2) || !doubleArg("y2", a.pos[4], &y2)) return usageFail();
+        if (stepsStr && !intArg("--steps", stepsStr, &steps)) return usageFail();
+        if (steps < 1 || steps > 60) { setErr("--steps must be 1..60, got %lld", steps); return usageFail(); }
+        return cmdDragXY(cl, target, x1, y1, x2, y2, selectorStr, (int)steps, flag(&a, "--allow-submit"), cmdTimeout);
+    }
+    if (!strcmp(cmd, "obstacles")) {
+        bufStr(&js, "window.__sctl.obstacles()");
+        J *out = runtimeCallDl(cl, target, &js, NULL, false, timeoutStr ? (now() + cmdTimeout) : 0);
+        free(js.p);
+        return showOk(out);
+    }
+    if (!strcmp(cmd, "dismiss")) {
+        return cmdDismiss(cl, target, flag(&a, "--allow-submit"), timeoutStr ? (now() + cmdTimeout) : 0);
+    }
     if (!strcmp(cmd, "wait")) {
         double timeout = CDP_TIMEOUT_SEC;
         if (a.npos < 2) return usageErr("wait <target> <js-expr> [--timeout 15]");

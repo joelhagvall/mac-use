@@ -42,7 +42,7 @@ Benchmarked against 8 competing tools and 2 raw CDP baselines on the same Mac. R
 - **`mac-ax-ctl`** (C + Swift): reads and controls native macOS apps (and closed Shadow DOM) in the background through macOS Accessibility, with compact output, filtered `inspect --query`, diffs (`inspect --diff`, `click --inspect --compact --diff`), multi-step `batch --compact` (`--done-when`, `--checkpoint`/`inspect-resume`/`resume`, `edit`, `optional`), Vision OCR/coordinate grids, window `tile`, and `pipe` mode.
 - **`mac-apps-ctl`** (Objective-C): focus-free native Apple Notes (`list`/`get`/`create`/`edit`), Reminders (`lists`/`list`/`create`/`create-many`), Calendar (`lists`/`events`/`create`), and Mail drafts (`mail draft`) with zero delete or send commands (Notes and Reminders live-verified in `mac-agent-bench`; Calendar and Mail drafts covered by CLI unit/validation tests).
 - **`clip-ctl`**, **`mac-files-ctl`**, **`mac-notify`** (Objective-C): clipboard HTML/images/files, background file ops (`ls`/`read`/`mkdir`/`mv --rename-on-conflict`/`cp`, no delete) + Finder tags + headless Numbers/Pages/Keynote export, and macOS notifications.
-- **`mac-use-mcp`** (C): zero-dependency stdio MCP server exposing all 7 CLIs behind 6 compact tools (**713 tokens** total `tools/list`, vs **9,998 tokens** for Chrome DevTools MCP) for Claude Desktop, Cursor, Codex, and [`mac-agent-bench`](benchmarks/mac_agent_bench/README.md).
+- **`mac-use-mcp`** (C): zero-dependency stdio MCP server exposing all 7 CLIs behind 6 compact tools (**738 tokens** total `tools/list`, vs **9,998 tokens** for Chrome DevTools MCP) for Claude Desktop, Cursor, Codex, and [`mac-agent-bench`](benchmarks/mac_agent_bench/README.md).
 
 ## Quick start
 
@@ -79,7 +79,7 @@ Optional Agent Skill (`skills/mac-use/SKILL.md`, compatible with Claude Code, Co
 npx skills add joelhagvall/mac-use
 ```
 
-Or connect any MCP host (Claude Desktop, Cursor, Codex, [`PrithviSeran/mac-agent-bench`](benchmarks/mac_agent_bench/README.md)) to the native zero-dependency stdio server `mac-use-mcp` (**713 tokens** total `tools/list`):
+Or connect any MCP host (Claude Desktop, Cursor, Codex, [`PrithviSeran/mac-agent-bench`](benchmarks/mac_agent_bench/README.md)) to the native zero-dependency stdio server `mac-use-mcp` (**738 tokens** total `tools/list`):
 
 ```json
 {
@@ -114,7 +114,7 @@ Measured on an Apple M4 Pro (macOS, AC power) against a local React 19.3.1 order
 
 Runners tested: `chrome-ctl` (`pipe` persistent mode and oneshot CLI), Raw CDP (`same JS` using our `src/safari-runtime.js` and `AXTree` using `Accessibility.getFullAXTree`), `browser-ai` (`ef5e27fb`, Go), Kitsuvo (`0.2.40`, native WebKit MCP), Puppeteer (`26.3.0`), Playwright (`1.66.1`), PinchTab (`0.15.2`, Go HTTP), FGP Browser (`0.1.0`, Rust daemon), `agent-browser` (`0.45.1`), and Chrome DevTools MCP (`1.17.0`).
 
-Upfront tool context: `chrome-ctl --help` is **152 tokens** in the benchmarked run (**328 tokens** on current `main`), `mac-use-mcp` `tools/list` is **713 tokens**, and the optional [`skills/mac-use/SKILL.md`](skills/mac-use/SKILL.md) is **1,293 tokens**, compared to **9,998 tokens** for Chrome DevTools MCP `tools/list` (38 tools) and **25,537 tokens** for Kitsuvo `0.2.40` `tools/list` (42 tools).
+Upfront tool context: `chrome-ctl --help` is **152 tokens** in the benchmarked run (**328 tokens** on current `main`), `mac-use-mcp` `tools/list` is **738 tokens** (**713 tokens** in the `0.1.14` benchmark below), and the optional [`skills/mac-use/SKILL.md`](skills/mac-use/SKILL.md) is **1,293 tokens**, compared to **9,998 tokens** for Chrome DevTools MCP `tools/list` (38 tools) and **25,537 tokens** for Kitsuvo `0.2.40` `tools/list` (42 tools).
 
 | Tool | `T1` List 5 tabs | `T2` React 19 snap | `T3` Wiki full* | `T4` Form + 40 ms stream† | `T5` Toggle + snap† | `T6` 4 tabs parallel |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

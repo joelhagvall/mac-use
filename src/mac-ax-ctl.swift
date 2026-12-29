@@ -629,7 +629,7 @@ func usage() -> String {
       mac-ax-ctl click-ocr <AppName|pid:N> <query> [--window <substr>] [--allow-submit] [--double] [--right] [--fast] [--exact] [--no-activate] [--min-confidence <0..1>] [--dry-run] [--timeout <sec>]
       mac-ax-ctl obstacles <AppName|pid:N> [--window <substr>]
       mac-ax-ctl dismiss <AppName|pid:N> [--window <substr>] [--prefer cancel|close|dismiss|ok] [--allow-submit] [--dry-run]
-      mac-ax-ctl tile <LeftApp> <RightApp>
+      mac-ax-ctl tile <LeftApp> <RightApp> [--activate | --no-activate]
       mac-ax-ctl pipe
       mac-ax-ctl daemon <status|stop|restart>
     """
@@ -6488,20 +6488,34 @@ func dispatchAx(_ rawArgs: [String], isDaemon: Bool, clientFd: Int32 = -1, clien
             ])
 
         case "tile":
-            guard args.count >= 3 else {
-                try fail("Usage: mac-ax-ctl tile <LeftApp> <RightApp>")
-            }
+            var positionals: [String] = []
+            var activateApps = false
+            var sawActivate = false
+            var sawNoActivate = false
+            var stopFlags = false
             for a in args.dropFirst() {
-                if a.hasPrefix("-") {
-                    try fail("Unknown flag '\(a)' for tile", code: 1)
+                if !stopFlags && a == "--" { stopFlags = true; continue }
+                if !stopFlags {
+                    if a == "--activate" { activateApps = true; sawActivate = true; continue }
+                    if a == "--no-activate" { activateApps = false; sawNoActivate = true; continue }
+                    if a.hasPrefix("-") {
+                        try fail("Unknown flag '\(a)' for tile", code: 1)
+                    }
                 }
+                positionals.append(a)
             }
-            guard args.count == 3 else {
-                try fail("Unexpected extra argument '\(args[3])' for tile", code: 1)
+            if sawActivate && sawNoActivate {
+                try fail("Cannot combine --activate and --no-activate for tile", code: 1)
+            }
+            guard positionals.count >= 2 else {
+                try fail("Usage: mac-ax-ctl tile <LeftApp> <RightApp> [--activate | --no-activate]", code: 1)
+            }
+            guard positionals.count == 2 else {
+                try fail("Unexpected extra argument '\(positionals[2])' for tile", code: 1)
             }
             try requireTrust()
-            let leftSpec = args[1]
-            let rightSpec = args[2]
+            let leftSpec = positionals[0]
+            let rightSpec = positionals[1]
             let t0 = nowMs()
             let screenGeom: (visible: CGRect, primaryH: CGFloat)? = {
                 let readGeom = { () -> (CGRect, CGFloat)? in
@@ -6535,10 +6549,12 @@ func dispatchAx(_ rawArgs: [String], isDaemon: Bool, clientFd: Int32 = -1, clien
             let (rightWin, rightTitle) = try pickWindow(appElement: rightAxApp, appName: rightResolved.name, windowFilter: nil)
 
             func place(_ resolved: ResolvedApp, axApp: AXUIElement, win: AXUIElement, title: String, x: Int, y: Int, width: Int, height: Int) throws -> [String: Any] {
-                return try withOsInputLock {
+                let runBody: () throws -> [String: Any] = {
                     return try gStateStore.withPidMutationLock(resolved.pid) {
-                        _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                        _ = resolved.runningApp?.activate(options: [])
+                        if activateApps {
+                            _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                            _ = resolved.runningApp?.activate(options: [])
+                        }
                         let appName = resolved.name
                         var pt = CGPoint(x: x, y: y)
                         var sz = CGSize(width: width, height: height)
@@ -6555,33 +6571,55 @@ func dispatchAx(_ rawArgs: [String], isDaemon: Bool, clientFd: Int32 = -1, clien
                         if sizeErr != .success {
                             try fail("Failed to set AXSize on \(appName) (AXError \(sizeErr.rawValue))", code: 3)
                         }
-                        // M7: Require verified read-back of both AXPosition and AXSize (never return requested bounds on read failure!)
-                        var actualPt = CGPoint.zero
-                        var actualSz = CGSize.zero
-                        let (rp, rpErr) = fetchSingleAttributeChecked(win, kAXPositionAttribute)
-                        guard rpErr == .success, let rpVal = rp, CFGetTypeID(rpVal as AnyObject) == AXValueGetTypeID(),
-                              AXValueGetValue(rpVal as! AXValue, .cgPoint, &actualPt) else {
-                            try fail("Failed to read back AXPosition after tile on \(appName) (AXError \(rpErr.rawValue))", code: 3)
+                        // M7: Require verified read-back of both AXPosition and AXSize; if WindowServer clamped
+                        // initial position before size shrank, re-apply position once and re-verify.
+                        func readBounds() throws -> (CGPoint, CGSize) {
+                            var actualPt = CGPoint.zero
+                            var actualSz = CGSize.zero
+                            let (rp, rpErr) = fetchSingleAttributeChecked(win, kAXPositionAttribute)
+                            guard rpErr == .success, let rpVal = rp, CFGetTypeID(rpVal as AnyObject) == AXValueGetTypeID(),
+                                  AXValueGetValue(rpVal as! AXValue, .cgPoint, &actualPt) else {
+                                try fail("Failed to read back AXPosition after tile on \(appName) (AXError \(rpErr.rawValue))", code: 3)
+                            }
+                            let (rs, rsErr) = fetchSingleAttributeChecked(win, kAXSizeAttribute)
+                            guard rsErr == .success, let rsVal = rs, CFGetTypeID(rsVal as AnyObject) == AXValueGetTypeID(),
+                                  AXValueGetValue(rsVal as! AXValue, .cgSize, &actualSz) else {
+                                try fail("Failed to read back AXSize after tile on \(appName) (AXError \(rsErr.rawValue))", code: 3)
+                            }
+                            return (actualPt, actualSz)
                         }
-                        let (rs, rsErr) = fetchSingleAttributeChecked(win, kAXSizeAttribute)
-                        guard rsErr == .success, let rsVal = rs, CFGetTypeID(rsVal as AnyObject) == AXValueGetTypeID(),
-                              AXValueGetValue(rsVal as! AXValue, .cgSize, &actualSz) else {
-                            try fail("Failed to read back AXSize after tile on \(appName) (AXError \(rsErr.rawValue))", code: 3)
+                        var (actualPt, actualSz) = try readBounds()
+                        if abs(Int(actualPt.x.rounded()) - x) > 2 || abs(Int(actualPt.y.rounded()) - y) > 2 {
+                            let retryPosErr = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
+                            gStateStore.bumpEpoch(for: resolved.pid)
+                            if retryPosErr != .success {
+                                try fail("Failed to re-apply AXPosition on \(appName) (AXError \(retryPosErr.rawValue))", code: 3)
+                            }
+                            if abs(Int(actualSz.width.rounded()) - width) > 2 || abs(Int(actualSz.height.rounded()) - height) > 2 {
+                                let retrySizeErr = AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sizeVal)
+                                if retrySizeErr != .success {
+                                    try fail("Failed to re-apply AXSize on \(appName) (AXError \(retrySizeErr.rawValue))", code: 3)
+                                }
+                            }
+                            (actualPt, actualSz) = try readBounds()
                         }
                         return [
                             "app": appName,
                             "window": title,
+                            "activated": activateApps,
                             "requestedBounds": [x, y, width, height],
                             "bounds": [Int(actualPt.x.rounded()), Int(actualPt.y.rounded()), Int(actualSz.width.rounded()), Int(actualSz.height.rounded())]
                         ]
                     }
                 }
+                return activateApps ? try withOsInputLock(runBody) : try runBody()
             }
 
             let left = try place(leftResolved, axApp: leftAxApp, win: leftWin, title: leftTitle, x: x0, y: y0, width: half, height: h)
             let right = try place(rightResolved, axApp: rightAxApp, win: rightWin, title: rightTitle, x: x0 + half, y: y0, width: w - half, height: h)
             try printJSON([
                 "ok": true,
+                "activated": activateApps,
                 "ms": Int((nowMs() - t0).rounded()),
                 "left": left,
                 "right": right

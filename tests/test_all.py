@@ -3356,13 +3356,61 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
             assert f'val="{want_sanitized}"' in p_de1.stdout, repr(p_de1.stdout)
             assert f'(was val="{want_sanitized}")' in p_de2.stdout, repr(p_de2.stdout)
 
-            # tile with missing right app must fail before moving left fixture window; click --inspect forwards --max-nodes
+            # tile with missing right app must fail before moving left fixture window; focus-free tile must move two windows with 0 focus switches
             insp_full = json.loads(run([AX_BIN, "inspect", app, "--all-panes"])[0].stdout)
             bounds_before = insp_full["windowBounds"]
             p_tile_bad, _ = run([AX_BIN, "tile", app, "NoSuchAppEver99999"])
             assert p_tile_bad.returncode == 2, (p_tile_bad.returncode, p_tile_bad.stderr)
             bounds_after = json.loads(run([AX_BIN, "inspect", app, "--all-panes"])[0].stdout)["windowBounds"]
             assert bounds_before == bounds_after, (bounds_before, bounds_after)
+
+            # Focus-free tile across two live background fixture windows (zero focus switch, verified bounds)
+            journal2 = os.path.join(td, "j2.json")
+            proc_ax2 = subprocess.Popen([str(AX_FIXTURE_BIN), journal2], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                dl2 = time.time() + 5.0
+                while not os.path.exists(journal2 + ".pid") and time.time() < dl2:
+                    time.sleep(0.03)
+                assert os.path.exists(journal2 + ".pid"), "second ax-fixture pid missing"
+                app2 = "pid:" + Path(journal2 + ".pid").read_text().strip()
+                time.sleep(0.2)
+                front_before = subprocess.run(
+                    ["/usr/bin/lsappinfo", "front"], capture_output=True, text=True, timeout=5
+                ).stdout.strip()
+                # Exercise WindowServer clamp + position/size retry by widening right fixture window to ~80% of screen before tiling
+                ack2 = Path(journal2 + ".ack")
+                if ack2.exists(): ack2.unlink()
+                Path(journal2 + ".cmd").write_text("widen")
+                dl_w = time.time() + 5.0
+                while not ack2.exists() and time.time() < dl_w:
+                    time.sleep(0.02)
+                assert ack2.exists() and ack2.read_text().strip() == "done:widen", f"widen not acknowledged: {ack2.exists()}"
+                time.sleep(0.08)
+                p_tile_ok, _ = run([AX_BIN, "tile", app, app2])
+                assert p_tile_ok.returncode == 0, (p_tile_ok.returncode, p_tile_ok.stderr)
+                front_after = subprocess.run(
+                    ["/usr/bin/lsappinfo", "front"], capture_output=True, text=True, timeout=5
+                ).stdout.strip()
+                tile_res = json.loads(p_tile_ok.stdout)
+                assert tile_res.get("ok") is True and tile_res.get("activated") is False, tile_res
+                for side in ("left", "right"):
+                    req_b = tile_res[side]["requestedBounds"]
+                    act_b = tile_res[side]["bounds"]
+                    assert len(req_b) == 4 and len(act_b) == 4, tile_res
+                    assert all(abs(act_b[i] - req_b[i]) <= 2 for i in range(4)), (side, req_b, act_b)
+                assert tile_res["left"]["bounds"][0] + tile_res["left"]["bounds"][2] <= tile_res["right"]["bounds"][0] + 2, tile_res
+                assert front_before == front_after, (front_before, front_after)
+                # Explicit --no-activate also succeeds without stealing focus; conflicting flags fail with rc=1
+                p_tile_na, _ = run([AX_BIN, "tile", app, app2, "--no-activate"])
+                assert p_tile_na.returncode == 0 and json.loads(p_tile_na.stdout).get("activated") is False, (p_tile_na.returncode, p_tile_na.stderr)
+                p_tile_conf, _ = run([AX_BIN, "tile", app, app2, "--activate", "--no-activate"])
+                assert p_tile_conf.returncode == 1, (p_tile_conf.returncode, p_tile_conf.stderr)
+            finally:
+                proc_ax2.terminate()
+                try:
+                    proc_ax2.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc_ax2.kill()
             cap_nodes = max(1, int(insp_full["scannedNodes"]) - 1)
             p_cmn, _ = run([AX_BIN, "click", app, "^Tax$", "--all-panes", "--no-activate", "--inspect", "--max-nodes", str(cap_nodes)])
             assert p_cmn.returncode == 0, p_cmn.stderr

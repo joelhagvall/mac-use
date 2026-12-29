@@ -26,7 +26,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSou
         let rect = NSRect(x: 120, y: 120, width: 420, height: 260)
         window = NSWindow(
             contentRect: rect,
-            styleMask: [.titled, .closable, .miniaturizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -66,6 +66,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSou
             case "move":
                 let cur = self.window.frame.origin
                 self.window.setFrameOrigin(NSPoint(x: cur.x + 80, y: cur.y))
+            case "widen":
+                if let scr = NSScreen.main ?? NSScreen.screens.first {
+                    let vf = scr.visibleFrame
+                    self.window.setFrame(NSRect(x: vf.origin.x + 20, y: vf.origin.y + 40, width: max(600, vf.width * 0.8), height: min(500, vf.height * 0.6)), display: true)
+                }
             case "float":
                 self.window.level = .floating
                 self.window.orderFrontRegardless()

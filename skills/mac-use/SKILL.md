@@ -29,7 +29,7 @@ If missing from `$PATH`, ask the user to install via Homebrew (`brew tap joelhag
   - Independent tabs/URLs (`chrome-ctl`): `chrome-ctl parallel '[{"op":"open","url":"https://a.example","fast":true,"read":true,"main":true,"find":"a|b"},{"op":"open","url":"https://b.example","fast":true,"read":true,"rows":".card","limit":20}]' --compact`
 - **Native apps & files (`mac-ax-ctl`, `clip-ctl`, `mac-files-ctl`):** Use `mac-ax-ctl apps [App] --compact`, `set --replace <old> --with <new> --append <text> --compact` (atomic read-modify-write-verify), `get --field auto --compact`, `ocr --compact` (includes window header), `batch --no-activate --compact` (`click` with `optional:true`, `edit`, `get` with `field:"auto"`), `clip-ctl set-text`, and `mac-files-ctl tags-edit --add ... --rm ... --compact`.
 - **Goal verification & resume (`chrome-ctl`, `mac-ax-ctl`):** Add `--done-when <json>` (`text`/`absent`/`selector`/`url` on Chrome; `id`/`title`/`value`/`text`/`absent` on AX) and `--checkpoint <id>` to `batch` so failed workflows can be inspected (`inspect-resume <id> --compact`) and resumed (`resume <id>`) without re-running completed steps.
-- **MCP hosts:** Run `mac-use-mcp` for zero-dependency stdio MCP (6 tools, 713 tokens).
+- **MCP hosts:** Run `mac-use-mcp` for zero-dependency stdio MCP (6 tools, 738 tokens).
 
 ## Safety
 

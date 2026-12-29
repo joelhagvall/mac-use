@@ -692,6 +692,280 @@ class TestBuildAndSetup(unittest.TestCase):
             self.assertIn(f"${ov_h['cost_median_usd']:.4f}", doc, doc_rel)
             self.assertIn(f"{ov_h['focus_switches']} / {ov_h['cursor_moves']}", doc, doc_rel)
 
+    def test_mac_agent_bench_runner_and_summarizer(self) -> None:
+        import sys
+
+        bench_dir = REPO / "benchmarks" / "mac_agent_bench"
+        runner = bench_dir / "run_full_16x5.sh"
+        self.assertTrue(runner.is_file() and os.access(runner, os.X_OK))
+        self.assertTrue((bench_dir / "SETUP_TEST_ACCOUNT.md").is_file())
+        self.assertTrue((bench_dir / "PR_DRAFT.md").is_file())
+
+        # Syntax check + dry-run alternating ABBA verification (for both automated rounds and Task 06)
+        syn = subprocess.run(["bash", "-n", str(runner)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+        dr = subprocess.run(
+            [str(runner), "--tools", "mac-use,hunch-main", "--runs", "2", "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(dr.returncode, 0, dr.stderr)
+        self.assertIn("Tasks:     16 (32 trials/tool)", dr.stdout)
+        self.assertIn("[Auto round 1/2]", dr.stdout)
+        self.assertIn("[Auto round 2/2]", dr.stdout)
+        self.assertIn("[Task 06 round 1/2]", dr.stdout)
+        self.assertIn("[Task 06 round 2/2]", dr.stdout)
+        # Round 1 is forward (mac-use then hunch-main); Round 2 is reversed (hunch-main then mac-use)
+        r1_block = dr.stdout.split("[Auto round 2/2]", 1)[0]
+        r2_block = dr.stdout.split("[Auto round 2/2]", 1)[1].split("[Task 06 round 1/2]", 1)[0]
+        self.assertLess(r1_block.index("--tool mac-use"), r1_block.index("--tool hunch-main"))
+        self.assertLess(r2_block.index("--tool hunch-main"), r2_block.index("--tool mac-use"))
+        t06_r1 = dr.stdout.split("[Task 06 round 1/2]", 1)[1].split("[Task 06 round 2/2]", 1)[0]
+        t06_r2 = dr.stdout.split("[Task 06 round 2/2]", 1)[1].split("[Summary]", 1)[0]
+        self.assertLess(t06_r1.index("--tool mac-use"), t06_r1.index("--tool hunch-main"))
+        self.assertLess(t06_r2.index("--tool hunch-main"), t06_r2.index("--tool mac-use"))
+
+        dr_skip = subprocess.run(
+            [str(runner), "--tools", "mac-use", "--runs", "2", "--skip-reduce-motion", "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(dr_skip.returncode, 0, dr_skip.stderr)
+        self.assertIn("Tasks:     15 (30 trials/tool)", dr_skip.stdout)
+        self.assertNotIn("[Task 06 round", dr_skip.stdout)
+
+        # Safety guard refuses any account other than 'benchuser' unless --allow-current-user is passed
+        cur_user = subprocess.run(["id", "-un"], capture_output=True, text=True, timeout=5).stdout.strip()
+        if cur_user != "benchuser":
+            ref = subprocess.run([str(runner), "--runs", "1"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ref.returncode, 2)
+            self.assertIn("REFUSING TO RUN", ref.stderr)
+
+        # Summarizer handles null cost/turns on timeouts/errors, skips *.stream.jsonl, renumbers multi-invocation trials,
+        # separates setup-failed & skipped, reports completeness, and rejects personal path leaks
+        added = str(bench_dir) not in sys.path
+        if added:
+            sys.path.insert(0, str(bench_dir))
+        try:
+            import summarize_results as sr
+
+            with tempfile.TemporaryDirectory(prefix="mab-sum-") as td:
+                tmp = Path(td)
+                r1 = tmp / "20261229-000001-mac-use.jsonl"
+                r1.write_text(
+                    "\n".join([
+                        json.dumps({
+                            "task": "01-files-sort", "tool": "mac-use", "trial": 1, "success": True,
+                            "status": "completed", "wall_s": 10.0, "cost_usd": 0.02, "turns": 4,
+                            "tool_calls": 3, "focus_switches": 0, "cursor_moves": 0, "cursor_travel_px": 0.0,
+                            "transcript": "/Users" + "/private/secret.jsonl", "agent_says": "private note",
+                        }),
+                        json.dumps({
+                            "task": "03-calendar-event", "tool": "mac-use", "trial": 1, "success": False,
+                            "status": "setup-failed", "wall_s": 99.0, "cost_usd": None, "turns": None,
+                            "tool_calls": None, "focus_switches": 0, "cursor_moves": 0, "cursor_travel_px": 0.0,
+                        }),
+                        json.dumps({
+                            "task": "05-mail-draft", "tool": "mac-use", "trial": 1, "success": False,
+                            "status": "skipped", "wall_s": 0.0, "cost_usd": None, "turns": None,
+                            "tool_calls": None, "focus_switches": 0, "cursor_moves": 0, "cursor_travel_px": 0.0,
+                        }),
+                        json.dumps({
+                            "task": "15-move-conflict", "tool": "mac-use", "trial": 1, "success": False,
+                            "status": "timeout", "wall_s": 300.0, "cost_usd": None, "turns": None,
+                            "tool_calls": None, "focus_switches": 1, "cursor_moves": 2, "cursor_travel_px": 50.0,
+                        }),
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+                # Second invocation for task 01 also emits trial=1 -> must renumber to trial=2
+                r2 = tmp / "20261229-000002-mac-use.jsonl"
+                r2.write_text(
+                    json.dumps({
+                        "task": "01-files-sort", "tool": "mac-use", "trial": 1, "success": True,
+                        "status": "completed", "wall_s": 12.0, "cost_usd": 0.03, "turns": 5,
+                        "tool_calls": 4, "focus_switches": 0, "cursor_moves": 0, "cursor_travel_px": 0.0,
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                # Stream file in same directory must be ignored
+                (tmp / "20261229-000001-mac-use.01-files-sort.t1.stream.jsonl").write_text('{"bad":true}\n', encoding="utf-8")
+
+                out_json = tmp / "out.json"
+                out_md = tmp / "out.md"
+                rc = sr.main([
+                    str(tmp),
+                    "--expected-runs", "2",
+                    "--expected-tools", "mac-use,missing-tool",
+                    "--expected-tasks", "01-files-sort,03-calendar-event,05-mail-draft,15-move-conflict",
+                    "--json-out", str(out_json),
+                    "--md-out", str(out_md),
+                    "--model", "sonnet",
+                ])
+                self.assertEqual(rc, 0)
+                raw_json = out_json.read_text(encoding="utf-8")
+                self.assertNotIn("/Users/", raw_json)
+                self.assertNotIn("transcript", raw_json)
+                self.assertNotIn("agent_says", raw_json)
+                rep = json.loads(raw_json)
+                t01_nums = [r["trial"] for r in rep["trials"] if r["task"] == "01-files-sort"]
+                self.assertEqual(t01_nums, [1, 2])
+                ov = rep["summary"]["overall"]["mac-use"]
+                self.assertEqual(ov["n"], 3)  # setup-failed & skipped excluded from valid denominator
+                self.assertEqual(ov["setup_failed"], 1)
+                self.assertEqual(ov["skipped"], 1)
+                self.assertEqual(ov["passed"], 2)
+                self.assertEqual(ov["timeouts"], 1)
+                self.assertEqual(ov["cost_missing"], 1)
+                self.assertEqual(ov["cost_total_usd"], 0.05)
+                self.assertEqual(ov["focus_switches"], 1)
+                self.assertEqual(ov["cursor_moves"], 2)
+                # All-null-cost slice (Round 2 has only a timeout with cost_usd: null) -> cost_median_usd is None and renders N/A
+                self.assertIsNone(rep["summary"]["round2"]["mac-use"]["cost_median_usd"])
+                self.assertFalse(rep["complete"])
+                miss_map = {(m["tool"], m["task"]): m for m in rep["missing_trials"]}
+                self.assertIn(("mac-use", "15-move-conflict"), miss_map)
+                # setup-failed and skipped must report observed_valid==0, observed_total==1 (never satisfy expected_runs)
+                self.assertEqual(miss_map[("mac-use", "03-calendar-event")]["observed_valid"], 0)
+                self.assertEqual(miss_map[("mac-use", "03-calendar-event")]["observed_total"], 1)
+                self.assertEqual(miss_map[("mac-use", "05-mail-draft")]["observed_valid"], 0)
+                self.assertEqual(miss_map[("mac-use", "05-mail-draft")]["observed_total"], 1)
+                self.assertIn(("missing-tool", "01-files-sort"), miss_map)  # requested tool with 0 rows is flagged
+                md = out_md.read_text(encoding="utf-8")
+                self.assertIn("Setup failed", md)
+                self.assertIn("Skipped", md)
+                self.assertIn("INCOMPLETE", md)
+                self.assertIn("cost_usd: null", md)
+                self.assertIn("| N/A |", md)
+                self.assertIn("`01-files-sort`", md)
+                self.assertIn("`15-move-conflict`", md)
+                # --strict-complete exits 2 when expected cells are missing
+                rc_strict = sr.main([str(tmp), "--expected-runs", "2", "--strict-complete", "--md-out", str(out_md)])
+                self.assertEqual(rc_strict, 2)
+                with self.assertRaises(ValueError):
+                    sr.assert_no_leaks("leaked /Users" + "/alice/Desktop path", "test")
+
+                # E2E stubbed runner test (C8/G3): simulate 2 alternating ABBA rounds with Task 06 turning Reduce Motion ON
+                # after every trial and interactive Enter resetting it; verify stdin is never stolen by the loop or run.py.
+                e2e = tmp / "e2e"
+                stub_bin = e2e / "bin"
+                stub_py = e2e / "pylib"
+                stub_bench = e2e / "bench"
+                stub_out = e2e / "out"
+                (stub_bench / "adapters").mkdir(parents=True)
+                (stub_bench / "results").mkdir(parents=True)
+                stub_bin.mkdir(parents=True)
+                stub_py.mkdir(parents=True)
+                (stub_py / "Quartz.py").write_text("# stub Quartz for offline runner test\n", encoding="utf-8")
+                rm_state = e2e / "rm_state.txt"
+                rm_state.write_text("0\n", encoding="utf-8")
+                order_log = e2e / "order.log"
+                for name in ("claude", "mac-use-mcp", "hunch-stub", "caffeinate"):
+                    p_exe = stub_bin / name
+                    if name == "caffeinate":
+                        p_exe.write_text('#!/bin/sh\nshift\nexec "$@"\n', encoding="utf-8")
+                    else:
+                        p_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    p_exe.chmod(0o755)
+                # Stub defaults: reads rm_state.txt; after returning "1" once for prompt, next Enter resets it via our stdin-driven wrapper
+                def_bin = stub_bin / "defaults"
+                def_bin.write_text(
+                    "#!/bin/sh\n"
+                    f"cat '{rm_state}'\n",
+                    encoding="utf-8",
+                )
+                def_bin.chmod(0o755)
+                (stub_bench / "adapters" / "hunch-main.json").write_text(
+                    json.dumps({"mcp": {"mcpServers": {"hunch": {"command": str(stub_bin / "hunch-stub"), "args": []}}}, "allowedTools": ["mcp__hunch"]}),
+                    encoding="utf-8",
+                )
+                # Stub run.py: emits 1 JSONL row per requested task, turns Reduce Motion ON on task 06, and asserts stdin is /dev/null
+                (stub_bench / "run.py").write_text(
+                    "import argparse, json, pathlib, sys, time\n"
+                    "ap = argparse.ArgumentParser()\n"
+                    "ap.add_argument('--tool'); ap.add_argument('--model'); ap.add_argument('--tasks'); ap.add_argument('--runs', type=int)\n"
+                    "a = ap.parse_args()\n"
+                    "assert sys.stdin.read() == '', 'run.py must not inherit loop stdin'\n"
+                    "TASK_MAP = {'01':'01-files-sort','02':'02-notes-list','03':'03-calendar-event','04':'04-clipboard-total',"
+                    "'05':'05-mail-draft','06':'06-settings-reduce-motion','09':'09-windows-halves','11':'11-spotify-play',"
+                    "'12':'12-file-to-note','13':'13-clipboard-to-reminder','14':'14-web-heading','15':'15-move-conflict',"
+                    "'16':'16-inventory-note','17':'17-grocery-edit','18':'18-reminders-per-file','19':'19-dedup-clipboard'}\n"
+                    "tids = [TASK_MAP[x] for x in a.tasks.split(',')]\n"
+                    f"with open('{order_log}', 'a') as lf: lf.write(f'{{a.tool}}:{{a.tasks}}\\n')\n"
+                    "stamp = f'{time.time_ns()}'\n"
+                    "outp = pathlib.Path('results') / f'{stamp}-{a.tool}.jsonl'\n"
+                    "rows = [json.dumps({'task': t, 'tool': a.tool, 'trial': 1, 'success': True, 'status': 'completed', "
+                    "'wall_s': 1.0, 'cost_usd': 0.01, 'turns': 2, 'tool_calls': 1, 'focus_switches': 0, 'cursor_moves': 0, 'cursor_travel_px': 0.0}) for t in tids]\n"
+                    "outp.write_text('\\n'.join(rows) + '\\n')\n"
+                    f"if '06' in a.tasks.split(','): pathlib.Path('{rm_state}').write_text('1\\n')\n",
+                    encoding="utf-8",
+                )
+                # Drive interactive Task 06 resets via a pipe: whenever runner prompts "Action required:", flip rm_state to 0 and send Enter
+                env_e2e = os.environ.copy()
+                env_e2e["PATH"] = f"{stub_bin}:{env_e2e.get('PATH', '')}"
+                env_e2e["PYTHONPATH"] = str(stub_py)
+                import threading
+
+                prompts = 0
+                out_lines = []
+                with subprocess.Popen(
+                    [
+                        str(runner),
+                        "--bench-dir", str(stub_bench),
+                        "--tools", "mac-use,hunch-main",
+                        "--runs", "2",
+                        "--python", sys.executable,
+                        "--out-dir", str(stub_out),
+                        "--allow-current-user",
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    env=env_e2e,
+                ) as proc:
+                    timed_out = False
+                    def _kill_stuck() -> None:
+                        nonlocal timed_out
+                        timed_out = True
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    watchdog = threading.Timer(60.0, _kill_stuck)
+                    watchdog.start()
+                    try:
+                        assert proc.stdout is not None and proc.stdin is not None
+                        for ln in proc.stdout:
+                            out_lines.append(ln)
+                            if "Action required:" in ln:
+                                prompts += 1
+                                rm_state.write_text("0\n", encoding="utf-8")
+                                proc.stdin.write("\n")
+                                proc.stdin.flush()
+                        proc.stdin.close()
+                        e2e_rc = proc.wait(timeout=30)
+                    finally:
+                        watchdog.cancel()
+                    self.assertFalse(timed_out, f"stubbed E2E runner hung past 60s: {''.join(out_lines)}")
+                self.assertEqual(e2e_rc, 0, "".join(out_lines))
+                self.assertEqual(prompts, 3, f"expected 3 manual Task 06 resets across 4 trials: {''.join(out_lines)}")
+                seq = order_log.read_text(encoding="utf-8").splitlines()
+                # 2 tools x 2 auto rounds (ABBA) + 2 tools x 2 Task 06 rounds (ABBA) = 8 invocations
+                self.assertEqual(len(seq), 8, seq)
+                self.assertEqual([s.split(":")[0] for s in seq[:4]], ["mac-use", "hunch-main", "hunch-main", "mac-use"])
+                self.assertEqual([s.split(":")[0] for s in seq[4:]], ["mac-use", "hunch-main", "hunch-main", "mac-use"])
+                rep_e2e = json.loads((stub_out / "head_to_head_16x2.json").read_text(encoding="utf-8"))
+                self.assertTrue(rep_e2e["complete"])
+                self.assertEqual(rep_e2e["trial_count"], 64)
+                self.assertEqual(sorted({r["trial"] for r in rep_e2e["trials"] if r["task"] == "06-settings-reduce-motion"}), [1, 2])
+                self.assertTrue((stub_out / "scorecard.md").is_file())
+        finally:
+            if added and str(bench_dir) in sys.path:
+                sys.path.remove(str(bench_dir))
+
     def test_realworld_ab_50_helpers(self) -> None:
         import sys
         ab_dir = str(REPO / "benchmarks" / "realworld_ab_50")

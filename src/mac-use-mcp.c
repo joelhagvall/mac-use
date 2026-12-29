@@ -1,5 +1,5 @@
 // mac-use-mcp: zero-dependency native macOS stdio MCP server for mac-use.
-// Exposes 6 compact tools (~713 tokens total tools/list) dispatching directly via
+// Exposes 6 compact tools (~738 tokens total tools/list) dispatching directly via
 // fork+execv (never /bin/sh) to sibling mac-use binaries (chrome-ctl, safari-ctl,
 // mac-ax-ctl, mac-apps-ctl, clip-ctl, mac-files-ctl, mac-notify).
 //
@@ -26,7 +26,7 @@
 #include <unistd.h>
 
 #ifndef MAC_USE_VERSION
-#define MAC_USE_VERSION "0.1.14"
+#define MAC_USE_VERSION "0.1.15"
 #endif
 
 #define MAX_MCP_MSG_BYTES (4 * 1024 * 1024)
@@ -764,12 +764,12 @@ static int readMcpMessage(FILE *fp, Buf *out, bool *oversizedOut) {
     }
 }
 
-// ------------------------------------------------------------------ MCP tools schema (~713 tokens)
+// ------------------------------------------------------------------ MCP tools schema (~738 tokens)
 
 static const char *kToolsListJson =
     "{\"tools\":["
     "{\"name\":\"browser\",\"description\":\"Drive Chrome (default, CDP; run ['launch','--headless'] first if not running) or Safari (backend:'safari', live tabs) in background via chrome-ctl/safari-ctl. Prefer --compact and batch (--done-when/--checkpoint/resume on chrome).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"backend\":{\"type\":\"string\",\"enum\":[\"chrome\",\"safari\"]},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"CLI args, e.g. ['launch','--headless'] then ['open','https://example.com','--read','--main','--compact']\"},\"stdin\":{\"type\":\"string\",\"description\":\"Optional stdin for '-'\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
-    "{\"name\":\"desktop\",\"description\":\"Drive native macOS app GUIs in background via mac-ax-ctl (AX tree, batch, --done-when, --checkpoint/resume, OCR, tile).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"CLI args, e.g. ['inspect','Notes','--compact']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"desktop\",\"description\":\"Drive native macOS app GUIs in background via mac-ax-ctl (launch, inspect [--enable-ax for Electron] [--query], click, set, batch, --done-when, --checkpoint/resume, OCR, focus-free tile).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"CLI args, e.g. ['inspect','Notes','--compact'] or ['tile','TextEdit','Notes']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
     "{\"name\":\"apps\",\"description\":\"Focus-free Apple Notes (list/get/create/edit --remove-line/--append-to-line --suffix/--replace --with/--body), Reminders (lists/list/create/create-many), Calendar (lists/events/create), and Mail drafts (mail draft; no delete/send) via mac-apps-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"e.g. ['notes','create','Title','body'] or ['reminders','create-many','[\\\"a\\\",\\\"b\\\"]','--list','L','--create-list']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
     "{\"name\":\"clipboard\",\"description\":\"Read/write macOS clipboard text (get --text, set-text), HTML, images, or Finder files via clip-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
     "{\"name\":\"files\",\"description\":\"Background file ops (ls, read, mkdir dir1 dir2..., mv [--rename-on-conflict -new] src... dst, cp; no delete), Finder tags, and iWork export via mac-files-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"

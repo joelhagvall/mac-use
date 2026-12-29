@@ -692,6 +692,152 @@ class TestBuildAndSetup(unittest.TestCase):
             self.assertIn(f"${ov_h['cost_median_usd']:.4f}", doc, doc_rel)
             self.assertIn(f"{ov_h['focus_switches']} / {ov_h['cursor_moves']}", doc, doc_rel)
 
+        # Verify 99-trial 3-way sweep (mac-use 0.1.15 vs Godspeed 2.2.3 vs Faster Mac Use 1.1.0)
+        import sys
+
+        bench_dir = REPO / "benchmarks" / "mac_agent_bench"
+        h3_path = bench_dir / "head_to_head_fmu_godspeed_2026-12-29.json"
+        h3_txt = h3_path.read_text(encoding="utf-8")
+        self.assertNotIn("/Users/", h3_txt)
+        h3 = json.loads(h3_txt)
+        expected_11 = [
+            "01-files-sort", "02-notes-list", "04-clipboard-total", "12-file-to-note",
+            "13-clipboard-to-reminder", "14-web-heading", "15-move-conflict",
+            "16-inventory-note", "17-grocery-edit", "18-reminders-per-file", "19-dedup-clipboard",
+        ]
+        added = str(bench_dir) not in sys.path
+        if added:
+            sys.path.insert(0, str(bench_dir))
+        try:
+            import summarize_results as sr
+
+            # Privacy allowlist: every trial must contain only sanitize_trial's exact schema keys
+            allowed_keys = set(sr.sanitize_trial({"task": "01-files-sort"}).keys())
+            for tr in h3["trials"]:
+                self.assertEqual(set(tr.keys()), allowed_keys)
+            rebuilt = sr.build_report(
+                h3["trials"],
+                expected_runs=3,
+                expected_tools=["mac-use", "godspeed", "fmu"],
+                expected_tasks=expected_11,
+            )
+        finally:
+            if added and str(bench_dir) in sys.path:
+                sys.path.remove(str(bench_dir))
+
+        self.assertTrue(rebuilt["complete"])
+        self.assertEqual(rebuilt["missing_trials"], [])
+        self.assertEqual(rebuilt["valid_trial_count"], 99)
+        self.assertEqual(h3["trial_count"], rebuilt["trial_count"])
+        self.assertEqual(h3["task_count"], rebuilt["task_count"])
+        self.assertEqual(h3["tools"], rebuilt["tools"])
+        self.assertEqual(h3["complete"], rebuilt["complete"])
+        self.assertEqual(h3["missing_trials"], rebuilt["missing_trials"])
+        self.assertEqual(h3["valid_trial_count"], rebuilt["valid_trial_count"])
+        self.assertEqual(h3["summary"], rebuilt["summary"])
+        self.assertEqual(h3["by_task"], rebuilt["by_task"])
+
+        # Column-aligned table checks (headers + every data row) in README.md and benchmarks/mac_agent_bench/README.md
+        def _cells(line: str) -> list[str]:
+            return [c.strip().replace("**", "") for c in line.strip().strip("|").split("|")]
+
+        ov3 = h3["summary"]["overall"]
+        comp3 = h3["competitors"]
+        ordered_tools = ("mac-use", "godspeed", "fmu")
+        display_names = {"mac-use": "mac-use", "godspeed": "godspeed", "fmu": "faster-mac-use"}
+        expected_tool_headers = [f"`{display_names[t]} {comp3[t]['version']}`" for t in ordered_tools]
+        readme_s2 = (REPO / "README.md").read_text(encoding="utf-8").split("**Sweep 2:", 1)[1].split("Excluded identically", 1)[0]
+        s2_header = next(ln for ln in readme_s2.splitlines() if ln.startswith("| Metric"))
+        self.assertEqual(_cells(s2_header)[1:], expected_tool_headers)
+        s2_rows = {
+            _cells(ln)[0]: _cells(ln)[1:]
+            for ln in readme_s2.splitlines()
+            if ln.startswith("| ") and not ln.startswith("| Metric") and not ln.startswith("| ---")
+        }
+        self.assertEqual(
+            s2_rows["Passed"],
+            [f"{ov3[t]['passed']} / {ov3[t]['n']} ({100.0 * ov3[t]['passed'] / ov3[t]['n']:.1f}%)" for t in ordered_tools],
+        )
+        self.assertEqual(
+            s2_rows["Median / mean wall time"],
+            [f"{ov3[t]['wall_median_s']:.2f} s / {ov3[t]['wall_mean_s']:.2f} s" for t in ordered_tools],
+        )
+        self.assertEqual(
+            s2_rows["Total / median provider-billed cost"],
+            [
+                f"${ov3[t]['cost_total_usd']:.4f}{'*' if ov3[t]['cost_missing'] else ''} / ${ov3[t]['cost_median_usd']:.4f}"
+                for t in ordered_tools
+            ],
+        )
+        self.assertEqual(
+            s2_rows["Total turns / tool calls"],
+            [f"{ov3[t]['turns_total']} / {ov3[t]['tool_calls_total']}" for t in ordered_tools],
+        )
+        self.assertEqual(
+            s2_rows["Focus switches / cursor moves"],
+            [f"{ov3[t]['focus_switches']} / {ov3[t]['cursor_moves']} ({int(ov3[t]['cursor_travel_px'])} px)" for t in ordered_tools],
+        )
+        for idx_t, t in enumerate(ordered_tools):
+            cell = s2_rows["Upfront MCP `tools/list` / runtime deps"][idx_t]
+            self.assertIn(f"{comp3[t]['mcp_schema_tokens_est']:,} tok ({comp3[t]['mcp_tools']} tools)", cell)
+
+        mab_s2 = (bench_dir / "README.md").read_text(encoding="utf-8").split("## Head-to-head: `mac-use 0.1.15`", 1)[1]
+        mab_overall = mab_s2.split("### Per-task breakdown", 1)[0]
+        ov_header = next(ln for ln in mab_overall.splitlines() if ln.startswith("| Metric"))
+        self.assertEqual(_cells(ov_header)[1:], expected_tool_headers)
+        ov_rows = {
+            _cells(ln)[0]: _cells(ln)[1:]
+            for ln in mab_overall.splitlines()
+            if ln.startswith("| ") and not ln.startswith("| Metric") and not ln.startswith("| ---")
+        }
+        self.assertEqual(
+            ov_rows["Passed"],
+            [f"{ov3[t]['passed']} / {ov3[t]['n']} ({100.0 * ov3[t]['passed'] / ov3[t]['n']:.1f}%)" for t in ordered_tools],
+        )
+        self.assertEqual(ov_rows["Median wall time (`p50`)"], [f"{ov3[t]['wall_median_s']:.2f} s" for t in ordered_tools])
+        self.assertEqual(ov_rows["Mean wall time"], [f"{ov3[t]['wall_mean_s']:.2f} s" for t in ordered_tools])
+        self.assertEqual(ov_rows["Max wall time"], [f"{ov3[t]['wall_max_s']:.2f} s" for t in ordered_tools])
+        self.assertEqual(
+            ov_rows["Total provider-billed cost"],
+            [f"${ov3[t]['cost_total_usd']:.4f}{'*' if ov3[t]['cost_missing'] else ''}" for t in ordered_tools],
+        )
+        self.assertEqual(ov_rows["Median cost per trial"], [f"${ov3[t]['cost_median_usd']:.4f}" for t in ordered_tools])
+        self.assertEqual(
+            ov_rows["Total agent turns / tool calls"],
+            [f"{ov3[t]['turns_total']} / {ov3[t]['tool_calls_total']}" for t in ordered_tools],
+        )
+        self.assertEqual(
+            ov_rows["Focus switches / cursor moves / travel"],
+            [f"{ov3[t]['focus_switches']} / {ov3[t]['cursor_moves']} / {int(ov3[t]['cursor_travel_px'])} px" for t in ordered_tools],
+        )
+        self.assertEqual(ov_rows["Timeouts"], [str(ov3[t]["timeouts"]) for t in ordered_tools])
+        self.assertEqual(
+            ov_rows["Upfront MCP `tools/list` schema"],
+            [f"{comp3[t]['mcp_tools']} tools / {comp3[t]['mcp_schema_tokens_est']:,} tokens" for t in ordered_tools],
+        )
+        for idx_t, t in enumerate(ordered_tools):
+            self.assertIn(comp3[t]["license"], ov_rows["Runtime dependencies / license"][idx_t])
+
+        mab_tasks = mab_s2.split("### Per-task breakdown", 1)[1].split("### Caveats", 1)[0]
+        tasks_header = next(ln for ln in mab_tasks.splitlines() if ln.startswith("| Task"))
+        self.assertEqual(_cells(tasks_header)[2:], expected_tool_headers)
+        task_rows = {
+            _cells(ln)[0].strip("`"): _cells(ln)[1:]
+            for ln in mab_tasks.splitlines()
+            if ln.startswith("| `")
+        }
+        self.assertEqual(sorted(task_rows.keys()), sorted(expected_11))
+        for tid in expected_11:
+            entry = h3["by_task"][tid]
+            expected_cells = [entry["round"]]
+            for t in ordered_tools:
+                st = entry[t]
+                sfx = "*" if st["cost_missing"] else ""
+                expected_cells.append(
+                    f"{st['passed']}/{st['n']} · {st['wall_median_s']:.1f}s · ${st['cost_total_usd']:.2f}{sfx} · {st['focus_switches']}·{st['cursor_moves']}"
+                )
+            self.assertEqual(task_rows[tid], expected_cells, f"per-task row mismatch for {tid}")
+
     def test_mac_agent_bench_runner_and_summarizer(self) -> None:
         import sys
 

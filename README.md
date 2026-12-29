@@ -288,9 +288,11 @@ Earlier Apple M4 Pro baseline (120 Hz Safari, not re-run in the AC sweep).
 | Clipboard (`clip-ctl`), Finder tags (`mac-files-ctl`) | 5-10 ms | 36-242 ms |
 | Notifications (`mac-notify` `--dry-run` / live `osascript`) | ~6 ms / ~32 ms | ~36-150 ms |
 
-## `mac-agent-bench` head-to-head (`mac-use` vs `hunch-mcp`, 90 trials)
+## `mac-agent-bench` head-to-head (`mac-use` vs `hunch-mcp`, `Godspeed`, `Faster Mac Use`)
 
-In the third-party [`PrithviSeran/mac-agent-bench`](https://github.com/PrithviSeran/mac-agent-bench) suite (`d5cda36`, unmodified `run.py` with active `Quartz` cursor tracking, same Apple M4 Pro, same `sonnet` model, ABBA order across 6 Round 1 tasks at `n=5` and all 5 Round 2 complex tasks at `n=3`; 45 trials per tool, 90 total; raw data in [`head_to_head_2026-12-29.json`](benchmarks/mac_agent_bench/head_to_head_2026-12-29.json) and per-task tables + caveats in [`benchmarks/mac_agent_bench/README.md`](benchmarks/mac_agent_bench/README.md)):
+In the third-party [`PrithviSeran/mac-agent-bench`](https://github.com/PrithviSeran/mac-agent-bench) suite (`d5cda36`, unmodified `run.py` with active `Quartz` cursor tracking, same Apple M4 Pro, same `sonnet` model, 11 safe tasks `01,02,04,12,13,14,15,16,17,18,19`; raw JSON and per-task tables + caveats in [`benchmarks/mac_agent_bench/README.md`](benchmarks/mac_agent_bench/README.md)):
+
+**Sweep 1: `mac-use 0.1.14` vs `hunch-mcp 0.8.2` (90 trials, ABBA: R1 `n=5`, R2 `n=3`, [`head_to_head_2026-12-29.json`](benchmarks/mac_agent_bench/head_to_head_2026-12-29.json)):**
 
 | Metric (45 trials each, 11 tasks) | `mac-use 0.1.14` | `hunch-mcp 0.8.2` | Delta |
 | --- | ---: | ---: | ---: |
@@ -301,7 +303,18 @@ In the third-party [`PrithviSeran/mac-agent-bench`](https://github.com/PrithviSe
 | Focus switches / cursor moves | **0 / 0** (0 px) | 5 / 36 (4,454 px) | Zero disturbance |
 | Upfront MCP `tools/list` / runtime deps | **713 tok (6 tools)** / **0** | 4,964 tok (32 tools) / 40 Python pkgs | **7.0x smaller** |
 
-Excluded identically from both arms: `03-calendar-event` (upstream `setup.sh` timeout), `05-mail-draft`, `06-settings-reduce-motion`, `09-windows-halves`, and `11-spotify-play`. Individual tasks where `hunch-mcp` had lower median wall time (`02`, `17`, `19`) or lower total cost (`01`, `02`, `13`) are detailed in [`benchmarks/mac_agent_bench/README.md`](benchmarks/mac_agent_bench/README.md).
+**Sweep 2: `mac-use 0.1.15` vs `Godspeed 2.2.3` vs `Faster Mac Use 1.1.0` (99 trials, `n=3` across all 11 tasks, [`head_to_head_fmu_godspeed_2026-12-29.json`](benchmarks/mac_agent_bench/head_to_head_fmu_godspeed_2026-12-29.json)):**
+
+| Metric (33 trials each, 11 tasks) | `mac-use 0.1.15` | `godspeed 2.2.3` | `faster-mac-use 1.1.0` |
+| --- | ---: | ---: | ---: |
+| Passed | **33 / 33 (100.0%)** | 25 / 33 (75.8%) | 22 / 33 (66.7%) |
+| Median / mean wall time | **12.00 s** / **16.96 s** | 35.90 s / 51.50 s | 87.70 s / 114.23 s |
+| Total / median provider-billed cost | **$1.8673** / **$0.0344** | $9.8211 / $0.1281 | $17.2093* / $0.3382 |
+| Total turns / tool calls | **221** / **188** | 445 / 412 | 654 / 589 |
+| Focus switches / cursor moves | **0 / 0** (0 px) | 6 / 5 (158 px) | 19 / 0 (0 px) |
+| Upfront MCP `tools/list` / runtime deps | **738 tok (6 tools)** / **0** | 5,662 tok (17 tools) / 0 (Swift) | 2,966 tok (4 tools) / 12 Python pkgs |
+
+Excluded identically from all arms: `03-calendar-event` (`setup.sh` timeout in an earlier run), `05-mail-draft`, `06-settings-reduce-motion`, `09-windows-halves`, and `11-spotify-play`. Individual tasks where competitors won (`hunch-mcp` on `02`/`17`/`19` wall and `01`/`02`/`13` cost; `godspeed` on `17-grocery-edit` `26.8 s` / `$0.29` vs `53.7 s` / `$0.58`; `faster-mac-use` `1/3` on `14-web-heading` had a `27.1 s` all-trial median due to two failed trials vs `89.6 s` on its passing trial) plus setup details (Godspeed without optional Chrome extension; varied non-counterbalanced pass order with FMU passes 2-3 re-run sequentially last after `fmu --resume`; `*` = 1 timeout floor) are detailed in [`benchmarks/mac_agent_bench/README.md`](benchmarks/mac_agent_bench/README.md).
 
 ## Reproduce the benchmarks
 

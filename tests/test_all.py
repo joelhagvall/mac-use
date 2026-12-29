@@ -419,6 +419,10 @@ def test_ax_onscreen_rows_and_click_inspect():
             assert (rc, val) == (0, "sidebar-btn") and vis_ms < full_ms / 2, (rc, val, vis_ms, full_ms)
             assert get("^(row-590|Sidebar)$", "--visible")[:2] == (0, "sidebar-btn")
             assert get("--id", "row-590", "--visible")[0] == 3
+            # v0.1.12 C1/G6/C7: --done-when covers split-view sidebars WITHOUT --all-panes (positive id, failing absent on Sidebar, AND passing absent on missing text)!
+            assert run([AX_BIN, "batch", app, "[]", "--no-activate", *win, "--done-when", '{"id":"sidebar-btn","timeout":1}'])[0].returncode == 0
+            assert run([AX_BIN, "batch", app, "[]", "--no-activate", *win, "--done-when", '{"absent":"Sidebar","timeout":0}'])[0].returncode == 3
+            assert run([AX_BIN, "batch", app, "[]", "--no-activate", *win, "--done-when", '{"absent":"DEFINITELY_NOT_IN_WINDOW_XYZ","timeout":0}'])[0].returncode == 0
 
             # v0.1.8: screenshot --grid + click-xy/drag-xy --app bounds & dry-run coordinate translation on live AX fixture
             shot_png = os.path.join(td, "ax_shot_grid.png")
@@ -9067,6 +9071,14 @@ def test_v019_ax_batch_and_click_diff():
                               {"op": "click", "id": "quote"},
                           ]), env=env_sd1, timeout=15)[0]
             assert p_ax_dw.returncode == 0 and "[done-when ok]" in p_ax_dw.stdout, (p_ax_dw.returncode, p_ax_dw.stdout, p_ax_dw.stderr)
+            # G3 (signoff): --done-when 'title' matches ONLY ControlInfo.title (NOT AXIdentifier like 'output'!), and C1/G6 works WITHOUT --all-panes!
+            p_ax_title_id = run([AX_BIN, "batch", f"pid:{pid}", "[]", "--no-activate",
+                                 "--done-when", '{"title":"^output$","timeout":0}'], env=env_sd1, timeout=10)[0]
+            assert p_ax_title_id.returncode == 3, (p_ax_title_id.returncode, p_ax_title_id.stdout)
+            p_ax_nopanes = run([AX_BIN, "batch", f"pid:{pid}", "[]", "--no-activate",
+                                "--done-when", '{"id":"output","value":"AxDone quote 84","timeout":1}'], env=env_sd1, timeout=10)[0]
+            assert p_ax_nopanes.returncode == 0, (p_ax_nopanes.returncode, p_ax_nopanes.stdout, p_ax_nopanes.stderr)
+
             # G13: warm daemon isolates MAC_USE_STATE_DIR per client (sd1 sees ax-ok, sd2 does NOT)
             assert run([AX_BIN, "inspect-resume", "ax-ok"], env=env_sd1, timeout=10)[0].returncode == 0
             assert run([AX_BIN, "inspect-resume", "ax-ok"], env=env_sd2, timeout=10)[0].returncode == 2
@@ -9509,6 +9521,8 @@ def test_v0112_mcp_done_when_and_resumable_checkpoints():
   <button id="cancel-enabled">Cancel</button>
   <button id="save-disabled" disabled>Save</button>
   <button id="aria-cp-cb" role="checkbox" aria-checked="false">Async CP</button>
+  <button id="dbl-dis-btn" onclick="this.disabled=true; window._dblHits=(window._dblHits||0)+1;">DblDisable</button>
+  <iframe id="abs-ifr" srcdoc="<p>IFRAME_PENDING_TXT</p>"></iframe>
   <button id="confirm-btn" onclick="setTimeout(()=>{document.getElementById('status-box').textContent='ORDER_CONFIRMED'; document.getElementById('spinner').remove();}, 60)">Apply Filter</button>
   <button id="once-btn" onclick="window._onceCount++; document.getElementById('once-out').textContent='STEP0_RAN_' + window._onceCount;">Run Once</button>
   <div id="once-out">INIT</div>
@@ -9631,6 +9645,26 @@ window._buyHits = 0;
             # C3: absent checks whole page (fails while #spinner "Loading..." is visible outside #status-box!)
             p_c3_fail = cc("batch", "active", "[]", "--done-when", '{"selector":"#status-box","absent":"Loading","timeout":0}')
             assert p_c3_fail.returncode == 3 and "absent" in json.loads(p_c3_fail.stdout)["doneWhen"]["failedChecks"], p_c3_fail.stdout
+            # G2 (signoff): absent MUST catch text inside same-origin iframe!
+            p_g2_ifr = cc("batch", "active", "[]", "--done-when", '{"absent":"IFRAME_PENDING_TXT","timeout":0}')
+            assert p_g2_ifr.returncode == 3 and "absent" in json.loads(p_g2_ifr.stdout)["doneWhen"]["failedChecks"], p_g2_ifr.stdout
+
+            # G1 (signoff): DOM dblclick that disables after click 1 marks checkpoint 'indeterminate' so resume refuses replay!
+            p_g1_dbl = cc("batch", "active", json.dumps([
+                {"op": "dblclick", "selector": "#dbl-dis-btn"},
+            ]), "--checkpoint", "cp-dbldis")
+            assert p_g1_dbl.returncode == 3 and json.loads(p_g1_dbl.stdout).get("indeterminate") is True, p_g1_dbl.stdout
+            assert json.loads(cc("inspect-resume", "cp-dbldis").stdout)["status"] == "indeterminate"
+            assert cc("resume", "cp-dbldis").returncode == 3 and json.loads(cc("resume", "cp-dbldis").stdout).get("error") == "CHECKPOINT_INDETERMINATE"
+
+            # G5 (signoff): --wait-until runs BEFORE --done-when so absent sees the post-wait state AND verified:true proves wait-until completed first!
+            p_g5_ord = cc("batch", "active", json.dumps([
+                {"op": "click", "selector": "#once-btn"},
+            ]), "--wait-until", "STEP0_RAN_", "--done-when", '{"absent":"STEP0_RAN_","timeout":0.1}')
+            g5_j = json.loads(p_g5_ord.stdout)
+            assert p_g5_ord.returncode == 3 and g5_j.get("error") == "DONE_WHEN_FAILED" and g5_j.get("verified") is True, g5_j
+            assert cc("eval", "active", "window._onceCount=0;document.getElementById('once-out').textContent='INIT';1").returncode == 0
+
             # C3: selector=#spinner state=gone + whole-page text=ORDER_CONFIRMED + absent=PROCESSING passes after 60ms click!
             p_dw_ok = cc("batch", "active", json.dumps([
                 {"op": "click", "selector": "#confirm-btn"},
@@ -9777,16 +9811,20 @@ window._buyHits = 0;
             p_c19_ok = cc("resume", "cp-c19")
             assert p_c19_ok.returncode == 0 and cc("eval", ir_mid_j["tabId"], "window._lateXy").stdout.strip() == "1", p_c19_ok.stdout
 
-            # G4: Navigation error containing a URL with secret query/fragment is scrubbed in saved error and inspect-resume (JSON + compact)!
-            p_nav_err = cc("batch", ir_mid_j["tabId"], json.dumps([
-                {"op": "navigate", "url": "http://127.0.0.1:1/bad?secret=NavSecretTok99#NavFrag99"},
-            ]), "--timeout", "3", "--checkpoint", "cp-naverr")
-            assert p_nav_err.returncode != 0, p_nav_err.stdout
-            nav_disk_j = json.loads(Path(os.path.join(state_dir, "checkpoints", "chrome-cp-naverr.json")).read_text(encoding="utf-8"))
-            assert "NavSecretTok99" not in nav_disk_j.get("error", "") and "NavFrag99" not in nav_disk_j.get("error", ""), nav_disk_j
-            p_ir_ne = cc("inspect-resume", "cp-naverr")
-            p_ir_nec = cc("inspect-resume", "cp-naverr", "--compact")
-            assert "NavSecretTok99" not in p_ir_ne.stdout and "NavSecretTok99" not in p_ir_nec.stdout and "NavFrag99" not in p_ir_ne.stdout, (p_ir_ne.stdout, p_ir_nec.stdout)
+            # C5/G4/C8 (signoff): Navigation errors with spaces, uppercase HTTP://, IPv6, comma/apostrophe omit raw URL completely in saved error and inspect-resume!
+            for nav_cp, nav_u, nav_sec in (
+                ("cp-naverr", "http://[::1]:1/bad?q=two words&ids=1,2'x&secret=NavSecretTok99#NavFrag99", "NavSecretTok99"),
+                ("cp-naverr-up", "HTTP://[::1]:1/bad?secret=UpperSecretTok99", "UpperSecretTok99"),
+            ):
+                p_nav_err = cc("batch", ir_mid_j["tabId"], json.dumps([
+                    {"op": "navigate", "url": nav_u},
+                ]), "--timeout", "3", "--checkpoint", nav_cp)
+                assert p_nav_err.returncode != 0, p_nav_err.stdout
+                nav_disk_j = json.loads(Path(os.path.join(state_dir, "checkpoints", f"chrome-{nav_cp}.json")).read_text(encoding="utf-8"))
+                assert nav_sec not in nav_disk_j.get("error", "") and "NavFrag99" not in nav_disk_j.get("error", ""), nav_disk_j
+                p_ir_ne = cc("inspect-resume", nav_cp)
+                p_ir_nec = cc("inspect-resume", nav_cp, "--compact")
+                assert nav_sec not in p_ir_ne.stdout and nav_sec not in p_ir_nec.stdout and "NavFrag99" not in p_ir_ne.stdout, (p_ir_ne.stdout, p_ir_nec.stdout)
             assert cc("navigate", ir_mid_j["tabId"], f"http://127.0.0.1:{hport}/lab", "--wait").returncode == 0
 
             # G1: Closed saved tabId must NOT fall back to another tab with the same URL/title, and leaves checkpoint resumable!

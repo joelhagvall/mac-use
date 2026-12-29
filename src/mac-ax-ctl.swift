@@ -3887,9 +3887,26 @@ func parseAxDoneWhenSpec(_ rawJSON: String) throws -> AxDoneWhenSpec {
     if idf == nil && tf == nil && vf == nil && txt == nil && abs == nil {
         try fail("--done-when requires at least one of 'id', 'title', 'value', 'text', or 'absent'", code: 1)
     }
-    // C2/G2: Compile control matcher upfront so invalid regex in 'title' fails with exit 1 before any mutation.
+    // C2/G2/G3: Compile title regex upfront matching ONLY ControlInfo.title (not AXIdentifier/AXDescription),
+    // alongside exact idFilter and roleFilter checks.
     let needControl = (idf != nil || tf != nil || rf != nil || vf != nil)
-    let matcher: ((ControlInfo) -> Bool)? = needControl ? try makeMatcher(pattern: tf, idFilter: idf, roleFilter: rf) : nil
+    var titleRegex: NSRegularExpression? = nil
+    if let tpat = tf {
+        do {
+            titleRegex = try NSRegularExpression(pattern: tpat, options: [.caseInsensitive])
+        } catch {
+            try fail("Invalid regex '\(tpat)' in --done-when 'title': \(error.localizedDescription)", code: 1)
+        }
+    }
+    let matcher: ((ControlInfo) -> Bool)? = needControl ? { c in
+        if let idNeed = idf, c.id != idNeed { return false }
+        if let roleNeed = rf, c.role != roleNeed { return false }
+        if let re = titleRegex {
+            let rng = NSRange(c.title.startIndex..<c.title.endIndex, in: c.title)
+            if re.firstMatch(in: c.title, options: [], range: rng) == nil { return false }
+        }
+        return true
+    } : nil
     return AxDoneWhenSpec(raw: obj, idFilter: idf, titleFilter: tf, roleFilter: rf, valueFilter: vf, field: fld, textFilter: txt, absentFilter: abs, timeoutSec: timeoutSec, ctrlMatcher: matcher)
 }
 
@@ -4050,9 +4067,7 @@ func saveAxCheckpoint(
 func evaluateAxDoneWhen(
     axApp: AXUIElement,
     appName: String,
-    preferredWindow: AXUIElement?,
     windowFilter: String?,
-    allPanes: Bool,
     maxNodes: Int,
     spec: AxDoneWhenSpec,
     cancelCheck: () -> String?
@@ -4069,17 +4084,18 @@ func evaluateAxDoneWhen(
             lastFailed = ["cancelled"]
             break
         }
+        // G7: Enforce deadline before starting additional polls (always allow 1 poll for timeout:0).
+        if polls > 0 && (spec.timeoutSec == 0.0 || nowMs() >= deadline) {
+            break
+        }
         polls += 1
         var failed: [String] = []
-        let win: AXUIElement?
-        if let pw = preferredWindow {
-            win = pw
-        } else {
-            win = try? pickWindow(appElement: axApp, appName: appName, windowFilter: windowFilter).0
-        }
+        // C2: Always re-resolve the live window via pickWindow so closed dialogs or newly opened windows are followed.
+        let win = try? pickWindow(appElement: axApp, appName: appName, windowFilter: windowFilter).0
         if let w = win {
-            // C1/G3: Scan up to maxNodes (not a hardcoded 200 cap) and treat hitLimit as incomplete for absent checks.
-            let res = scanWindow(window: w, allPanes: allPanes, maxNodes: maxNodes, limit: maxNodes, allRoles: true, pruneAbove: nil, filter: nil)
+            // C1/G3/G6: Always scan all panes (allPanes: true) up to maxNodes so split-view sidebars are never missed
+            // by either positive checks or absent checks even without --all-panes on the CLI.
+            let res = scanWindow(window: w, allPanes: true, maxNodes: maxNodes, limit: maxNodes, allRoles: true, pruneAbove: nil, filter: nil)
             if needControl, let m = spec.ctrlMatcher {
                 var matchedCtrl: ControlInfo? = nil
                 for c in res.controls {
@@ -4113,18 +4129,25 @@ func evaluateAxDoneWhen(
                 if !found { failed.append("text") }
             }
             if let absNeedle = spec.absentFilter {
+                let textBearingRoles: Set<String> = [
+                    "AXStaticText", "AXTextField", "AXTextArea", "AXComboBox",
+                    "AXSearchField", "AXWebArea", "AXCell", "AXRow", "AXLink", "AXHeading"
+                ]
                 var found = false
                 var valueReadErrors = 0
                 for c in res.controls {
                     if c.haystack.contains(absNeedle) || c.title.contains(absNeedle) || c.desc.contains(absNeedle) {
                         found = true; break
                     }
-                    // G3: Read AXValue explicitly (not 'auto', which falls back to AXTitle/AXDescription and masks hard AXValue read errors).
+                    // G3/C6: Read AXValue explicitly; ignore benign .attributeUnsupported/.noValue/.illegalArgument
+                    // and SwiftUI non-text-bearing .failure (-25200), while treating .cannotComplete and text-bearing .failure as hard errors.
                     let (valRaw, valErr) = fetchSingleAttributeChecked(c.element, kAXValueAttribute)
                     if valErr == .success {
                         if stringValue(of: valRaw).contains(absNeedle) { found = true; break }
-                    } else if valErr != .attributeUnsupported && valErr != .noValue {
-                        valueReadErrors += 1
+                    } else if valErr != .attributeUnsupported && valErr != .noValue && valErr != .illegalArgument {
+                        if valErr != .failure || textBearingRoles.contains(c.role) {
+                            valueReadErrors += 1
+                        }
                     }
                 }
                 if found || res.truncated || res.hitLimit || res.readErrors > 0 || valueReadErrors > 0 {
@@ -4136,11 +4159,18 @@ func evaluateAxDoneWhen(
         }
         lastFailed = failed
         if failed.isEmpty {
+            // G7: Reject late passes after a non-zero timeout has already expired.
+            if spec.timeoutSec > 0.0 && nowMs() > deadline {
+                lastFailed = ["timeout"]
+                break
+            }
             passed = true
             break
         }
         if spec.timeoutSec == 0.0 || nowMs() >= deadline { break }
-        usleep(50_000)
+        let remMs = deadline - nowMs()
+        if remMs <= 0 { break }
+        usleep(useconds_t(min(50.0, remMs) * 1000.0))
     }
     return [
         "passed": passed,
@@ -4620,8 +4650,7 @@ func executeAxBatch(
     if failedStep == nil, let dw = doneWhen {
         let dwRes = evaluateAxDoneWhen(
             axApp: axApp, appName: appName,
-            preferredWindow: isBackgroundTarget ? lastStepWindow : nil,
-            windowFilter: windowFilter, allPanes: allPanes, maxNodes: maxNodes, spec: dw, cancelCheck: cancelCheck
+            windowFilter: windowFilter, maxNodes: maxNodes, spec: dw, cancelCheck: cancelCheck
         )
         doneWhenResult = dwRes
         if (dwRes["passed"] as? Bool) != true {

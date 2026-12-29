@@ -1672,8 +1672,10 @@
       el.dispatchEvent(new win.MouseEvent('click', upOpts));
     }
     if (isDouble === true) {
+      // G1: Click 1 has already been delivered; any failure before dblclick completes is indeterminate for checkpoint resume.
+      const markIndet = (errObj, delivered) => (errObj ? Object.assign({}, errObj, { indeterminate: true, clicksDelivered: delivered }) : null);
       const preDblErr = recheckBeforeNext();
-      if (preDblErr) return preDblErr;
+      if (preDblErr) return markIndet(preDblErr, 1);
       const d2Down = Object.assign({}, common, { detail: 2 });
       const d2Up = Object.assign({}, upOpts, { detail: 2 });
       if (typeof win.PointerEvent === 'function') {
@@ -1681,16 +1683,16 @@
       }
       el.dispatchEvent(new win.MouseEvent('mousedown', d2Down));
       const midDblErr = recheckBeforeNext();
-      if (midDblErr) return midDblErr;
+      if (midDblErr) return markIndet(midDblErr, 1);
       if (typeof win.PointerEvent === 'function') {
         el.dispatchEvent(new win.PointerEvent('pointerup', d2Up));
       }
       el.dispatchEvent(new win.MouseEvent('mouseup', d2Up));
       const postDblErr = recheckBeforeNext();
-      if (postDblErr) return postDblErr;
+      if (postDblErr) return markIndet(postDblErr, 1);
       el.dispatchEvent(new win.MouseEvent('click', d2Up));
       const preDblEventErr = recheckBeforeNext();
-      if (preDblEventErr) return preDblEventErr;
+      if (preDblEventErr) return markIndet(preDblEventErr, 2);
       el.dispatchEvent(new win.MouseEvent('dblclick', d2Up));
     }
     return null;
@@ -4183,6 +4185,8 @@
     if (resObj && resObj.error) bOut.error = resObj.error;
     if (resObj && resObj.blocked) bOut.blocked = true;
     if (resObj && resObj.reason) bOut.reason = resObj.reason;
+    if (resObj && resObj.indeterminate) bOut.indeterminate = true;
+    if (resObj && resObj.clicksDelivered) bOut.clicksDelivered = resObj.clicksDelivered;
     if (resObj && resObj.blocked && resObj.reason === 'SUBMIT_GUARD') {
       bOut.hint = 'Pass --allow-submit on CLI AND "allowSubmit": true on this step';
     }
@@ -5267,6 +5271,13 @@
         if (cur.shadowRoot) {
           const sk = cur.shadowRoot.childNodes;
           for (let i = 0; i < sk.length; i++) walkRaw(sk[i], d + 1);
+        }
+        // G2: Traverse accessible same-origin iframes with the same depth limit so absent/gone never misses iframe text.
+        if (tg === 'IFRAME' || tg === 'FRAME') {
+          try {
+            const idoc = cur.contentDocument;
+            if (idoc && (idoc.body || idoc.documentElement)) walkRaw(idoc.body || idoc.documentElement, d + 1);
+          } catch (e) {}
         }
         const kids = cur.childNodes;
         // C23: Only increment depth across shadow roots (matching walkText) so deep SPA trees >24 levels are never truncated.

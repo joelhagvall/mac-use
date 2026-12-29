@@ -4168,14 +4168,30 @@ static void sanitizeCheckpointError(const char *err, char *out, size_t outSz) {
         snprintf(out, outSz, "wait-until timed out");
         return;
     }
-    // G4: Scrub query/fragment/userinfo from any embedded URL in error text (e.g. navigation errors).
+    // G4/C8: Omit raw URLs from saved navigation errors completely (prevents leaks via spaces, uppercase HTTP://, or exotic params).
+    if (!strncmp(err, "Navigation failed for ", 22)) {
+        const char *ne = strstr(err, "net::");
+        if (ne) {
+            size_t n = 0;
+            while (ne[n] && !isspace((unsigned char)ne[n]) && n < 120) n++;
+            snprintf(out, outSz, "Navigation failed: %.*s", (int)n, ne);
+        } else {
+            snprintf(out, outSz, "Navigation failed");
+        }
+        return;
+    }
+    if (!strncmp(err, "Timed out navigating to ", 24) || !strncmp(err, "Navigation timed out", 20)) {
+        snprintf(out, outSz, "Navigation timed out");
+        return;
+    }
+    // Generic fallback: case-insensitively scrub query/fragment/userinfo from any embedded URL.
     size_t di = 0;
     const char *p = err;
     while (*p && di + 1 < outSz) {
         const char *u = NULL;
-        const char *h1 = strstr(p, "https://");
-        const char *h2 = strstr(p, "http://");
-        const char *h3 = strstr(p, "file://");
+        const char *h1 = strcasestr(p, "https://");
+        const char *h2 = strcasestr(p, "http://");
+        const char *h3 = strcasestr(p, "file://");
         if (h1 && (!u || h1 < u)) u = h1;
         if (h2 && (!u || h2 < u)) u = h2;
         if (h3 && (!u || h3 < u)) u = h3;
@@ -4191,7 +4207,7 @@ static void sanitizeCheckpointError(const char *err, char *out, size_t outSz) {
         memcpy(out + di, p, pre);
         di += pre;
         const char *ue = u;
-        while (*ue && !isspace((unsigned char)*ue) && *ue != '"' && *ue != '\'' && *ue != ')' && *ue != ']') ue++;
+        while (*ue && !isspace((unsigned char)*ue) && *ue != '"') ue++;
         size_t ulen = (size_t)(ue - u);
         char rawU[1024], cleanU[1024];
         if (ulen >= sizeof(rawU)) ulen = sizeof(rawU) - 1;
@@ -4820,7 +4836,39 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
         if (lastChunkUrl) jSet(out, "url", jCopy(lastChunkUrl));
         if (!sawAsyncOp && domChunks == 1 && firstCoalesced > 0) jSet(out, "coalesced", jInt(firstCoalesced));
         if (anyUnsettled) jSet(out, "settled", jBool(false));
-        if (doneWhen) {
+        if (waitUntil && *waitUntil) {
+            // G5: Evaluate --wait-until BEFORE --done-when so absent/postcondition checks inspect the post-wait state.
+            if (!connOk || waitDesync) {
+                const char *emsg = gErr ? gErr : "CDP connection degraded before wait-until";
+                jSet(out, "ok", jBool(false));
+                jSet(out, "error", jStr(emsg));
+            } else {
+                Buf noop = {0};
+                bufStr(&noop, "JSON.stringify({ok:true})");
+                const Buf *wuSnap = (doneWhen == NULL && snapJs && snapJs->n > 0) ? snapJs : NULL;
+                J *wr = execActionWithSettleOnConn(c, defaultTimeout, dl, &noop, wuSnap, settleMode, waitUntil, &connOk);
+                free(noop.p);
+                batchSettleArmed = false;
+                if (!wr) {
+                    connOk = false;
+                    jSet(out, "ok", jBool(false));
+                    jSet(out, "error", jStr(gErr ? gErr : "wait-until failed"));
+                } else {
+                    if (!jTruthy(jGet(wr, "ok"))) {
+                        jSet(out, "ok", jBool(false));
+                        if (jGet(wr, "error")) jSet(out, "error", jCopy(jGet(wr, "error")));
+                    }
+                    if (jGet(wr, "settled")) jSet(out, "settled", jBool(!anyUnsettled && jTruthy(jGet(wr, "settled"))));
+                    if (jGet(wr, "settleMs")) jSet(out, "settleMs", jCopy(jGet(wr, "settleMs")));
+                    if (jGet(wr, "verified")) jSet(out, "verified", jCopy(jGet(wr, "verified")));
+                    if (jGet(wr, "waitedMs")) jSet(out, "waitedMs", jCopy(jGet(wr, "waitedMs")));
+                    if (jGet(wr, "timeout")) jSet(out, "timeout", jCopy(jGet(wr, "timeout")));
+                    if (jGet(wr, "snapshot")) jSet(out, "snapshot", jCopy(jGet(wr, "snapshot")));
+                    if (jGet(wr, "snapshotError")) jSet(out, "snapshotError", jCopy(jGet(wr, "snapshotError")));
+                }
+            }
+        }
+        if (jTruthy(jGet(out, "ok")) && doneWhen) {
             // C4/G9: Never silently skip doneWhen when the connection degraded; fail explicitly with DONE_WHEN_FAILED.
             if (!connOk || waitDesync) {
                 J *dwRes = jNew(J_OBJ);
@@ -4857,41 +4905,17 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
             }
         }
         if (!jTruthy(jGet(out, "ok"))) {
-            // doneWhen failed; skip trailing waitUntil/snapshot already handled above
+            // waitUntil or doneWhen failed; trailing snapshot on error already handled above
         } else if (!connOk || waitDesync) {
-            if ((waitUntil && *waitUntil) || (snapJs && snapJs->n > 0)) {
+            if (snapJs && snapJs->n > 0 && !jGet(out, "snapshot")) {
                 const char *emsg = gErr ? gErr : "CDP connection degraded before trailing snapshot";
                 jSet(out, "ok", jBool(false));
                 jSet(out, "error", jStr(emsg));
-                if (snapJs && snapJs->n > 0) {
-                    jSet(out, "settled", jBool(false));
-                    jSet(out, "snapshot", jNew(J_NULL));
-                    jSet(out, "snapshotError", jStr(emsg));
-                }
+                jSet(out, "settled", jBool(false));
+                jSet(out, "snapshot", jNew(J_NULL));
+                jSet(out, "snapshotError", jStr(emsg));
             }
-        } else if (waitUntil && *waitUntil) {
-            Buf noop = {0};
-            bufStr(&noop, "JSON.stringify({ok:true})");
-            J *wr = execActionWithSettleOnConn(c, defaultTimeout, dl, &noop, snapJs, settleMode, waitUntil, &connOk);
-            free(noop.p);
-            if (!wr) {
-                connOk = false;
-                jSet(out, "ok", jBool(false));
-                jSet(out, "error", jStr(gErr ? gErr : "wait-until failed"));
-            } else {
-                if (!jTruthy(jGet(wr, "ok"))) {
-                    jSet(out, "ok", jBool(false));
-                    if (jGet(wr, "error")) jSet(out, "error", jCopy(jGet(wr, "error")));
-                }
-                if (jGet(wr, "settled")) jSet(out, "settled", jBool(!anyUnsettled && jTruthy(jGet(wr, "settled"))));
-                if (jGet(wr, "settleMs")) jSet(out, "settleMs", jCopy(jGet(wr, "settleMs")));
-                if (jGet(wr, "verified")) jSet(out, "verified", jCopy(jGet(wr, "verified")));
-                if (jGet(wr, "waitedMs")) jSet(out, "waitedMs", jCopy(jGet(wr, "waitedMs")));
-                if (jGet(wr, "timeout")) jSet(out, "timeout", jCopy(jGet(wr, "timeout")));
-                if (jGet(wr, "snapshot")) jSet(out, "snapshot", jCopy(jGet(wr, "snapshot")));
-                if (jGet(wr, "snapshotError")) jSet(out, "snapshotError", jCopy(jGet(wr, "snapshotError")));
-            }
-        } else if (snapJs && snapJs->n > 0) {
+        } else if (snapJs && snapJs->n > 0 && !jGet(out, "snapshot")) {
             bool settled = !anyUnsettled;
             long long settleMs = 0;
             if (batchSettleArmed) {
@@ -4983,6 +5007,30 @@ static J *openTabExactIdDl(const Client *cl, const char *tabId, Conn *c, bool *b
     bool opened = deadline > 0 ? wsOpenDl(c, jText(jGet(tab, "wsUrl")), remWs, deadline) : wsOpen(c, jText(jGet(tab, "wsUrl")), cl->timeout);
     if (opened && deadline > 0) c->deadline = 0;
     return opened ? tab : NULL;
+}
+
+static double computeBatchTimeout(const J *steps, const J *doneWhen, double baseTimeout) {
+    double declared = 0.0;
+    for (const J *st = steps ? steps->first : NULL; st; st = st->next) {
+        const char *sop = jText(jGet(st, "op"));
+        if (!strcmp(sop, "sleep")) {
+            J *mv = jGet(st, "ms");
+            if (mv && mv->type == J_NUM && mv->s) declared += strtod(mv->s, NULL) / 1000.0;
+        } else if (!strcmp(sop, "wait")) {
+            J *tv = jGet(st, "timeout");
+            declared += (tv && tv->type == J_NUM && tv->s) ? strtod(tv->s, NULL) : 10.0;
+        } else if (!strcmp(sop, "navigate")) {
+            declared += 15.0;
+        }
+    }
+    if (doneWhen) {
+        J *dtv = jGet(doneWhen, "timeout");
+        declared += (dtv && dtv->type == J_NUM && dtv->s) ? strtod(dtv->s, NULL) : 5.0;
+    }
+    if (declared + 5.0 > baseTimeout) {
+        return (declared + 5.0 < 120.0) ? (declared + 5.0) : 120.0;
+    }
+    return baseTimeout;
 }
 
 static J *execAsyncBatch(const Client *cl, const char *target, const J *steps, bool allowSubmit,
@@ -6105,29 +6153,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         J *out = NULL;
         char resolvedTabId[256] = "";
         if (checkpointStr != NULL || doneWhenSpec != NULL || batchHasAsyncStep(parsedBatch) || (settleMode == SETTLE_ADAPTIVE && batchHasMidReadAfterMut(parsedBatch))) {
-            double effBatchTimeout = cmdTimeout;
-            if (!timeoutStr) {
-                double declared = 0.0;
-                for (J *st = parsedBatch->first; st; st = st->next) {
-                    const char *sop = jText(jGet(st, "op"));
-                    if (!strcmp(sop, "sleep")) {
-                        J *mv = jGet(st, "ms");
-                        if (mv && mv->type == J_NUM && mv->s) declared += strtod(mv->s, NULL) / 1000.0;
-                    } else if (!strcmp(sop, "wait")) {
-                        J *tv = jGet(st, "timeout");
-                        declared += (tv && tv->type == J_NUM && tv->s) ? strtod(tv->s, NULL) : 10.0;
-                    } else if (!strcmp(sop, "navigate")) {
-                        declared += 15.0;
-                    }
-                }
-                if (doneWhenSpec) {
-                    J *dtv = jGet(doneWhenSpec, "timeout");
-                    declared += (dtv && dtv->type == J_NUM && dtv->s) ? strtod(dtv->s, NULL) : 5.0;
-                }
-                if (declared + 5.0 > effBatchTimeout) {
-                    effBatchTimeout = (declared + 5.0 < 120.0) ? (declared + 5.0) : 120.0;
-                }
-            }
+            double effBatchTimeout = timeoutStr ? cmdTimeout : computeBatchTimeout(parsedBatch, doneWhenSpec, cmdTimeout);
             Buf snapJs = {0};
             if (wantSnap) buildSnapshotExpr(&snapJs, interactive, diff, compact, maxStr, max, refsStr, refs);
             if (checkpointStr) {
@@ -6336,29 +6362,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         for (int pi = 0; pi < (int)prevDone; pi++) jPush(fullSteps, jSet(jNew(J_OBJ), "op", jStr("completed")));
         for (J *rs = remSteps->first; rs; rs = rs->next) jPush(fullSteps, jCopy(rs));
         J *prevRec = jGet(doc, "completedReceipt");
-        double effBatchTimeout = cmdTimeout;
-        if (!timeoutStr) {
-            double declared = 0.0;
-            for (J *st = remSteps->first; st; st = st->next) {
-                const char *sop = jText(jGet(st, "op"));
-                if (!strcmp(sop, "sleep")) {
-                    J *mv = jGet(st, "ms");
-                    if (mv && mv->type == J_NUM && mv->s) declared += strtod(mv->s, NULL) / 1000.0;
-                } else if (!strcmp(sop, "wait")) {
-                    J *tv = jGet(st, "timeout");
-                    declared += (tv && tv->type == J_NUM && tv->s) ? strtod(tv->s, NULL) : 10.0;
-                } else if (!strcmp(sop, "navigate")) {
-                    declared += 15.0;
-                }
-            }
-            if (effDw) {
-                J *dtv = jGet(effDw, "timeout");
-                declared += (dtv && dtv->type == J_NUM && dtv->s) ? strtod(dtv->s, NULL) : 5.0;
-            }
-            if (declared + 5.0 > effBatchTimeout) {
-                effBatchTimeout = (declared + 5.0 < 120.0) ? (declared + 5.0) : 120.0;
-            }
-        }
+        double effBatchTimeout = timeoutStr ? cmdTimeout : computeBatchTimeout(remSteps, effDw, cmdTimeout);
         // G1/C8/G7: Open the exact saved CDP tabId (no URL/title fallback) BEFORE writing 'running',
         // so a closed tab or missing Chrome leaves the prior resumable checkpoint untouched.
         double dl = now() + effBatchTimeout;

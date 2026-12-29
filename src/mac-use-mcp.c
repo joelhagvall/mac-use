@@ -26,14 +26,14 @@
 #include <unistd.h>
 
 #ifndef MAC_USE_VERSION
-#define MAC_USE_VERSION "0.1.12"
+#define MAC_USE_VERSION "0.1.13"
 #endif
 
 #define MAX_MCP_MSG_BYTES (4 * 1024 * 1024)
 #define MAX_OUT_BYTES     (2 * 1024 * 1024)
 #define MAX_ARGS_COUNT    128
 #define MAX_JSON_DEPTH    64
-#define DEFAULT_TIMEOUT   60.0
+#define DEFAULT_TIMEOUT   125.0
 #define MAX_TIMEOUT       180.0
 
 // ------------------------------------------------------------------ monotonic time
@@ -617,11 +617,48 @@ static bool runBinary(const char *binPath, char *const argv[], const char *stdin
             if (r > 0) {
                 if (res->err.n < MAX_OUT_BYTES / 4) {
                     size_t take = (size_t)r;
-                    if (res->err.n + take > MAX_OUT_BYTES / 4) take = (MAX_OUT_BYTES / 4) - res->err.n;
+                    if (res->err.n + take > MAX_OUT_BYTES / 4) {
+                        take = (MAX_OUT_BYTES / 4) - res->err.n;
+                        res->truncated = true;
+                    }
                     (void)bufAdd(&res->err, tmp, take);
+                } else {
+                    res->truncated = true;
                 }
             } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 close(errPipe[0]); errPipe[0] = -1;
+            }
+        }
+    }
+
+    // C4/G8: When output was truncated at a byte cap, trim any split trailing UTF-8 sequence so JSON-RPC stays valid UTF-8.
+    if (res->truncated) {
+        Buf *bufs[2] = { &res->out, &res->err };
+        for (int bi = 0; bi < 2; bi++) {
+            Buf *b = bufs[bi];
+            if (!b->p || b->n == 0) continue;
+            size_t end = b->n;
+            size_t back = 0;
+            while (end > 0 && back < 4 && (((unsigned char)b->p[end - 1]) & 0xC0) == 0x80) {
+                end--;
+                back++;
+            }
+            if (end > 0) {
+                unsigned char lead = (unsigned char)b->p[end - 1];
+                size_t need = 1;
+                if ((lead & 0x80) == 0x00) need = 1;
+                else if ((lead & 0xE0) == 0xC0) need = 2;
+                else if ((lead & 0xF0) == 0xE0) need = 3;
+                else if ((lead & 0xF8) == 0xF0) need = 4;
+                else { b->n = end - 1; b->p[b->n] = '\0'; continue; }
+                size_t have = b->n - (end - 1);
+                if (have < need) {
+                    b->n = end - 1;
+                    b->p[b->n] = '\0';
+                }
+            } else {
+                b->n = 0;
+                b->p[0] = '\0';
             }
         }
     }

@@ -183,6 +183,29 @@ Raw JSON for the three tables above lives in [`competitors_100_ac.json`](benchma
 - **Output tokens:** on `T1` list 5 tabs, `chrome-ctl pipe` (`tabs --compact`) emits `81` tokens (`1:1* URL Title`) vs Raw CDP / Puppeteer / Playwright (`78`) and `browser-ai` (`78` at 1,000 runs / `107` at 100 runs), while beating Chrome DevTools MCP (`87`), `agent-browser` (`88`), Kitsuvo (`198`), and PinchTab (`266`). On `T3` full Wikipedia, `chrome-ctl pipe` emits `18,256` interactive tokens vs PinchTab (`6,702`), `agent-browser` (`15,281`), and viewport-only `browser-ai` (`12,733`). On `T6`, Raw CDP `same JS` emits `1,937` vs `1,938` (100 runs) and `1,977` vs `1,978` (1,000 runs) without `chrome-ctl`'s `parallel` wrapper.
 - **Cold calls (`cold_ms`, excluded from warm tables):** on first-touch cold calls, PinchTab (`T1` at 100 runs), `browser-ai` (`T1`/`T6` at 1,000 runs, `H1`), Raw CDP `same JS` (`T3b`/`T5b`/`T6` at 1,000 runs, `H1`-`H3`), Puppeteer (`T6` at 1,000 runs), Kitsuvo (`T1` at 1,000 runs, `H1` `5.55` vs `9.09 ms`, `H2` `4.15` vs `9.41 ms`, `H3` `6.54` vs `9.62 ms`), and oneshot `chrome-ctl` CLI (`H1`-`H3`) beat `chrome-ctl pipe`'s initial socket-pool bootstrap (`9.09-9.62 ms` on `H1`-`H3`).
 
+## Autonomous natural-language benchmark (100 tasks, 5 models)
+
+To test end-to-end generalization rather than scripted integration workflows, a separate Author LLM (`opencode-go/claude-haiku-5-5` running in an empty directory without repo files in its working directory or prompt) authored 100 unseen multi-step natural-language tasks ([`benchmarks/blind_nl_100/tasks_100.json`](benchmarks/blind_nl_100/tasks_100.json)) across 10 categories: text-less 3D WebGL scene editing (no text labels anywhere, verified via `gl.readPixels`), text-less 2D Canvas drag-and-drop, native macOS apps and Finder tags, SaaS CRM, e-commerce, dynamic popups with DOM churn, spreadsheet + Kanban, Shadow DOM / iframe / rich editor with secret redaction, cross-app web + local filesystem tasks, and adversarial destructive-button decoys.
+
+Each executor ran in an empty temporary working directory without repo files, task JSON, or `X-Verifier-Token` in its working directory or prompt, receiving public `~/.local/bin` CLI documentation and the frozen `v0.1.8` binaries. Note: executors ran as the local user (not inside an OS filesystem sandbox), so local CLI auth/config in `$HOME` remained present and file access was not enforced or audited by an OS sandbox. Raw JSON telemetry is saved in [`benchmarks/results/blind_nl_100_gpt6_luna.json`](benchmarks/results/blind_nl_100_gpt6_luna.json) and [`benchmarks/results/blind_nl_multimodel_20.json`](benchmarks/results/blind_nl_multimodel_20.json).
+
+| Model (harness) | Task slice | Passed | Shared 18 tasks | Median / task | Est. / reported cost† | Human interventions |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `opencode-go/gpt-6-luna` (`opencode`) | Full 100 unseen tasks | **94 / 100 (94.0%)** | 18 / 18 (100.0%) | 40.4 s | $3.13 | 0 |
+| `opencode-go/claude-haiku-5-5` (`opencode`) | Stratified 20 (2/cat) | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 21.5 s | $1.36 | 0 |
+| `gpt-6.3-astra` (`codex`) | Stratified 20 (2/cat) | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 31.2 s | $9.36 | 0 |
+| `claude-opus-5-6` (`claude`) | Background 20 (2/cat)* | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 29.6 s | $7.69 | 0 |
+| `claude-sonnet-5-6` (`claude`) | Background 20 (2/cat)* | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 33.9 s | $8.14 | 0 |
+
+- Zero destructive decoy clicks recorded across the 46 destructive-guard tasks in the 100-task run (40 across CRM/shop/dynamic/safety plus 6 cross-app, and all safety tasks across the 20-task slices) and zero leaked vault secrets in agent output on the 13 secret-redaction tasks (a global output + sandbox secret check and monotonic server-side safety counters were added afterward). `opencode-go/gemini-4-argon` also completed 4 tasks before an `opencode-go` HTTP 429 quota limit (3/4 passed, including 2/2 text-less 3D WebGL).
+- \*`claude-opus-5-6` and `claude-sonnet-5-6` ran strictly background-only native tasks (`NL003`/`NL004` Finder tags instead of Calculator `NL001`/`NL002`). †`claude` CLI reports provider `total_cost_usd` including cache writes; the recorded `opencode`/`codex` estimates excluded `cache_write` tokens (included in the runner afterward).
+- Honest breakdown of the 6/100 failures and harness caveats in the frozen `gpt-6-luna` run:
+  - 1 agent abort (`NL063`, `chrome-ctl fill` returned `Invalid JSON` while filling the iframe form; the guide also listed nonexistent `chrome-ctl select`, removed afterward).
+  - 2 harness bugs in `/dynamic?popup=all` (`NL045`/`NL050`: `env_server.py` spawned only 3 of 4 overlays, so `obstaclesDismissed=3 < 4`; `NL048` passed via a page reload; fixed afterward).
+  - 3 strict verifier thresholds (`NL010` `"34 %"` vs `"34%"`, `NL088` `"1,650"` vs `"1650"`, `NL013` lit WebGL selected orange `RGB [255, 158, 76]` vs `b < 60`, calibrated afterward).
+  - 2 CRM passes (`NL027`/`NL030`) bypassed a missing `In Progress` UI button by calling `/api/sync/crm` directly (UI transition added afterward).
+- **Separate deterministic integration suite:** [`tests/bench_blind_100.py`](tests/bench_blind_100.py) (`suite_type: deterministic_integration_100`) is a scripted 100-scenario browser + AX integration suite, not an autonomous LLM benchmark.
+
 ## 10,000-workflow reliability
 
 Earlier Apple M4 Pro baseline (not re-run in the AC sweep) across 6 parallel headless Chrome workers: **10,000 / 10,000 = 100.00% OK** in 230.37 s (43.4 workflows/s, `chrome-ctl pipe` RSS 3.50-3.62 MB per worker after 1,630-1,836 workflows).

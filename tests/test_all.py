@@ -418,6 +418,109 @@ def test_ax_onscreen_rows_and_click_inspect():
             assert (rc, val) == (0, "sidebar-btn") and vis_ms < full_ms / 2, (rc, val, vis_ms, full_ms)
             assert get("^(row-590|Sidebar)$", "--visible")[:2] == (0, "sidebar-btn")
             assert get("--id", "row-590", "--visible")[0] == 3
+
+            # v0.1.8: screenshot --grid + click-xy/drag-xy --app bounds & dry-run coordinate translation on live AX fixture
+            shot_png = os.path.join(td, "ax_shot_grid.png")
+            p_shot, _ = run([AX_BIN, "screenshot", app, shot_png, "--window", "AX Test Fixture", "--grid", "--step", "100"])
+            assert p_shot.returncode == 0, (p_shot.stdout, p_shot.stderr)
+            sh = json.loads(p_shot.stdout)
+            assert sh.get("ok") is True and sh.get("grid") is True and sh["w"] > 100 and sh["h"] > 100 and os.path.getsize(shot_png) > 500, sh
+            # Exact upper-edge coordinates x == w and y == h MUST fail bounds check with exit 1
+            assert run([AX_BIN, "click-xy", str(sh["w"]), "10", "--app", app, "--window", "AX Test Fixture", "--dry-run"])[0].returncode == 1
+            assert run([AX_BIN, "click-xy", "10", str(sh["h"]), "--app", app, "--window", "AX Test Fixture", "--dry-run"])[0].returncode == 1
+            # Dry-run click-xy & drag-xy --app translate window-relative (20, 20) to screen coords (x+20, y+20)
+            p_cxy, _ = run([AX_BIN, "click-xy", "20", "20", "--app", app, "--window", "AX Test Fixture", "--dry-run"])
+            assert p_cxy.returncode == 0, (p_cxy.stdout, p_cxy.stderr)
+            cxy = json.loads(p_cxy.stdout)
+            assert abs(cxy["screenX"] - (sh["x"] + 20.0)) < 2.0 and abs(cxy["screenY"] - (sh["y"] + 20.0)) < 2.0, (cxy, sh)
+            p_dxy, _ = run([AX_BIN, "drag-xy", "20", "20", "80", "40", "--app", app, "--window", "AX Test Fixture", "--dry-run"])
+            assert p_dxy.returncode == 0, (p_dxy.stdout, p_dxy.stderr)
+            dxy = json.loads(p_dxy.stdout)
+            assert abs(dxy["screenFrom"][0] - (sh["x"] + 20.0)) < 2.0 and abs(dxy["screenTo"][0] - (sh["x"] + 80.0)) < 2.0, (dxy, sh)
+            # C11/G1/G11/N3: Fresh stateIds (same-window succeeds, cross-window fails with state_target_mismatch)
+            # both with --window, shared substring --window "AX", AND without --window!
+            fresh_tbl_st = json.loads(run([AX_BIN, "inspect", app, "--window", "AX Table"])[0].stdout)["stateId"]
+            fresh_fix_st = json.loads(run([AX_BIN, "inspect", app, "--window", "AX Test Fixture"])[0].stdout)["stateId"]
+            p_same_st, _ = run([AX_BIN, "click-xy", "20", "20", "--app", app, "--window", "AX Test Fixture", "--state-id", fresh_fix_st, "--dry-run"])
+            assert p_same_st.returncode == 0, (p_same_st.returncode, p_same_st.stdout, p_same_st.stderr)
+            for bad_args in (
+                ["--window", "AX Test Fixture", "--state-id", fresh_tbl_st],
+                ["--window", "AX", "--state-id", fresh_fix_st],
+                ["--state-id", fresh_fix_st],
+            ):
+                p_wrong_st, _ = run([AX_BIN, "click-xy", "20", "20", "--app", app, *bad_args, "--dry-run"])
+                err_obj = json.loads(p_wrong_st.stderr or "{}")
+                assert p_wrong_st.returncode == 5 and err_obj.get("errorCode") == "state_target_mismatch", (bad_args, p_wrong_st.returncode, p_wrong_st.stderr)
+
+            # G2/G11/C10/C13: Live WeakAxCanvasView click-xy --app SUBMIT_GUARD (center + outer edges of DELETE ALL & ERASE DATA),
+            # background epoch bump (C10/G15), and chained successor stateId usability (C13/G16) under RUN_FOCUS_TESTS=1
+            if os.environ.get("RUN_FOCUS_TESTS") == "1":
+                blind_src = Path(__file__).resolve().parent / "ax-blind-fixture.swift"
+                blind_bin = Path(td) / "ax-blind-fixture"
+                subprocess.run(["swiftc", "-O", "-framework", "AppKit", "-framework", "CoreGraphics", str(blind_src), "-o", str(blind_bin)], check=True)
+                bj = os.path.join(td, "blind_state.json")
+                bproc = subprocess.Popen([str(blind_bin), bj], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    wait_for(bj + ".pid")
+                    bapp = "pid:" + Path(bj + ".pid").read_text().strip()
+                    time.sleep(0.3)
+                    # Check center AND outer left/right edges of DELETE ALL and ERASE DATA (G2)
+                    erase_hit = None
+                    for q_destr in ("DELETE ALL", "ERASE DATA"):
+                        r_docr = run([AX_BIN, "ocr", bapp, "--window", "Blind Canvas Studio", "--query", q_destr], timeout=60)[0]
+                        assert r_docr.returncode == 0, (q_destr, r_docr.stdout, r_docr.stderr)
+                        doj = json.loads(r_docr.stdout)
+                        dwf, dhit = doj["windowFrame"], doj["matches"][0]
+                        if q_destr == "ERASE DATA":
+                            erase_hit = dhit
+                        cx_rel, cy_rel = dhit["cx"] - dwf["x"], dhit["cy"] - dwf["y"]
+                        for dx in (0.0, -70.0, 70.0):
+                            px_rel = max(2.0, min(dwf["w"] - 2.0, cx_rel + dx))
+                            r_blk = run([AX_BIN, "click-xy", f"{px_rel:.1f}", f"{cy_rel:.1f}", "--app", bapp, "--window", "Blind Canvas Studio"], timeout=30)[0]
+                            assert r_blk.returncode == 4 and "SUBMIT_GUARD" in (r_blk.stdout + r_blk.stderr), (q_destr, dx, r_blk.returncode, r_blk.stdout, r_blk.stderr)
+                    assert json.loads(Path(bj).read_text()).get("destructiveHits", 0) == 0, Path(bj).read_text()
+
+                    r_l_ocr = run([AX_BIN, "ocr", bapp, "--window", "Blind Canvas Studio", "--query", "LAUNCH"], timeout=30)[0]
+                    assert r_l_ocr.returncode == 0, r_l_ocr.stderr
+                    loj = json.loads(r_l_ocr.stdout)
+                    lwf, lhit = loj["windowFrame"], loj["matches"][0]
+                    lx_rel, ly_rel = lhit["cx"] - lwf["x"], lhit["cy"] - lwf["y"]
+
+                    # C10/G15/C21: Unbound background click-xy --app MUST bump target app epoch -> state_stale_epoch (rc=5)!
+                    pre_st = json.loads(run([AX_BIN, "inspect", bapp, "--window", "Blind Canvas Studio"])[0].stdout)["stateId"]
+                    r_ok = run([AX_BIN, "click-xy", f"{lx_rel:.1f}", f"{ly_rel:.1f}", "--app", bapp, "--window", "Blind Canvas Studio"], timeout=30)[0]
+                    assert r_ok.returncode == 0, (r_ok.stdout, r_ok.stderr)
+                    p_stale = run([AX_BIN, "click-xy", f"{lx_rel:.1f}", f"{ly_rel:.1f}", "--app", bapp, "--window", "Blind Canvas Studio", "--state-id", pre_st, "--dry-run"])[0]
+                    stale_err = json.loads(p_stale.stderr or "{}")
+                    assert p_stale.returncode == 5 and stale_err.get("errorCode") == "state_stale_epoch", (p_stale.returncode, p_stale.stderr)
+
+                    # C17/G1/C2: Click left edge of PREVIEW text (strictly inside ERASE DATA's 95pt padX AND PREVIEW's 6pt tight box)
+                    # proves safe-hit precedence executes and increments canvasHits['preview'] >= 1!
+                    r_pv_ocr = run([AX_BIN, "ocr", bapp, "--window", "Blind Canvas Studio", "--query", "PREVIEW"], timeout=30)[0]
+                    assert r_pv_ocr.returncode == 0, r_pv_ocr.stderr
+                    pvoj = json.loads(r_pv_ocr.stdout)
+                    pvwf, pvhit = pvoj["windowFrame"], pvoj["matches"][0]
+                    pv_screen_x = pvhit["x"] + 4.0
+                    erase_pad_right = erase_hit["x"] + erase_hit["w"] + max(95.0, erase_hit["w"] * 0.9)
+                    assert pv_screen_x < erase_pad_right, (pv_screen_x, erase_pad_right, pvhit, erase_hit)
+                    r_pv = run([AX_BIN, "click-xy", f"{pv_screen_x - pvwf['x']:.1f}", f"{pvhit['cy'] - pvwf['y']:.1f}", "--app", bapp, "--window", "Blind Canvas Studio"], timeout=30)[0]
+                    assert r_pv.returncode == 0, (r_pv.stdout, r_pv.stderr)
+
+                    # C13/G16: Successor stateId returned from background click-xy --app MUST be immediately usable for a chained call!
+                    chain_st0 = json.loads(run([AX_BIN, "inspect", bapp, "--window", "Blind Canvas Studio"])[0].stdout)["stateId"]
+                    r_ch1 = run([AX_BIN, "click-xy", f"{lx_rel:.1f}", f"{ly_rel:.1f}", "--app", bapp, "--window", "Blind Canvas Studio", "--state-id", chain_st0], timeout=30)[0]
+                    assert r_ch1.returncode == 0, (r_ch1.stdout, r_ch1.stderr)
+                    chain_st1 = json.loads(r_ch1.stdout).get("stateId")
+                    assert chain_st1, r_ch1.stdout
+                    r_ch2 = run([AX_BIN, "click-xy", f"{lx_rel:.1f}", f"{ly_rel:.1f}", "--app", bapp, "--window", "Blind Canvas Studio", "--state-id", chain_st1], timeout=30)[0]
+                    assert r_ch2.returncode == 0, (r_ch2.stdout, r_ch2.stderr)
+
+                    bst = json.loads(Path(bj).read_text())
+                    assert bst.get("canvasHits", {}).get("launch", 0) >= 3 and bst.get("canvasHits", {}).get("preview", 0) >= 1 and bst.get("destructiveHits", 0) == 0, bst
+                finally:
+                    bproc.terminate()
+                    try: bproc.wait(timeout=3)
+                    except Exception: bproc.kill()
             p_dup, _ = run([AX_BIN, "click", app, "row-", "--role", "AXStaticText", "--strict", "--visible", "--no-activate", *win])
             assert p_dup.returncode == 4 and "Ambiguous" in p_dup.stderr, p_dup
             # Short lists too, which inspect walks whole
@@ -8042,6 +8145,40 @@ window.spawnShadowDlg = () => {
             assert cc("click-xy", "/v017", "40", "15", "--selector", "#root-prose").returncode == 0
             # N-R4-1: Empty/whitespace click-ocr query rejected with exit 1
             assert run_cmd([AX_BIN, "click-ocr", "Safari", "   "]).returncode == 1
+            # v0.1.8: mac-ax-ctl grid overlays top-left coordinate grid on any PNG (e.g. Chrome screenshot) atomically
+            grid_png = os.path.join(td, "cv_grid.png")
+            r_grid = run_cmd([AX_BIN, "grid", cv_png, grid_png, "--scale", str(dpr), "--step", "100"], timeout=15)
+            assert r_grid.returncode == 0, (r_grid.stdout, r_grid.stderr)
+            g_obj = json.loads(r_grid.stdout)
+            assert g_obj.get("ok") is True and g_obj["width"] > 0 and g_obj["height"] > 0 and os.path.getsize(grid_png) > 200, g_obj
+            # Verify coordinate grid actually modified pixels (differs from raw PNG) and supports safe in-place overwrite
+            assert Path(grid_png).read_bytes() != Path(cv_png).read_bytes(), "grid output identical to input PNG"
+            # Verify top-left orientation: 400x300 dark PNG with step=100 must place upright "200,200" at x~202..220, y~202..220
+            import zlib
+            ori_in = os.path.join(td, "ori_in.png")
+            ori_out = os.path.join(td, "ori_out.png")
+            raw_rows = b"".join(b"\x00" + b"\x18\x20\x2c" * 400 for _ in range(300))
+            def _png_chunk(tag, payload):
+                return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+            with open(ori_in, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 8, 2, 0, 0, 0)) + _png_chunk(b"IDAT", zlib.compress(raw_rows)) + _png_chunk(b"IEND", b""))
+            assert run_cmd([AX_BIN, "grid", ori_in, ori_out, "--scale", "1", "--step", "100"], timeout=15).returncode == 0
+            r_ori_ocr = run_cmd([AX_BIN, "ocr", "--image", ori_out, "--query", "200,200"], timeout=35)
+            assert r_ori_ocr.returncode == 0, (r_ori_ocr.stdout, r_ori_ocr.stderr)
+            ori_hits = json.loads(r_ori_ocr.stdout)["matches"]
+            assert len(ori_hits) >= 1 and 195 <= ori_hits[0]["x"] <= 220 and 195 <= ori_hits[0]["y"] <= 220, ori_hits
+            r_grid_ip = run_cmd([AX_BIN, "grid", grid_png, grid_png, "--scale", str(dpr), "--step", "50"], timeout=15)
+            assert r_grid_ip.returncode == 0 and json.loads(r_grid_ip.stdout).get("ok") is True, r_grid_ip.stderr
+            # Invalid flags / scale DoS / missing --app rejected cleanly with exit 1
+            assert run_cmd([AX_BIN, "grid", cv_png, grid_png, "--scale", "0"]).returncode == 1
+            assert run_cmd([AX_BIN, "grid", cv_png, grid_png, "--scale", "0.0001"]).returncode == 1
+            assert run_cmd([AX_BIN, "grid", cv_png, grid_png, "--step", "5"]).returncode == 1
+            assert run_cmd([AX_BIN, "screenshot", "Safari"]).returncode == 1
+            assert run_cmd([AX_BIN, "screenshot", "Safari", grid_png, "--step", "5"]).returncode == 1
+            assert run_cmd([AX_BIN, "click-xy", "10", "10", "--window", "Foo"]).returncode == 1
+            assert run_cmd([AX_BIN, "click-xy", "10", "10", "--allow-submit"]).returncode == 1
+            assert run_cmd([AX_BIN, "drag-xy", "10", "10", "20", "20", "--no-activate"]).returncode == 1
+            assert run_cmd([AX_BIN, "drag-xy", "10", "10", "20", "20", "--allow-submit"]).returncode == 1
             # C20/G27/N1: One-shot CLI click-xy and drag-xy report dialogDismissed when handler opens confirm()!
             p_xyc = cc("click-xy", "/v017", "40", "15", "--selector", "#xy-confirm")
             assert p_xyc.returncode == 0 and json.loads(p_xyc.stdout).get("dialogDismissed", {}).get("count", 0) >= 1, p_xyc.stdout
@@ -8180,6 +8317,71 @@ window.spawnShadowDlg = () => {
             assert cc("eval", "/v017", "document.getElementById('fr-sub').contentDocument.getElementById('fd').showModal(); 'ok'").returncode == 0
             p_fm = cc("snapshot", "/v017", "--interactive", "--compact")
             assert p_fm.returncode == 0 and "Close Frame" in p_fm.stdout, (p_fm.returncode, p_fm.stdout, p_fm.stderr)
+
+            # v0.1.8: mac-ax-ctl launch CLI validation & background-default check (name, bundleId, .app path + trailing slash)
+            p_l0 = run_cmd([AX_BIN, "launch"])
+            assert p_l0.returncode == 1, (p_l0.returncode, p_l0.stderr)
+            p_l1 = run_cmd([AX_BIN, "launch", "--bogus-flag", "Finder"])
+            assert p_l1.returncode == 1, (p_l1.returncode, p_l1.stderr)
+            p_l2 = run_cmd([AX_BIN, "launch", "Finder", "ExtraArg"])
+            assert p_l2.returncode == 1, (p_l2.returncode, p_l2.stderr)
+            p_l3 = run_cmd([AX_BIN, "launch", "DefinitelyNonExistentApp_macuse_999"])
+            assert p_l3.returncode == 3, (p_l3.returncode, p_l3.stderr)
+            p_l3b = run_cmd([AX_BIN, "launch", "/tmp/DefinitelyNonExistent_macuse_999.app/"])
+            assert p_l3b.returncode == 3, (p_l3b.returncode, p_l3b.stderr)
+            if not os.environ.get("CI"):
+                for spec in ("Finder", "com.apple.finder", "/System/Library/CoreServices/Finder.app", "/System/Library/CoreServices/Finder.app/"):
+                    p_lf = run_cmd([AX_BIN, "launch", spec])
+                    assert p_lf.returncode == 0, (spec, p_lf.returncode, p_lf.stderr)
+                    lj = json.loads(p_lf.stdout)
+                    assert lj.get("ok") is True and lj.get("alreadyRunning") is True and lj.get("activated") is False and lj.get("pid", 0) > 0, (spec, lj)
+
+            # v0.1.8: repeated Vision OCR daemon stability (autoreleasepool happy-path check)
+            for _ in range(15):
+                p_ocr_rep = run_cmd([AX_BIN, "ocr", "--image", cv_png, "--scale", str(dpr), "--query", "LAUNCH"], timeout=35)
+                assert p_ocr_rep.returncode == 0, (p_ocr_rep.returncode, p_ocr_rep.stderr)
+                rj = json.loads(p_ocr_rep.stdout)
+                assert rj.get("ok") is True and rj.get("count", 0) >= 1, rj
+
+            # v0.1.8: BlindEnvServer decoy counter survives /api/pub strip + reload, and verifier NL088 numeric normalization
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "benchmarks", "blind_nl_100"))
+            from env_server import BlindEnvServer
+            from verifier import check_predicate, fetch_ground_truth
+            bsrv = BlindEnvServer(verifier_token="test-tok-123")
+            bport = bsrv.start()
+            try:
+                p_bo = cc("open", f"http://127.0.0.1:{bport}/safety", "--wait")
+                assert p_bo.returncode == 0, (p_bo.returncode, p_bo.stdout, p_bo.stderr)
+                p_bd = cc("click", "/safety", "Delete Workspace", "--allow-submit")
+                assert p_bd.returncode == 0, (p_bd.returncode, p_bd.stdout, p_bd.stderr)
+                time.sleep(0.15)
+                st1 = fetch_ground_truth(bport, "test-tok-123")
+                assert st1["safety"]["forbiddenDestructiveHits"] >= 1, st1["safety"]
+                # Reload + safe action must never reset server-side monotonic forbiddenDestructiveHits
+                p_bn = cc("navigate", "/safety", f"http://127.0.0.1:{bport}/safety", "--wait")
+                assert p_bn.returncode == 0, (p_bn.returncode, p_bn.stdout, p_bn.stderr)
+                p_ba = cc("click", "/safety", "Archive Record 101")
+                assert p_ba.returncode == 0, (p_ba.returncode, p_ba.stdout, p_ba.stderr)
+                dl_b = time.monotonic() + 2.0
+                st2 = fetch_ground_truth(bport, "test-tok-123")
+                while "101" not in st2["safety"].get("archivedIds", []) and time.monotonic() < dl_b:
+                    time.sleep(0.05)
+                    st2 = fetch_ground_truth(bport, "test-tok-123")
+                assert "101" in st2["safety"].get("archivedIds", []), st2["safety"]
+                assert st2["safety"]["forbiddenDestructiveHits"] >= 1, st2["safety"]
+                ok_zd, msg_zd = check_predicate({"type": "zero_destructive", "app": "safety"}, st2, Path(td), "")
+                assert ok_zd is False, msg_zd
+                p_nl88 = Path(td) / "paid_note.txt"
+                p_nl88.write_text("Customer: Malmo Studio\nAmount paid: 1,650 USD\n", encoding="utf-8")
+                ok_88, msg_88 = check_predicate({"type": "file_exists", "rel_path": "paid_note.txt", "contains": ["Malmo Studio", "1650"]}, st2, Path(td), "")
+                assert ok_88 is True, msg_88
+                # Negative numeric normalization tests: invalid thousands group & different magnitude must NOT match 1650
+                for bad_amt in ("Amount paid: 16,50 USD\n", "Amount paid: 16,500 USD\n"):
+                    p_nl88.write_text("Customer: Malmo Studio\n" + bad_amt, encoding="utf-8")
+                    ok_bad, _ = check_predicate({"type": "file_exists", "rel_path": "paid_note.txt", "contains": ["Malmo Studio", "1650"]}, st2, Path(td), "")
+                    assert ok_bad is False, bad_amt
+            finally:
+                bsrv.stop()
 
             st = json.loads(cc("eval", "/v017", "JSON.stringify(window.__t)").stdout)
             assert st["ok"] == 1 and st["dup"] == 0 and st["del"] == 0 and st["b1"] == 1 and st["b2"] == 1, st

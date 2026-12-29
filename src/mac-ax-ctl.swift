@@ -610,15 +610,18 @@ func usage() -> String {
     Commands:
       mac-ax-ctl doctor
       mac-ax-ctl apps
+      mac-ax-ctl launch <AppName|BundleId|Path.app> [--activate] [--hide]
       mac-ax-ctl inspect <AppName|pid:N> [--all-panes] [--limit 80] [--max-nodes 4000] [--window <substr>] [--all-roles] [--all-rows] [--enable-ax] [--compact] [--diff] [--state-ttl 60]
       mac-ax-ctl click <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--strict] [--visible] [--no-activate] [--inspect [--compact]] [--state-id <id>]
-      mac-ax-ctl click-xy <x> <y> [--double] [--right] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
+      mac-ax-ctl click-xy <x> <y> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--double] [--right] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl move-xy <x> <y> [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
-      mac-ax-ctl drag-xy <x1> <y1> <x2> <y2> [--steps 12] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
+      mac-ax-ctl drag-xy <x1> <y1> <x2> <y2> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--steps 12] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl type [--timeout <sec>] [--state-id <id>] [--dry-run] [--] <text>   (pass --timeout for >10k chars)
       mac-ax-ctl hotkey <combo> [--hold-ms <ms>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl get <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--field AXValue|AXTitle|AXDescription|AXEnabled] [--all-panes] [--window <substr>] [--strict] [--visible]
       mac-ax-ctl set <AppName|pid:N> [<regex>] <value> [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--visible] [--no-verify] [--state-id <id>]
+      mac-ax-ctl screenshot <AppName|pid:N> <out.png> [--window <substr>] [--grid] [--step <px>]
+      mac-ax-ctl grid <in.png> <out.png> [--scale <dpr>] [--step <px>]
       mac-ax-ctl ocr [<AppName|pid:N>] [--window <substr>] [--image <path>] [--scale <dpr>] [--query <text>] [--exact] [--fast] [--compact] [--min-confidence <0..1>]
       mac-ax-ctl click-ocr <AppName|pid:N> <query> [--window <substr>] [--allow-submit] [--double] [--right] [--fast] [--exact] [--no-activate] [--min-confidence <0..1>] [--dry-run] [--timeout <sec>]
       mac-ax-ctl obstacles <AppName|pid:N> [--window <substr>]
@@ -1080,7 +1083,7 @@ final class AxStateStore: @unchecked Sendable {
 let gStateStore = AxStateStore()
 
 enum StateBoundTarget {
-    case semantic(expectedPid: pid_t, windowFilter: String?)
+    case semantic(expectedPid: pid_t, windowFilter: String?, expectedWindow: AXUIElement? = nil)
     case keyboardFocus
     case pointer(points: [CGPoint])
 }
@@ -1226,10 +1229,17 @@ func validateStateBound(
         try fail("Observation stateId '\(stateId)' has expired; re-run inspect", code: 5, errorCode: "state_expired")
     }
 
-    if case .semantic(let expPid, let wf) = target {
+    if case .semantic(let expPid, let wf, let expWin) = target {
         if expPid != rec.pid {
             try fail(
                 "Target pid \(expPid) does not match stateId '\(stateId)' pid \(rec.pid) (\(rec.appName))",
+                code: 5,
+                errorCode: "state_target_mismatch"
+            )
+        }
+        if let ew = expWin, !axElementsEqual(rec.window, ew) {
+            try fail(
+                "stateId '\(stateId)' belongs to window '\(rec.windowTitle)', not the targeted window in \(rec.appName)",
                 code: 5,
                 errorCode: "state_target_mismatch"
             )
@@ -2412,6 +2422,8 @@ func runPhysicalInput(
     expectFocusOnSuccess: Bool = false,
     isDaemon: Bool,
     cancelCheck: @escaping () -> String?,
+    beforeBody: (() -> Void)? = nil,
+    afterCleanup: (() -> Void)? = nil,
     body: (PhysicalInputSession) throws -> Void
 ) throws -> (cleanup: CleanupReport, events: [String], successorStateId: Any?) {
     // Compute absolute deadline BEFORE waiting on OS or PID locks.
@@ -2424,6 +2436,9 @@ func runPhysicalInput(
             } else if dryRun && stateId == nil {
                 // Skip external app lookups and PID locking for unbound dry-runs (OS lock still guards queueing).
                 lockPids = []
+            } else if case .semantic(let expectedPid, _, _) = target {
+                // C10/G15/N1: Always lock & epoch-bump the targeted app PID for semantic --app physical actions.
+                lockPids = expectedPid > 0 ? [expectedPid] : []
             } else if case .pointer(let points) = target {
                 var found = windowOwnerPidsAtPoints(points)
                 if found.isEmpty {
@@ -2465,9 +2480,12 @@ func runPhysicalInput(
                 )
                 gState.beginPhysicalInput()
                 defer { gState.endPhysicalInput() }
+                beforeBody?()
                 do {
                     try body(session)
                     let report = session.cleanup(reason: "normal")
+                    // C13/G5/G16/N2: Run focus/cursor restore strictly AFTER cleanup() and BEFORE successor stateId capture, inside OS lock.
+                    afterCleanup?()
                     var nextStateId: Any? = nil
                     if !dryRun, let rec = validated, let ep = session.mutatedEpoch {
                         nextStateId = captureSuccessorStateId(
@@ -2480,12 +2498,21 @@ func runPhysicalInput(
                     return (report, session.recordedEvents, nextStateId)
                 } catch let abort as InputAbortError {
                     let report = session.cleanup(reason: abort.reason)
+                    afterCleanup?()
                     var extra: [String: Any] = ["cleanup": report.toDict()]
                     if dryRun { extra["events"] = session.recordedEvents }
                     try fail(abort.message, code: abort.exitCode, errorCode: abort.errorCode, extra: extra)
                 } catch let ret as AxReturn {
                     let report = session.cleanup(reason: "error")
+                    afterCleanup?()
                     if report.unwoundCount > 0 {
+                        // C14/G17: Preserve original structured error (e.g. SUBMIT_GUARD / OCCLUDED / WINDOW_MOVED) when attaching cleanup report.
+                        if let errData = ret.stderr.data(using: .utf8),
+                           var obj = (try? JSONSerialization.jsonObject(with: errData)) as? [String: Any] {
+                            obj["cleanup"] = report.toDict()
+                            if dryRun { obj["events"] = session.recordedEvents }
+                            throw AxReturn(code: ret.code, stdout: ret.stdout, stderr: jsonString(obj, pretty: false) + "\n")
+                        }
                         var extra: [String: Any] = ["cleanup": report.toDict()]
                         if dryRun { extra["events"] = session.recordedEvents }
                         try fail("Physical input failed; held inputs released", code: ret.code, errorCode: "input_error", extra: extra)
@@ -2493,6 +2520,7 @@ func runPhysicalInput(
                     throw ret
                 } catch {
                     let report = session.cleanup(reason: "error")
+                    afterCleanup?()
                     var extra: [String: Any] = ["cleanup": report.toDict()]
                     if dryRun { extra["events"] = session.recordedEvents }
                     try fail("Physical input error: \(error.localizedDescription)", code: 3, errorCode: "input_error", extra: extra)
@@ -2710,36 +2738,38 @@ struct OcrHit {
     }
 }
 
-func runVisionOCR(image: CGImage, frame: CGRect, fast: Bool, minConfidence: Double) throws -> [OcrHit] {
-    func performOCR(cpuOnly: Bool, primaryError: Error? = nil) throws -> [VNRecognizedTextObservation] {
-        var recognized: [VNRecognizedTextObservation] = []
-        var reqErr: Error? = nil
-        let req = VNRecognizeTextRequest { request, error in
-            if let e = error { reqErr = e; return }
-            recognized = (request.results as? [VNRecognizedTextObservation]) ?? []
-        }
-        req.recognitionLevel = fast ? .fast : .accurate
-        req.usesLanguageCorrection = !fast
-        if cpuOnly {
-            if #available(macOS 14.0, *) {
-                var boundCpu = false
-                if let stages = try? req.supportedComputeStageDevices {
-                    for (stage, devs) in stages {
-                        if let cpuDev = devs.first(where: { if case .cpu = $0 { return true }; return false }) {
-                            req.setComputeDevice(cpuDev, for: stage)
-                            boundCpu = true
+func runVisionOCR(image: CGImage, frame: CGRect, fast: Bool, minConfidence: Double, allowFastFallback: Bool = true) throws -> [OcrHit] {
+    func performOCR(cpuOnly: Bool, fastLevel: Bool, primaryError: Error? = nil) throws -> [VNRecognizedTextObservation] {
+        return try autoreleasepool {
+            var recognized: [VNRecognizedTextObservation] = []
+            var reqErr: Error? = nil
+            let req = VNRecognizeTextRequest { request, error in
+                if let e = error { reqErr = e; return }
+                recognized = (request.results as? [VNRecognizedTextObservation]) ?? []
+            }
+            req.recognitionLevel = fastLevel ? .fast : .accurate
+            req.usesLanguageCorrection = !fastLevel
+            if cpuOnly {
+                if #available(macOS 14.0, *) {
+                    var boundCpu = false
+                    if let stages = try? req.supportedComputeStageDevices {
+                        for (stage, devs) in stages {
+                            if let cpuDev = devs.first(where: { if case .cpu = $0 { return true }; return false }) {
+                                req.setComputeDevice(cpuDev, for: stage)
+                                boundCpu = true
+                            }
                         }
                     }
+                    if !boundCpu, let orig = primaryError { throw orig }
+                } else {
+                    req.usesCPUOnly = true
                 }
-                if !boundCpu, let orig = primaryError { throw orig }
-            } else {
-                req.usesCPUOnly = true
             }
+            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            try handler.perform([req])
+            if let e = reqErr { throw e }
+            return recognized
         }
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        try handler.perform([req])
-        if let e = reqErr { throw e }
-        return recognized
     }
 
     // C3/G2/G6/G33: Check structured NSError domains (VNErrorDomain, CoreRecognition, TextRecognition, Metal/Espresso/ANE)
@@ -2767,15 +2797,22 @@ func runVisionOCR(image: CGImage, frame: CGRect, fast: Bool, minConfidence: Doub
         return false
     }
 
-    // G33/N-R5-2: Retry once on CPU across all Vision compute stages if GPU/ANE fails (e.g. CRImageReaderError during display sleep/ANE reset).
+    // G33/N-R5-2/soak-CRImageReader: 3-tier recovery for transient Vision/ANE failures during long-running daemon sessions:
+    // 1) Requested level (fast path) inside autoreleasepool
+    // 2) CPU compute device after 150ms settle
+    // 3) CPU + .fast recognizer after 150ms settle if .accurate CRImageReader still fails (disabled for fail-closed guards)
     let recognized: [VNRecognizedTextObservation]
     do {
-        recognized = try performOCR(cpuOnly: false)
+        recognized = try performOCR(cpuOnly: false, fastLevel: fast)
     } catch let firstErr {
-        if isVisionComputeRetryable(firstErr) {
-            recognized = try performOCR(cpuOnly: true, primaryError: firstErr)
-        } else {
-            throw firstErr
+        guard isVisionComputeRetryable(firstErr) else { throw firstErr }
+        usleep(150_000)
+        do {
+            recognized = try performOCR(cpuOnly: true, fastLevel: fast, primaryError: firstErr)
+        } catch let secondErr {
+            guard allowFastFallback && !fast && isVisionComputeRetryable(secondErr) else { throw secondErr }
+            usleep(150_000)
+            recognized = try performOCR(cpuOnly: true, fastLevel: true, primaryError: firstErr)
         }
     }
 
@@ -2801,40 +2838,221 @@ func runVisionOCR(image: CGImage, frame: CGRect, fast: Bool, minConfidence: Doub
     return hits
 }
 
-func loadCGImageFromPath(_ path: String, cwd: String? = nil) throws -> CGImage {
+func resolveClientPath(_ path: String, cwd: String?) throws -> String {
+    if path.isEmpty { try fail("Path cannot be empty", code: 1) }
     let expanded = (path as NSString).expandingTildeInPath
-    let resolvedPath: String
-    if expanded.hasPrefix("/") {
-        resolvedPath = expanded
-    } else if let base = cwd, !base.isEmpty {
-        resolvedPath = (base as NSString).appendingPathComponent(expanded)
-    } else {
-        resolvedPath = expanded
+    if expanded.hasPrefix("/") { return expanded }
+    if let base = cwd, !base.isEmpty {
+        return (base as NSString).appendingPathComponent(expanded)
     }
-    let url = URL(fileURLWithPath: resolvedPath)
-    guard let data = try? Data(contentsOf: url), !data.isEmpty,
-          let src = CGImageSourceCreateWithData(data as CFData, nil),
-          let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
-        try fail("Could not load image for OCR: \(path)", code: 1)
-    }
-    return img
+    return (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(expanded)
 }
 
-func captureWindowForOCR(pid: pid_t, expectedBounds: CGRect?, titleHint: String, isMinimized: Bool) throws -> (CGImage, CGRect, UInt32) {
-    if isMinimized {
-        try fail("Target window '\(titleHint)' is minimized and not on screen for OCR.", code: 2, errorCode: "WINDOW_OFFSCREEN")
+func writeCGImagePNGAtomic(_ img: CGImage, to resolvedPath: String) throws -> Int {
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
+        try fail("Could not initialize PNG encoder", code: 2)
     }
-    guard CGPreflightScreenCaptureAccess() else {
-        try fail("Screen Recording permission required for live window OCR (grant permission in System Settings > Privacy & Security > Screen Recording, or pass --image <path>).", code: 2, errorCode: "NO_SCREEN_RECORDING")
+    CGImageDestinationAddImage(dest, img, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        try fail("Could not encode PNG image", code: 2)
+    }
+    let parentDir = (resolvedPath as NSString).deletingLastPathComponent
+    guard !parentDir.isEmpty else {
+        try fail("Invalid output path: \(resolvedPath)", code: 1)
+    }
+    let tmpl = (parentDir as NSString).appendingPathComponent(".mac-use-png-XXXXXX")
+    var tmplBuf = Array(tmpl.utf8CString)
+    let fd = mkstemp(&tmplBuf)
+    guard fd >= 0 else {
+        try fail("Could not create temporary file in '\(parentDir)': \(String(cString: strerror(errno)))", code: 1)
+    }
+    let tmpPath = String(cString: tmplBuf)
+    var renamed = false
+    defer {
+        if !renamed { _ = unlink(tmpPath) }
+    }
+    let total = data.length
+    var written = 0
+    let bytes = data.bytes
+    while written < total {
+        let n = Darwin.write(fd, bytes.advanced(by: written), total - written)
+        if n < 0 {
+            if errno == EINTR { continue }
+            let errStr = String(cString: strerror(errno))
+            Darwin.close(fd)
+            try fail("Failed writing PNG '\(resolvedPath)': \(errStr)", code: 1)
+        }
+        written += n
+    }
+    if Darwin.close(fd) != 0 {
+        try fail("Failed closing PNG '\(resolvedPath)': \(String(cString: strerror(errno)))", code: 1)
+    }
+    if rename(tmpPath, resolvedPath) != 0 {
+        try fail("Failed moving PNG into '\(resolvedPath)': \(String(cString: strerror(errno)))", code: 1)
+    }
+    renamed = true
+    return total
+}
+
+func renderCoordinateGrid(on image: CGImage, logicalWidth: Double, logicalHeight: Double, step: Int) throws -> CGImage {
+    let pw = image.width
+    let ph = image.height
+    guard pw > 0, ph > 0, pw <= 16384, ph <= 16384,
+          logicalWidth.isFinite, logicalHeight.isFinite,
+          logicalWidth > 0, logicalHeight > 0,
+          logicalWidth <= 16384, logicalHeight <= 16384 else {
+        try fail("Invalid or oversized image dimensions for coordinate grid (max 16384)", code: 1)
+    }
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: pw,
+        pixelsHigh: ph,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ) else {
+        try fail("Could not allocate bitmap for coordinate grid", code: 2)
+    }
+    rep.size = NSSize(width: pw, height: ph)
+    guard let nsCtx = NSGraphicsContext(bitmapImageRep: rep) else {
+        try fail("Could not create graphics context for coordinate grid", code: 2)
+    }
+    let scaleX = Double(pw) / logicalWidth
+    let scaleY = Double(ph) / logicalHeight
+    let scale = max(1.0, (scaleX + scaleY) / 2.0)
+
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = nsCtx
+    let cg = nsCtx.cgContext
+    // Draw original image in standard bottom-left CG coordinates first.
+    cg.draw(image, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+    // Flip to top-left origin so y=0 is top edge (matching screen/CSS coordinates for click-xy/drag-xy),
+    // and wrap in a flipped NSGraphicsContext so NSAttributedString text draws right-side up.
+    cg.translateBy(x: 0, y: CGFloat(ph))
+    cg.scaleBy(x: 1.0, y: -1.0)
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+
+    let majorColor = CGColor(srgbRed: 0.96, green: 0.12, blue: 0.56, alpha: 0.62)
+    let minorColor = CGColor(srgbRed: 0.08, green: 0.72, blue: 0.92, alpha: 0.30)
+
+    // C8/G12: Draw minor dashed lines at exact (k + 0.5) * step midpoints so odd steps never drift.
+    cg.saveGState()
+    cg.setStrokeColor(minorColor)
+    cg.setLineWidth(CGFloat(max(1.0, 0.75 * scale)))
+    cg.setLineDash(phase: 0, lengths: [CGFloat(4.0 * scale), CGFloat(4.0 * scale)])
+    var kx = 0
+    while true {
+        let mx = (Double(kx) + 0.5) * Double(step)
+        if mx >= logicalWidth { break }
+        let px = CGFloat(mx * scaleX)
+        cg.move(to: CGPoint(x: px, y: 0))
+        cg.addLine(to: CGPoint(x: px, y: CGFloat(ph)))
+        kx += 1
+    }
+    var ky = 0
+    while true {
+        let my = (Double(ky) + 0.5) * Double(step)
+        if my >= logicalHeight { break }
+        let py = CGFloat(my * scaleY)
+        cg.move(to: CGPoint(x: 0, y: py))
+        cg.addLine(to: CGPoint(x: CGFloat(pw), y: py))
+        ky += 1
+    }
+    cg.strokePath()
+    cg.restoreGState()
+
+    // Major grid lines
+    cg.saveGState()
+    cg.setStrokeColor(majorColor)
+    cg.setLineWidth(CGFloat(max(1.0, 1.1 * scale)))
+    var gx = step
+    while Double(gx) < logicalWidth {
+        let px = CGFloat(Double(gx) * scaleX)
+        cg.move(to: CGPoint(x: px, y: 0))
+        cg.addLine(to: CGPoint(x: px, y: CGFloat(ph)))
+        gx += step
+    }
+    var gy = step
+    while Double(gy) < logicalHeight {
+        let py = CGFloat(Double(gy) * scaleY)
+        cg.move(to: CGPoint(x: 0, y: py))
+        cg.addLine(to: CGPoint(x: CGFloat(pw), y: py))
+        gy += step
+    }
+    cg.strokePath()
+    cg.restoreGState()
+
+    let fontSize = CGFloat(max(10.0, 11.0 * scale))
+    let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .bold)
+    let textAttrs: [NSAttributedString.Key: Any] = [
+        .font: font,
+        .foregroundColor: NSColor.white
+    ]
+    let pillPadX = CGFloat(3.0 * scale)
+    let pillPadY = CGFloat(1.5 * scale)
+    func drawPill(_ text: String, at origin: CGPoint) {
+        let s = NSAttributedString(string: text, attributes: textAttrs)
+        let sz = s.size()
+        var rx = origin.x
+        var ry = origin.y
+        let rw = sz.width + pillPadX * 2
+        let rh = sz.height + pillPadY * 2
+        if rx + rw > CGFloat(pw) { rx = max(0, CGFloat(pw) - rw) }
+        if ry + rh > CGFloat(ph) { ry = max(0, CGFloat(ph) - rh) }
+        cg.setFillColor(CGColor(srgbRed: 0.05, green: 0.05, blue: 0.08, alpha: 0.80))
+        cg.fill(CGRect(x: rx, y: ry, width: rw, height: rh))
+        s.draw(at: CGPoint(x: rx + pillPadX, y: ry + pillPadY))
+    }
+
+    // Top-edge X labels & left-edge Y labels
+    drawPill("0,0", at: CGPoint(x: CGFloat(2.0 * scale), y: CGFloat(2.0 * scale)))
+    gx = step
+    while Double(gx) < logicalWidth {
+        let px = CGFloat(Double(gx) * scaleX)
+        drawPill("\(gx)", at: CGPoint(x: px + CGFloat(2.0 * scale), y: CGFloat(2.0 * scale)))
+        gx += step
+    }
+    gy = step
+    while Double(gy) < logicalHeight {
+        let py = CGFloat(Double(gy) * scaleY)
+        drawPill("\(gy)", at: CGPoint(x: CGFloat(2.0 * scale), y: py + CGFloat(2.0 * scale)))
+        gy += step
+    }
+    // Interior intersection badges every 2*step for large images so VLMs can ground mid-scene targets directly
+    let interiorStep = step * 2
+    var ix = interiorStep
+    while Double(ix) < logicalWidth - Double(step) * 0.5 {
+        var iy = interiorStep
+        while Double(iy) < logicalHeight - Double(step) * 0.5 {
+            drawPill("\(ix),\(iy)", at: CGPoint(x: CGFloat(Double(ix) * scaleX) + CGFloat(2.0 * scale), y: CGFloat(Double(iy) * scaleY) + CGFloat(2.0 * scale)))
+            iy += interiorStep
+        }
+        ix += interiorStep
+    }
+
+    guard let outImg = rep.cgImage else {
+        try fail("Could not finalize coordinate grid image", code: 2)
+    }
+    return outImg
+}
+
+func resolveOnScreenWindowForApp(pid: pid_t, expectedBounds: CGRect?, titleHint: String, isMinimized: Bool) throws -> (frame: CGRect, wid: UInt32) {
+    if isMinimized {
+        try fail("Target window '\(titleHint)' is minimized and not on screen.", code: 2, errorCode: "WINDOW_OFFSCREEN")
     }
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-        try fail("Could not query on-screen windows for OCR.", code: 2)
+        try fail("Could not query on-screen windows.", code: 2)
     }
     struct WinCand {
         let wid: UInt32
         let frame: CGRect
         let title: String
-        let layer: Int
     }
     var candidates: [WinCand] = []
     for w in list {
@@ -2846,10 +3064,10 @@ func captureWindowForOCR(pid: pid_t, expectedBounds: CGRect?, titleHint: String,
               let rect = CGRect(dictionaryRepresentation: bDict),
               rect.width >= 10, rect.height >= 10 else { continue }
         let title = (w[kCGWindowName as String] as? String) ?? ""
-        candidates.append(WinCand(wid: wn.uint32Value, frame: rect, title: title, layer: layer))
+        candidates.append(WinCand(wid: wn.uint32Value, frame: rect, title: title))
     }
     guard !candidates.isEmpty else {
-        try fail("No on-screen window found for pid \(pid) for OCR.", code: 2, errorCode: "WINDOW_OFFSCREEN")
+        try fail("No on-screen window found for pid \(pid).", code: 2, errorCode: "WINDOW_OFFSCREEN")
     }
     let lowerTitle = titleHint.lowercased()
     var bestOpt: WinCand? = nil
@@ -2862,7 +3080,6 @@ func captureWindowForOCR(pid: pid_t, expectedBounds: CGRect?, titleHint: String,
                   + abs(Double(c.frame.origin.y - exp.origin.y))
                   + abs(Double(c.frame.size.width - exp.size.width))
                   + abs(Double(c.frame.size.height - exp.size.height))
-            // G8: Prefer exact title match > substring title match > unnamed > mismatching title.
             let titleAdj: Double
             if lowerTitle.isEmpty {
                 titleAdj = 0.0
@@ -2889,14 +3106,364 @@ func captureWindowForOCR(pid: pid_t, expectedBounds: CGRect?, titleHint: String,
     } else if !lowerTitle.isEmpty {
         bestOpt = candidates.first(where: { $0.title.lowercased().contains(lowerTitle) })
         if bestOpt == nil {
-            try fail("Target window '\(titleHint)' is not on screen for OCR.", code: 2, errorCode: "WINDOW_OFFSCREEN")
+            try fail("Target window '\(titleHint)' is not on screen.", code: 2, errorCode: "WINDOW_OFFSCREEN")
         }
     } else {
         bestOpt = candidates[0]
     }
     guard let best = bestOpt else {
-        try fail("Target window '\(titleHint)' not found on screen for OCR.", code: 2, errorCode: "WINDOW_OFFSCREEN")
+        try fail("Target window '\(titleHint)' not found on screen.", code: 2, errorCode: "WINDOW_OFFSCREEN")
     }
+    return (best.frame, best.wid)
+}
+
+struct AppWindowTarget {
+    let app: ResolvedApp
+    let axApp: AXUIElement
+    let win: AXUIElement
+    let winTitle: String
+    let frame: CGRect
+    let wid: UInt32
+}
+
+struct SavedFocusAndCursor {
+    let cursor: CGPoint?
+    let frontPid: pid_t
+    let frontWin: AXUIElement?
+
+    static func capture() -> SavedFocusAndCursor {
+        let pid = currentFocusedPid()
+        return SavedFocusAndCursor(
+            cursor: CGEvent(source: nil)?.location,
+            frontPid: pid,
+            frontWin: pid > 0 ? focusedWindowForPid(pid) : nil
+        )
+    }
+
+    func restore(targetPid: pid_t, targetWin: AXUIElement, keepFocusForRightClick: Bool) {
+        if let pc = cursor { CGWarpMouseCursorPosition(pc) }
+        if keepFocusForRightClick || frontPid <= 0 { return }
+        if frontPid == targetPid {
+            // C12: Skip if target window was already the front window (avoid hiding a newly opened window);
+            // for a different previous window of the same app, restore only if targetWin is still focused.
+            guard let pw = frontWin, !axElementsEqual(pw, targetWin) else { return }
+            if axElementsEqual(focusedWindowForPid(targetPid), targetWin) {
+                _ = AXUIElementSetAttributeValue(pw, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(pw, kAXRaiseAction as CFString)
+            }
+            return
+        }
+        if currentFocusedPid() == targetPid {
+            let prevAx = AXUIElementCreateApplication(frontPid)
+            AXUIElementSetMessagingTimeout(prevAx, 0.5)
+            if let pw = frontWin {
+                _ = AXUIElementSetAttributeValue(pw, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(pw, kAXRaiseAction as CFString)
+            }
+            _ = AXUIElementSetAttributeValue(prevAx, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            _ = NSRunningApplication(processIdentifier: frontPid)?.activate(options: [])
+            // Wait briefly for focus switch to settle so captureSuccessorStateId observes restored frontmost app.
+            let dl = nowMs() + 120.0
+            while nowMs() < dl {
+                if currentFocusedPid() == frontPid { break }
+                usleep(10_000)
+            }
+        }
+    }
+}
+
+func prepareTargetWindowForInput(
+    session: PhysicalInputSession,
+    target: AppWindowTarget,
+    points: [CGPoint],
+    noActivate: Bool,
+    dryRun: Bool
+) throws {
+    if dryRun { return }
+    let occluded = points.contains { !isWindowHitUnoccluded(at: $0, expectedWindow: target.win, expectedPid: target.app.pid, expectedWindowId: target.wid) }
+    let inactive = (currentFocusedPid() != target.app.pid)
+    let isMainWin = boolValue(of: fetchSingleAttribute(target.win, kAXMainAttribute)) ?? false
+    if occluded && noActivate {
+        try fail("Target window '\(target.winTitle)' is occluded (remove --no-activate to raise).", code: 3, errorCode: "OCCLUDED")
+    }
+    if !noActivate && (occluded || inactive || !isMainWin) {
+        _ = AXUIElementSetAttributeValue(target.win, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(target.win, kAXRaiseAction as CFString)
+        _ = AXUIElementSetAttributeValue(target.axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        _ = target.app.runningApp?.activate(options: [])
+        let dl = nowMs() + 600.0
+        while nowMs() < dl {
+            let okHit = points.allSatisfy { isWindowHitUnoccluded(at: $0, expectedWindow: target.win, expectedPid: target.app.pid, expectedWindowId: target.wid) }
+            let okFocus = (currentFocusedPid() == target.app.pid)
+            let okMain = boolValue(of: fetchSingleAttribute(target.win, kAXMainAttribute)) ?? true
+            if okHit && okFocus && okMain { break }
+            _ = AXUIElementPerformAction(target.win, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(target.axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            try session.sleepInterruptible(microseconds: 15_000)
+        }
+        if points.contains(where: { !isWindowHitUnoccluded(at: $0, expectedWindow: target.win, expectedPid: target.app.pid, expectedWindowId: target.wid) }) {
+            try fail("Target window '\(target.winTitle)' remained occluded after raising.", code: 3, errorCode: "OCCLUDED")
+        }
+        try session.sleepInterruptible(microseconds: 40_000)
+    }
+    guard let liveSnap = readWindowSnapshot(target.win), boundsMatch(liveSnap.bounds, target.frame, tolerance: 2.0) else {
+        try fail("Target window '\(target.winTitle)' moved or resized before input.", code: 3, errorCode: "WINDOW_MOVED")
+    }
+}
+
+func axReturnErrorSummary(_ err: Error) -> String {
+    if let ret = err as? AxReturn,
+       let data = ret.stderr.data(using: .utf8),
+       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       let msg = obj["error"] as? String, !msg.isEmpty {
+        return msg
+    }
+    return err.localizedDescription
+}
+
+func normalizeAxIdentifierForGuard(_ raw: String) -> String {
+    var spaced = ""
+    spaced.reserveCapacity(raw.count + 8)
+    var prevLower = false
+    for ch in raw {
+        if ch == "_" || ch == "-" || ch == "." || ch == ":" || ch == "/" {
+            spaced.append(" ")
+            prevLower = false
+        } else {
+            if ch.isUppercase && prevLower {
+                spaced.append(" ")
+            }
+            spaced.append(ch)
+            prevLower = ch.isLowercase || ch.isNumber
+        }
+    }
+    return spaced
+}
+
+// G2/G3/G4/G7/C3/C4/C5/N4: Verify target window identity (even with --allow-submit) and check SUBMIT_GUARD
+// via AX hit-testing (including child AXStaticText under actionable controls) with Vision OCR patch fallback
+// for weak-AX canvases (e.g. WeakAxCanvasView) when AX exposes no actionable control at the point.
+func guardNativePointForSubmit(
+    at screenPt: CGPoint,
+    target: AppWindowTarget,
+    dryRun: Bool,
+    allowSubmit: Bool,
+    allowOcrFallback: Bool = true
+) throws {
+    if !dryRun {
+        guard isWindowHitUnoccluded(at: screenPt, expectedWindow: target.win, expectedPid: target.app.pid, expectedWindowId: target.wid) else {
+            try fail("Target window '\(target.winTitle)' became occluded at (\(Int(screenPt.x.rounded())),\(Int(screenPt.y.rounded()))).", code: 3, errorCode: "OCCLUDED")
+        }
+        guard let liveSnap = readWindowSnapshot(target.win), boundsMatch(liveSnap.bounds, target.frame, tolerance: 2.0) else {
+            try fail("Target window '\(target.winTitle)' moved or resized before input.", code: 3, errorCode: "WINDOW_MOVED")
+        }
+    }
+    if allowSubmit { return }
+
+    let hitRoot = dryRun ? target.axApp : AXUIElementCreateSystemWide()
+    var hitEl: AXUIElement?
+    let err = AXUIElementCopyElementAtPosition(hitRoot, Float(screenPt.x), Float(screenPt.y), &hitEl)
+
+    let stopContainerRoles: Set<String> = [
+        "AXWindow", "AXApplication", "AXScrollArea", "AXSheet", "AXDialog", "AXSplitGroup", "AXWebArea"
+    ]
+    let actionableRoles: Set<String> = [
+        "AXButton", "AXLink", "AXMenuItem", "AXPopUpButton", "AXCheckBox", "AXRadioButton",
+        "AXMenuButton", "AXTab", "AXSwitch", "AXToggle"
+    ]
+    let textInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
+
+    var foundActionableControl = false
+    if err == .success, let startEl = hitEl {
+        var hop0StaticText = ""
+        var cur: AXUIElement = startEl
+        for hop in 0..<4 {
+            let role = stringValue(of: fetchSingleAttribute(cur, kAXRoleAttribute))
+            if stopContainerRoles.contains(role) { break }
+            if hop > 0 && role == "AXGroup" { break }
+            if hop == 0 && textInputRoles.contains(role) {
+                foundActionableControl = true
+                break
+            }
+            var sawNonEmptyLabel = false
+            if hop == 0 && role == "AXStaticText" {
+                hop0StaticText = stringValue(of: fetchSingleAttribute(cur, kAXValueAttribute)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                let labelFields = [
+                    stringValue(of: fetchSingleAttribute(cur, kAXTitleAttribute)).trimmingCharacters(in: .whitespacesAndNewlines),
+                    stringValue(of: fetchSingleAttribute(cur, kAXDescriptionAttribute)).trimmingCharacters(in: .whitespacesAndNewlines),
+                    stringValue(of: fetchSingleAttribute(cur, kAXHelpAttribute)).trimmingCharacters(in: .whitespacesAndNewlines)
+                ]
+                let idField = stringValue(of: fetchSingleAttribute(cur, kAXIdentifierAttribute)).trimmingCharacters(in: .whitespacesAndNewlines)
+                for f in labelFields where !f.isEmpty {
+                    sawNonEmptyLabel = true
+                    if axIsDestructiveLabel(f) {
+                        let shown = f.count > 100 ? String(f.prefix(100)) : f
+                        try fail("Blocked destructive native target '\(shown)' at (\(Int(screenPt.x.rounded())),\(Int(screenPt.y.rounded()))) (pass --allow-submit to confirm).", code: 4, errorCode: "SUBMIT_GUARD", extra: [
+                            "blocked": true, "reason": "SUBMIT_GUARD", "label": shown
+                        ])
+                    }
+                }
+                // G2/C18/C4: Check AXIdentifier (splitting underscores/hyphens/camelCase) on hop 0 or actionable roles only
+                // (so an ancestor table named `orderTable` never false-blocks a safe cell), without skipping OCR.
+                if (hop == 0 || actionableRoles.contains(role)) && !idField.isEmpty && (axIsDestructiveLabel(idField) || axIsDestructiveLabel(normalizeAxIdentifierForGuard(idField))) {
+                    let shown = idField.count > 100 ? String(idField.prefix(100)) : idField
+                    try fail("Blocked destructive native target '\(shown)' at (\(Int(screenPt.x.rounded())),\(Int(screenPt.y.rounded()))) (pass --allow-submit to confirm).", code: 4, errorCode: "SUBMIT_GUARD", extra: [
+                        "blocked": true, "reason": "SUBMIT_GUARD", "label": shown
+                    ])
+                }
+            }
+            // C15: At hop 0, check AXGroup's own labels above, then stop climbing (never treat generic group as actionable unless labeled).
+            if hop == 0 && role == "AXGroup" { break }
+            if actionableRoles.contains(role) {
+                if !hop0StaticText.isEmpty && axIsDestructiveLabel(hop0StaticText) {
+                    let shown = hop0StaticText.count > 100 ? String(hop0StaticText.prefix(100)) : hop0StaticText
+                    try fail("Blocked destructive native target '\(shown)' at (\(Int(screenPt.x.rounded())),\(Int(screenPt.y.rounded()))) (pass --allow-submit to confirm).", code: 4, errorCode: "SUBMIT_GUARD", extra: [
+                        "blocked": true, "reason": "SUBMIT_GUARD", "label": shown
+                    ])
+                }
+                // N4/G2/C18: Only skip OCR fallback if this actionable control exposed a non-empty trimmed title/description/help or child static text.
+                if sawNonEmptyLabel || !hop0StaticText.isEmpty {
+                    foundActionableControl = true
+                }
+                break
+            }
+            guard let rawParent = fetchSingleAttribute(cur, kAXParentAttribute) else { break }
+            let ref = rawParent as AnyObject
+            guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { break }
+            cur = (ref as! AXUIElement)
+        }
+    }
+
+    // G2/G3/C4/C16/C17/C19: Weak-AX fail-closed fallback: if AX returned no labeled actionable control (e.g. WeakAxCanvasView),
+    // OCR a generous horizontal patch around the target point to enforce SUBMIT_GUARD across full painted button widths.
+    // Fails closed with rc=3 SUBMIT_GUARD_UNVERIFIED if permission, capture, or OCR fails (pass --allow-submit to bypass).
+    if !foundActionableControl && allowOcrFallback {
+        guard CGPreflightScreenCaptureAccess() else {
+            try fail("Cannot verify SUBMIT_GUARD on weak-AX target without Screen Recording permission (grant Screen Recording or pass --allow-submit).", code: 3, errorCode: "SUBMIT_GUARD_UNVERIFIED")
+        }
+        let winImg: CGImage
+        let capFrame: CGRect
+        do {
+            let cap = try captureWindowForOCR(pid: target.app.pid, expectedBounds: target.frame, titleHint: target.winTitle, isMinimized: false)
+            winImg = cap.0
+            capFrame = cap.1
+        } catch {
+            try fail("Cannot verify SUBMIT_GUARD: window capture failed (\(axReturnErrorSummary(error))).", code: 3, errorCode: "SUBMIT_GUARD_UNVERIFIED")
+        }
+        guard capFrame.size.width > 0, capFrame.size.height > 0 else {
+            try fail("Cannot verify SUBMIT_GUARD: invalid captured window frame.", code: 3, errorCode: "SUBMIT_GUARD_UNVERIFIED")
+        }
+        let sx = Double(winImg.width) / Double(capFrame.size.width)
+        let sy = Double(winImg.height) / Double(capFrame.size.height)
+        let relX = Double(screenPt.x - capFrame.origin.x)
+        let relY = Double(screenPt.y - capFrame.origin.y)
+        let halfW = 220.0
+        let halfH = 44.0
+        let lx0 = max(0.0, relX - halfW)
+        let ly0 = max(0.0, relY - halfH)
+        let lx1 = min(Double(capFrame.size.width), relX + halfW)
+        let ly1 = min(Double(capFrame.size.height), relY + halfH)
+        let pxRect = CGRect(
+            x: floor(lx0 * sx),
+            y: floor(ly0 * sy),
+            width: max(8.0, ceil((lx1 - lx0) * sx)),
+            height: max(8.0, ceil((ly1 - ly0) * sy))
+        ).intersection(CGRect(x: 0, y: 0, width: winImg.width, height: winImg.height))
+        let cw = Int(pxRect.width.rounded(.down))
+        let ch = Int(pxRect.height.rounded(.down))
+        guard cw >= 8, ch >= 8, let rawCrop = winImg.cropping(to: pxRect),
+              let patchCtx = CGContext(
+                data: nil,
+                width: cw,
+                height: ch,
+                bitsPerComponent: 8,
+                bytesPerRow: cw * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            try fail("Cannot verify SUBMIT_GUARD: failed cropping OCR guard patch.", code: 3, errorCode: "SUBMIT_GUARD_UNVERIFIED")
+        }
+        // Materialize cropped ImageIO sub-image into a fresh contiguous RGBA buffer so CoreImage/Vision
+        // never overruns the parent ImageIO guard page on bottom/right edge crops.
+        patchCtx.draw(rawCrop, in: CGRect(x: 0, y: 0, width: cw, height: ch))
+        guard let patch = patchCtx.makeImage() else {
+            try fail("Cannot verify SUBMIT_GUARD: failed finalizing OCR guard patch.", code: 3, errorCode: "SUBMIT_GUARD_UNVERIFIED")
+        }
+        let patchScreenFrame = CGRect(
+            x: Double(capFrame.origin.x) + Double(pxRect.origin.x) / sx,
+            y: Double(capFrame.origin.y) + Double(pxRect.origin.y) / sy,
+            width: Double(pxRect.size.width) / sx,
+            height: Double(pxRect.size.height) / sy
+        )
+        let hits: [OcrHit]
+        do {
+            hits = try runVisionOCR(image: patch, frame: patchScreenFrame, fast: false, minConfidence: 0.35, allowFastFallback: false)
+        } catch {
+            try fail("Cannot verify SUBMIT_GUARD: Vision OCR failed (\(axReturnErrorSummary(error))).", code: 3, errorCode: "SUBMIT_GUARD_UNVERIFIED")
+        }
+        let ptX = Double(screenPt.x)
+        let ptY = Double(screenPt.y)
+        // C17/C1: Check whether the target point sits directly inside the tight box (6 pt pad) of a safe non-destructive label
+        // that is visibly a separate control (NOT a wrapped 2nd line/subtitle directly under a destructive hit).
+        let tightPad = 6.0
+        func inTightBox(_ h: OcrHit) -> Bool {
+            ptX >= h.x - tightPad && ptX <= h.x + h.w + tightPad && ptY >= h.y - tightPad && ptY <= h.y + h.h + tightPad
+        }
+        let tightSafeHits = hits.filter { !axIsDestructiveLabel($0.lineText) && inTightBox($0) }
+        func isSeparateControl(_ safe: OcrHit, from destr: OcrHit) -> Bool {
+            let horizOverlap = min(safe.x + safe.w, destr.x + destr.w) - max(safe.x, destr.x)
+            if horizOverlap <= 0 { return true }
+            let lineH = max(safe.h, destr.h)
+            let vertGap = max(safe.y - (destr.y + destr.h), destr.y - (safe.y + safe.h))
+            let centerDist = abs(safe.cy - destr.cy)
+            return vertGap >= max(10.0, 0.7 * lineH) && centerDist >= max(24.0, 1.7 * lineH)
+        }
+        for h in hits {
+            guard axIsDestructiveLabel(h.lineText) else { continue }
+            let tightDestr = inTightBox(h)
+            if !tightDestr && tightSafeHits.contains(where: { isSeparateControl($0, from: h) }) { continue }
+            // G2: Expand hit box horizontally to cover wide painted buttons (e.g. 180pt buttons with centered text).
+            let padX = max(95.0, h.w * 0.9)
+            let padY = max(22.0, h.h * 0.8)
+            if tightDestr || (ptX >= h.x - padX && ptX <= h.x + h.w + padX && ptY >= h.y - padY && ptY <= h.y + h.h + padY) {
+                let shown = h.lineText.count > 100 ? String(h.lineText.prefix(100)) : h.lineText
+                try fail("Blocked destructive painted target '\(shown)' at (\(Int(screenPt.x.rounded())),\(Int(screenPt.y.rounded()))) (pass --allow-submit to confirm).", code: 4, errorCode: "SUBMIT_GUARD", extra: [
+                    "blocked": true, "reason": "SUBMIT_GUARD", "label": shown
+                ])
+            }
+        }
+        // C16: Repeat cheap identity & bounds check after OCR pass immediately before returning to mouseDown.
+        if !dryRun {
+            guard isWindowHitUnoccluded(at: screenPt, expectedWindow: target.win, expectedPid: target.app.pid, expectedWindowId: target.wid) else {
+                try fail("Target window '\(target.winTitle)' became occluded during guard check.", code: 3, errorCode: "OCCLUDED")
+            }
+            guard let liveSnap = readWindowSnapshot(target.win), boundsMatch(liveSnap.bounds, target.frame, tolerance: 2.0) else {
+                try fail("Target window '\(target.winTitle)' moved or resized during guard check.", code: 3, errorCode: "WINDOW_MOVED")
+            }
+        }
+    }
+}
+
+func loadCGImageFromPath(_ path: String, cwd: String? = nil) throws -> CGImage {
+    let resolvedPath = try resolveClientPath(path, cwd: cwd)
+    let url = URL(fileURLWithPath: resolvedPath)
+    guard let data = try? Data(contentsOf: url), !data.isEmpty,
+          let src = CGImageSourceCreateWithData(data as CFData, nil),
+          let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+        try fail("Could not load image for OCR: \(path)", code: 1)
+    }
+    return img
+}
+
+func captureWindowForOCR(pid: pid_t, expectedBounds: CGRect?, titleHint: String, isMinimized: Bool) throws -> (CGImage, CGRect, UInt32) {
+    if isMinimized {
+        try fail("Target window '\(titleHint)' is minimized and not on screen for OCR.", code: 2, errorCode: "WINDOW_OFFSCREEN")
+    }
+    guard CGPreflightScreenCaptureAccess() else {
+        try fail("Screen Recording permission required for live window OCR (grant permission in System Settings > Privacy & Security > Screen Recording, or pass --image <path>).", code: 2, errorCode: "NO_SCREEN_RECORDING")
+    }
+    let best = try resolveOnScreenWindowForApp(pid: pid, expectedBounds: expectedBounds, titleHint: titleHint, isMinimized: isMinimized)
 
     // N9: Private 0700 temp directory via mkdtemp prevents symlink TOCTOU in shared temp dirs.
     let tmplStr = (NSTemporaryDirectory() as NSString).appendingPathComponent("mac-use-ocr-XXXXXX")
@@ -3253,6 +3820,165 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 box.set(idx, entry)
             }
             try printJSON(box.items.compactMap { $0 })
+
+        case "launch":
+            var targetSpec: String? = nil
+            var activateApp = false
+            var hideApp = false
+            var stopFlags = false
+            var i = 1
+            while i < args.count {
+                let a = args[i]
+                if !stopFlags && a == "--" { stopFlags = true; i += 1; continue }
+                if !stopFlags {
+                    switch a {
+                    case "--activate": activateApp = true; i += 1; continue
+                    case "--hide": hideApp = true; i += 1; continue
+                    default:
+                        if a.hasPrefix("-") { try fail("Unknown flag '\(a)' for launch", code: 1) }
+                    }
+                }
+                if targetSpec == nil {
+                    targetSpec = a
+                } else {
+                    try fail("Unexpected extra argument '\(a)' for launch", code: 1)
+                }
+                i += 1
+            }
+            guard let rawTarget = targetSpec?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty else {
+                try fail("Usage: mac-ax-ctl launch <AppName|BundleId|Path.app> [--activate] [--hide]", code: 1)
+            }
+            let t0 = nowMs()
+            let lower = rawTarget.lowercased()
+            var targetStdPathLower: String? = nil
+            var targetAppURL: URL? = nil
+            if rawTarget.contains("/") || rawTarget.hasPrefix("~") {
+                let p = try resolveClientPath(rawTarget, cwd: clientCwd)
+                let stdURL = URL(fileURLWithPath: p).resolvingSymlinksInPath().standardizedFileURL
+                let stdPath = stdURL.path
+                targetStdPathLower = stdPath.lowercased()
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: stdPath, isDirectory: &isDir), isDir.boolValue, stdPath.lowercased().hasSuffix(".app") {
+                    targetAppURL = stdURL
+                }
+            }
+            let bareLower = lower.hasSuffix(".app") ? String(lower.dropLast(4)) : lower
+
+            // Check if already running first so we never steal foreground focus when !activateApp.
+            // Prioritize .regular apps ahead of .accessory/.prohibited helpers.
+            let allRunning = liveRunningApplications().filter { !$0.isTerminated }
+            let orderedRunning = allRunning.filter { $0.activationPolicy == .regular } + allRunning.filter { $0.activationPolicy != .regular }
+            let running = orderedRunning.first { app in
+                if let wantPath = targetStdPathLower {
+                    if let bp = app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path.lowercased(), bp == wantPath { return true }
+                    return false
+                }
+                if let bid = app.bundleIdentifier?.lowercased(), bid == lower { return true }
+                if let nm = app.localizedName?.lowercased(), nm == bareLower { return true }
+                if let u = app.bundleURL {
+                    let bn = u.deletingPathExtension().lastPathComponent.lowercased()
+                    if bn == bareLower { return true }
+                }
+                return false
+            }
+            if let existing = running {
+                var didAct = false
+                var didHide = false
+                if activateApp {
+                    didAct = existing.activate(options: [])
+                    if !didAct {
+                        try fail("macOS rejected activation for '\(existing.localizedName ?? rawTarget)'", code: 2)
+                    }
+                } else if hideApp {
+                    didHide = existing.hide()
+                    if !didHide {
+                        try fail("macOS rejected hiding '\(existing.localizedName ?? rawTarget)'", code: 2)
+                    }
+                }
+                try printJSON([
+                    "ok": true,
+                    "app": existing.localizedName ?? rawTarget,
+                    "pid": Int(existing.processIdentifier),
+                    "bundleId": existing.bundleIdentifier ?? "",
+                    "alreadyRunning": true,
+                    "activated": didAct,
+                    "hidden": didHide,
+                    "ms": Int((nowMs() - t0).rounded())
+                ])
+                break
+            }
+
+            // Resolve application bundle URL
+            var appURL: URL? = targetAppURL
+            if appURL == nil && targetStdPathLower == nil {
+                appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: rawTarget)
+            }
+            if appURL == nil && targetStdPathLower == nil {
+                let wantName = lower.hasSuffix(".app") ? rawTarget : "\(rawTarget).app"
+                let wantLower = wantName.lowercased()
+                let searchDirs = [
+                    "/System/Applications",
+                    "/System/Applications/Utilities",
+                    "/System/Library/CoreServices",
+                    "/Applications",
+                    NSHomeDirectory() + "/Applications",
+                ]
+                for dir in searchDirs {
+                    let direct = (dir as NSString).appendingPathComponent(wantName)
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: direct, isDirectory: &isDir), isDir.boolValue {
+                        appURL = URL(fileURLWithPath: direct)
+                        break
+                    }
+                    if let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) {
+                        if let hit = entries.first(where: { $0.lowercased() == wantLower }) {
+                            let full = (dir as NSString).appendingPathComponent(hit)
+                            if FileManager.default.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
+                                appURL = URL(fileURLWithPath: full)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            guard let resolvedURL = appURL else {
+                try fail("Application '\(rawTarget)' not found", code: 3)
+            }
+
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = activateApp
+            cfg.hides = hideApp && !activateApp
+            cfg.addsToRecentItems = false
+
+            final class LaunchBox: @unchecked Sendable {
+                var app: NSRunningApplication? = nil
+                var err: Error? = nil
+            }
+            let lbox = LaunchBox()
+            let sem = DispatchSemaphore(value: 0)
+            NSWorkspace.shared.openApplication(at: resolvedURL, configuration: cfg) { launchedApp, openErr in
+                lbox.app = launchedApp
+                lbox.err = openErr
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + 8.0) == .timedOut {
+                try fail("Timed out launching '\(rawTarget)'", code: 2)
+            }
+            if let e = lbox.err {
+                try fail("Failed to launch '\(rawTarget)': \(e.localizedDescription)", code: 2)
+            }
+            let launched = lbox.app
+            try printJSON([
+                "ok": true,
+                "app": launched?.localizedName ?? resolvedURL.deletingPathExtension().lastPathComponent,
+                "pid": Int(launched?.processIdentifier ?? 0),
+                "bundleId": launched?.bundleIdentifier ?? "",
+                "path": resolvedURL.path,
+                "alreadyRunning": false,
+                "activated": activateApp,
+                "hidden": hideApp && !activateApp,
+                "ms": Int((nowMs() - t0).rounded())
+            ])
 
         case "inspect":
             guard args.count >= 2 else {
@@ -3793,6 +4519,112 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             }
             try printJSON(out)
 
+        case "screenshot":
+            var positionals: [String] = []
+            var windowFilter: String? = nil
+            var drawGrid = false
+            var step = 100
+            var i = 1
+            while i < args.count {
+                switch args[i] {
+                case "--grid": drawGrid = true
+                case "--window":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --window", code: 1) }
+                    windowFilter = args[i]
+                case "--step":
+                    i += 1
+                    guard i < args.count, let v = Int(args[i]), v >= 20, v <= 500 else {
+                        try fail("Invalid --step (expected integer 20..500)", code: 1)
+                    }
+                    step = v
+                default:
+                    if args[i].hasPrefix("--") { try fail("Unknown flag '\(args[i])' for screenshot", code: 1) }
+                    positionals.append(args[i])
+                }
+                i += 1
+            }
+            guard positionals.count == 2 else {
+                try fail("Usage: mac-ax-ctl screenshot <AppName|pid:N> <out.png> [--window <substr>] [--grid] [--step <px>]")
+            }
+            let outPath = try resolveClientPath(positionals[1], cwd: clientCwd)
+            try requireTrust()
+            let resolved = try resolveApp(positionals[0])
+            let axApp = AXUIElementCreateApplication(resolved.pid)
+            AXUIElementSetMessagingTimeout(axApp, 1.5)
+            let (win, winTitle) = try pickWindow(appElement: axApp, appName: resolved.name, windowFilter: windowFilter)
+            let snap = readWindowSnapshot(win)
+            let (rawImg, frame, targetWid) = try captureWindowForOCR(pid: resolved.pid, expectedBounds: snap?.bounds, titleHint: winTitle, isMinimized: snap?.minimized ?? false)
+            let scale = frame.size.width > 0 ? ((Double(rawImg.width) / Double(frame.size.width)) * 100.0).rounded() / 100.0 : 1.0
+            let finalImg = drawGrid
+                ? try renderCoordinateGrid(on: rawImg, logicalWidth: Double(frame.size.width), logicalHeight: Double(frame.size.height), step: step)
+                : rawImg
+            let bytes = try writeCGImagePNGAtomic(finalImg, to: outPath)
+            try printJSON([
+                "ok": true,
+                "path": outPath,
+                "bytes": bytes,
+                "app": resolved.name,
+                "pid": Int(resolved.pid),
+                "window": winTitle,
+                "wid": Int(targetWid),
+                "x": Double(frame.origin.x),
+                "y": Double(frame.origin.y),
+                "w": Double(frame.size.width),
+                "h": Double(frame.size.height),
+                "pixelWidth": finalImg.width,
+                "pixelHeight": finalImg.height,
+                "scale": scale,
+                "grid": drawGrid,
+                "step": step
+            ])
+
+        case "grid":
+            var positionals: [String] = []
+            var scale = 1.0
+            var step = 100
+            var i = 1
+            while i < args.count {
+                switch args[i] {
+                case "--scale":
+                    i += 1
+                    guard i < args.count, let v = Double(args[i]), v.isFinite, v >= 0.05, v <= 8.0 else {
+                        try fail("Invalid --scale (expected 0.05..8)", code: 1)
+                    }
+                    scale = v
+                case "--step":
+                    i += 1
+                    guard i < args.count, let v = Int(args[i]), v >= 20, v <= 500 else {
+                        try fail("Invalid --step (expected integer 20..500)", code: 1)
+                    }
+                    step = v
+                default:
+                    if args[i].hasPrefix("--") { try fail("Unknown flag '\(args[i])' for grid", code: 1) }
+                    positionals.append(args[i])
+                }
+                i += 1
+            }
+            guard positionals.count == 2 else {
+                try fail("Usage: mac-ax-ctl grid <in.png> <out.png> [--scale <dpr>] [--step <px>]")
+            }
+            let inImg = try loadCGImageFromPath(positionals[0], cwd: clientCwd)
+            let outPath = try resolveClientPath(positionals[1], cwd: clientCwd)
+            let logicalW = Double(inImg.width) / scale
+            let logicalH = Double(inImg.height) / scale
+            let gridded = try renderCoordinateGrid(on: inImg, logicalWidth: logicalW, logicalHeight: logicalH, step: step)
+            let bytes = try writeCGImagePNGAtomic(gridded, to: outPath)
+            try printJSON([
+                "ok": true,
+                "path": outPath,
+                "bytes": bytes,
+                "width": gridded.width,
+                "height": gridded.height,
+                "logicalWidth": (logicalW * 10.0).rounded() / 10.0,
+                "logicalHeight": (logicalH * 10.0).rounded() / 10.0,
+                "scale": scale,
+                "step": step
+            ])
+
         case "ocr":
             var positionals: [String] = []
             var windowFilter: String? = nil
@@ -3959,7 +4791,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             let (win, winTitle) = try pickWindow(appElement: axApp, appName: resolved.name, windowFilter: windowFilter)
             let snap = readWindowSnapshot(win)
             let (cgImg, frame, targetWid) = try captureWindowForOCR(pid: resolved.pid, expectedBounds: snap?.bounds, titleHint: winTitle, isMinimized: snap?.minimized ?? false)
-            let allHits = try runVisionOCR(image: cgImg, frame: frame, fast: fast, minConfidence: minConf)
+            let allHits = try runVisionOCR(image: cgImg, frame: frame, fast: fast && allowSubmit, minConfidence: minConf, allowFastFallback: allowSubmit)
             let matchRes = filterOcrHits(allHits, query: query, exactOnly: exactOnly)
             let matched = matchRes.matches
             let unresolved = matchRes.unresolved
@@ -4376,6 +5208,10 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
 
         case "click-xy":
             var positionals: [String] = []
+            var appTarget: String? = nil
+            var windowFilter: String? = nil
+            var allowSubmit = false
+            var noActivate = false
             var isDouble = false
             var isRight = false
             var modifiers: [ModifierKey] = []
@@ -4385,6 +5221,16 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             var i = 1
             while i < args.count {
                 switch args[i] {
+                case "--app":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --app", code: 1) }
+                    appTarget = args[i]
+                case "--window":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --window", code: 1) }
+                    windowFilter = args[i]
+                case "--allow-submit": allowSubmit = true
+                case "--no-activate": noActivate = true
                 case "--double": isDouble = true
                 case "--right": isRight = true
                 case "--dry-run": dryRun = true
@@ -4408,44 +5254,96 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             }
             guard positionals.count == 2, let x = Double(positionals[0]), let y = Double(positionals[1]),
                   isValidCoord(x), isValidCoord(y) else {
-                try fail("Usage: mac-ax-ctl click-xy <x> <y> [--double] [--right] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]")
+                try fail("Usage: mac-ax-ctl click-xy <x> <y> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--double] [--right] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]")
+            }
+            if appTarget == nil && (windowFilter != nil || noActivate || allowSubmit) {
+                try fail("--window, --no-activate, and --allow-submit require --app on click-xy", code: 1)
             }
             try requireTrust()
-            let pt = CGPoint(x: x, y: y)
+            var targetPt = CGPoint(x: x, y: y)
+            var appWinTarget: AppWindowTarget? = nil
+            if let appArg = appTarget {
+                let ra = try resolveApp(appArg)
+                let axApp = AXUIElementCreateApplication(ra.pid)
+                AXUIElementSetMessagingTimeout(axApp, 1.5)
+                let (win, wt) = try pickWindow(appElement: axApp, appName: ra.name, windowFilter: windowFilter)
+                let snap = readWindowSnapshot(win)
+                let (frame, wid) = try resolveOnScreenWindowForApp(pid: ra.pid, expectedBounds: snap?.bounds, titleHint: wt, isMinimized: snap?.minimized ?? false)
+                if x < 0 || y < 0 || x >= Double(frame.size.width) || y >= Double(frame.size.height) {
+                    try fail("click-xy (\(x), \(y)) outside window '\(wt)' bounds (\(Int(frame.size.width))x\(Int(frame.size.height)))", code: 1)
+                }
+                appWinTarget = AppWindowTarget(app: ra, axApp: axApp, win: win, winTitle: wt, frame: frame, wid: wid)
+                targetPt = CGPoint(x: Double(frame.origin.x) + x, y: Double(frame.origin.y) + y)
+            }
+            let pt = targetPt
+            var savedFocus: SavedFocusAndCursor? = nil
+            var didDeliverRightClick = false
+            let boundTarget: StateBoundTarget = appWinTarget.map { .semantic(expectedPid: $0.app.pid, windowFilter: windowFilter, expectedWindow: $0.win) } ?? .pointer(points: [pt])
             let cancelCheck = makeCancelCheck(isDaemon: isDaemon, clientFd: clientFd)
             let res = try runPhysicalInput(
                 dryRun: dryRun,
                 timeoutSec: timeoutSec,
                 stateId: stateId,
-                target: .pointer(points: [pt]),
-                expectFocusOnSuccess: true,
+                target: boundTarget,
+                expectFocusOnSuccess: appWinTarget == nil,
                 isDaemon: isDaemon,
-                cancelCheck: cancelCheck
+                cancelCheck: cancelCheck,
+                beforeBody: {
+                    if !dryRun && appWinTarget != nil {
+                        savedFocus = SavedFocusAndCursor.capture()
+                    }
+                },
+                afterCleanup: {
+                    if let sf = savedFocus, let awt = appWinTarget {
+                        sf.restore(targetPid: awt.app.pid, targetWin: awt.win, keepFocusForRightClick: isRight && didDeliverRightClick)
+                    }
+                }
             ) { session in
+                if let awt = appWinTarget {
+                    try prepareTargetWindowForInput(session: session, target: awt, points: [pt], noActivate: noActivate, dryRun: dryRun)
+                    // C14/G19: Run pre-event SUBMIT_GUARD on live input before posting modifierDown/mouseMove so blocked clicks never bump epoch.
+                    if !dryRun {
+                        try guardNativePointForSubmit(at: pt, target: awt, dryRun: false, allowSubmit: allowSubmit)
+                    }
+                }
                 let btn: MouseButtonKind = isRight ? .right : .left
                 for mod in modifiers { try session.modifierDown(mod) }
                 try session.mouseMove(to: pt)
                 try session.sleepInterruptible(microseconds: 12_000)
                 let clicks = isDouble ? 2 : 1
                 for c in 1...clicks {
+                    // G4/C20: Re-verify occlusion, bounds & AX guard before every press; skip slow OCR repeat on 2nd click of --double.
+                    if let awt = appWinTarget {
+                        try guardNativePointForSubmit(at: pt, target: awt, dryRun: dryRun, allowSubmit: allowSubmit, allowOcrFallback: c == 1)
+                    }
                     try session.mouseDown(btn, at: pt, clickState: Int64(c))
+                    if isRight { didDeliverRightClick = true }
                     try session.sleepInterruptible(microseconds: 15_000)
                     session.mouseUp(btn, at: pt, clickState: Int64(c))
                     if c < clicks { try session.sleepInterruptible(microseconds: 25_000) }
                 }
                 for mod in modifiers.reversed() { session.modifierUp(mod) }
+                if !dryRun && appWinTarget != nil {
+                    try session.sleepInterruptible(microseconds: 20_000)
+                }
             }
             var out: [String: Any] = [
                 "ok": true,
                 "action": "click-xy",
                 "x": x,
                 "y": y,
+                "screenX": Double(pt.x),
+                "screenY": Double(pt.y),
                 "double": isDouble,
                 "right": isRight,
                 "trusted": true,
                 "dryRun": dryRun,
                 "cleanup": res.cleanup.toDict()
             ]
+            if let awt = appWinTarget {
+                out["app"] = awt.app.name
+                out["window"] = awt.winTitle
+            }
             if !modifiers.isEmpty { out["modifiers"] = modifiers.map { $0.rawValue } }
             if let nextId = res.successorStateId { out["stateId"] = nextId }
             if dryRun { out["events"] = res.events }
@@ -4453,6 +5351,10 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
 
         case "drag-xy":
             var positionals: [String] = []
+            var appTarget: String? = nil
+            var windowFilter: String? = nil
+            var allowSubmit = false
+            var noActivate = false
             var steps = 12
             var modifiers: [ModifierKey] = []
             var timeoutSec = 30.0
@@ -4461,6 +5363,16 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
             var i = 1
             while i < args.count {
                 switch args[i] {
+                case "--app":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else { try fail("Missing value for --app", code: 1) }
+                    appTarget = args[i]
+                case "--window":
+                    i += 1
+                    guard i < args.count else { try fail("Missing value for --window", code: 1) }
+                    windowFilter = args[i]
+                case "--allow-submit": allowSubmit = true
+                case "--no-activate": noActivate = true
                 case "--steps":
                     i += 1
                     guard i < args.count, let s = Int(args[i]) else { try fail("Invalid --steps value", code: 1) }
@@ -4489,45 +5401,101 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                   let x1 = Double(positionals[0]), let y1 = Double(positionals[1]),
                   let x2 = Double(positionals[2]), let y2 = Double(positionals[3]),
                   isValidCoord(x1), isValidCoord(y1), isValidCoord(x2), isValidCoord(y2) else {
-                try fail("Usage: mac-ax-ctl drag-xy <x1> <y1> <x2> <y2> [--steps 12] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]")
+                try fail("Usage: mac-ax-ctl drag-xy <x1> <y1> <x2> <y2> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--steps 12] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]")
+            }
+            if appTarget == nil && (windowFilter != nil || noActivate || allowSubmit) {
+                try fail("--window, --no-activate, and --allow-submit require --app on drag-xy", code: 1)
             }
             try requireTrust()
-            let p1 = CGPoint(x: x1, y: y1)
-            let p2 = CGPoint(x: x2, y: y2)
+            var p1 = CGPoint(x: x1, y: y1)
+            var p2 = CGPoint(x: x2, y: y2)
+            var appWinTarget: AppWindowTarget? = nil
+            if let appArg = appTarget {
+                let ra = try resolveApp(appArg)
+                let axApp = AXUIElementCreateApplication(ra.pid)
+                AXUIElementSetMessagingTimeout(axApp, 1.5)
+                let (win, wt) = try pickWindow(appElement: axApp, appName: ra.name, windowFilter: windowFilter)
+                let snap = readWindowSnapshot(win)
+                let (frame, wid) = try resolveOnScreenWindowForApp(pid: ra.pid, expectedBounds: snap?.bounds, titleHint: wt, isMinimized: snap?.minimized ?? false)
+                if x1 < 0 || y1 < 0 || x1 >= Double(frame.size.width) || y1 >= Double(frame.size.height) ||
+                   x2 < 0 || y2 < 0 || x2 >= Double(frame.size.width) || y2 >= Double(frame.size.height) {
+                    try fail("drag-xy coordinates outside window '\(wt)' bounds (\(Int(frame.size.width))x\(Int(frame.size.height)))", code: 1)
+                }
+                appWinTarget = AppWindowTarget(app: ra, axApp: axApp, win: win, winTitle: wt, frame: frame, wid: wid)
+                p1 = CGPoint(x: Double(frame.origin.x) + x1, y: Double(frame.origin.y) + y1)
+                p2 = CGPoint(x: Double(frame.origin.x) + x2, y: Double(frame.origin.y) + y2)
+            }
+            var savedFocus: SavedFocusAndCursor? = nil
+            let boundTarget: StateBoundTarget = appWinTarget.map { .semantic(expectedPid: $0.app.pid, windowFilter: windowFilter, expectedWindow: $0.win) } ?? .pointer(points: [p1, p2])
             let cancelCheck = makeCancelCheck(isDaemon: isDaemon, clientFd: clientFd)
             let res = try runPhysicalInput(
                 dryRun: dryRun,
                 timeoutSec: timeoutSec,
                 stateId: stateId,
-                target: .pointer(points: [p1, p2]),
-                expectFocusOnSuccess: true,
+                target: boundTarget,
+                expectFocusOnSuccess: appWinTarget == nil,
                 isDaemon: isDaemon,
-                cancelCheck: cancelCheck
+                cancelCheck: cancelCheck,
+                beforeBody: {
+                    if !dryRun && appWinTarget != nil {
+                        savedFocus = SavedFocusAndCursor.capture()
+                    }
+                },
+                afterCleanup: {
+                    if let sf = savedFocus, let awt = appWinTarget {
+                        sf.restore(targetPid: awt.app.pid, targetWin: awt.win, keepFocusForRightClick: false)
+                    }
+                }
             ) { session in
+                if let awt = appWinTarget {
+                    try prepareTargetWindowForInput(session: session, target: awt, points: [p1, p2], noActivate: noActivate, dryRun: dryRun)
+                    // C14/G19: Run pre-event SUBMIT_GUARD on live input before posting modifierDown/mouseMove so blocked drags never bump epoch.
+                    if !dryRun {
+                        try guardNativePointForSubmit(at: p1, target: awt, dryRun: false, allowSubmit: allowSubmit)
+                        try guardNativePointForSubmit(at: p2, target: awt, dryRun: false, allowSubmit: allowSubmit)
+                    }
+                }
                 for mod in modifiers { try session.modifierDown(mod) }
                 try session.mouseMove(to: p1)
                 try session.sleepInterruptible(microseconds: 15_000)
+                if let awt = appWinTarget {
+                    try guardNativePointForSubmit(at: p1, target: awt, dryRun: dryRun, allowSubmit: allowSubmit)
+                    try guardNativePointForSubmit(at: p2, target: awt, dryRun: dryRun, allowSubmit: allowSubmit)
+                    // G4: Re-verify p1 occlusion & bounds right before mouseDown after p2's OCR pass completes.
+                    if !dryRun {
+                        try guardNativePointForSubmit(at: p1, target: awt, dryRun: false, allowSubmit: true, allowOcrFallback: false)
+                    }
+                }
                 try session.mouseDown(.left, at: p1, clickState: 1)
                 try session.sleepInterruptible(microseconds: 20_000)
                 for s in 1...steps {
                     let frac = Double(s) / Double(steps)
-                    let cur = CGPoint(x: x1 + (x2 - x1) * frac, y: y1 + (y2 - y1) * frac)
+                    let cur = CGPoint(x: Double(p1.x) + Double(p2.x - p1.x) * frac, y: Double(p1.y) + Double(p2.y - p1.y) * frac)
                     try session.mouseDrag(.left, to: cur)
                     try session.sleepInterruptible(microseconds: 12_000)
                 }
                 session.mouseUp(.left, at: p2, clickState: 1)
                 for mod in modifiers.reversed() { session.modifierUp(mod) }
+                if !dryRun && appWinTarget != nil {
+                    try session.sleepInterruptible(microseconds: 20_000)
+                }
             }
             var out: [String: Any] = [
                 "ok": true,
                 "action": "drag-xy",
                 "from": [x1, y1],
                 "to": [x2, y2],
+                "screenFrom": [Double(p1.x), Double(p1.y)],
+                "screenTo": [Double(p2.x), Double(p2.y)],
                 "steps": steps,
                 "trusted": true,
                 "dryRun": dryRun,
                 "cleanup": res.cleanup.toDict()
             ]
+            if let awt = appWinTarget {
+                out["app"] = awt.app.name
+                out["window"] = awt.winTitle
+            }
             if !modifiers.isEmpty { out["modifiers"] = modifiers.map { $0.rawValue } }
             if let nextId = res.successorStateId { out["stateId"] = nextId }
             if dryRun { out["events"] = res.events }

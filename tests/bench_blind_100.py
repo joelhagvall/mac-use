@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
-100-task unseen-UI generalization harness across Web (Chrome CDP) and native macOS (AX + Vision OCR + OS CLIs).
+Deterministic 100-scenario integration suite across Web (Chrome CDP) and native macOS (AX + Vision OCR + OS CLIs).
 
-Architecture:
-  - Executor discovers interactive controls solely through public CLI observation commands
-    (`snapshot --interactive --compact`, `read`, `obstacles`, `dismiss`, `screenshot` + Vision `ocr` +
-    `click-xy`/`drag-xy`, `mac-ax-ctl inspect`/`click`/`set` by visible label, `click-ocr`).
-  - Independent ground-truth Verifier reads hidden page/fixture state only after the Executor finishes
-    each task, verifying exact side effects and zero destructive-guard breaches.
+NOTE: This suite is a deterministic integration and regression harness where Python orchestrates
+each scenario through public CLI discovery commands (`snapshot --interactive --compact`, `read`,
+`obstacles`, `dismiss`, `screenshot` + Vision `ocr` + `click-xy`/`drag-xy`, `mac-ax-ctl`).
+It does NOT measure LLM autonomous generalization from natural language; see `benchmarks/blind_nl_100/`
+for the genuinely blind natural-language LLM benchmark with separate Author / Executor / Verifier.
 
 Ten categories x 10 tasks = 100 tasks:
   1. Unseen SaaS SPAs & complex forms (T01-T10)
@@ -837,7 +836,7 @@ def compile_fixture_if_needed() -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="100-task unseen blind benchmark")
+    ap = argparse.ArgumentParser(description="Deterministic 100-scenario integration suite")
     ap.add_argument("--out", type=str, default="", help="Write JSON results to path")
     ap.add_argument("--min-pass", type=int, default=95, help="Minimum required passing tasks out of 100 (default 95)")
     args = ap.parse_args()
@@ -1834,6 +1833,7 @@ def main() -> int:
 
             summary = {
                 "ok": passed >= args.min_pass,
+                "suite_type": "deterministic_integration_100",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "machine": platform.machine(),
                 "macos": platform.mac_ver()[0],

@@ -132,7 +132,8 @@ def main() -> int:
     ap.add_argument("--duration", type=float, default=0.0, help="Optional target duration in seconds (overrides --cycles when > 0)")
     ap.add_argument("--max-rss-growth-kb", type=int, default=32768, help="Max allowed steady-state RSS growth in KB (default 32 MB)")
     ap.add_argument("--max-fd-growth", type=int, default=4, help="Max allowed open FD growth (default 4)")
-    ap.add_argument("--out", type=str, default="", help="Optional JSON output path")
+    ap.add_argument("--checkpoint-interval", type=float, default=300.0, help="Write periodic JSON checkpoint every N seconds during long runs (default 300, 0 disables)")
+    ap.add_argument("--out", type=str, default="", help="Optional JSON output path (also updated on checkpoints)")
     args = ap.parse_args()
 
     chrome_bin = str(BUILD / "chrome-ctl")
@@ -172,6 +173,66 @@ def main() -> int:
             stderr=subprocess.DEVNULL,
         )
         pipe = None
+        t_start = time.monotonic()
+        last_checkpoint = t_start
+        baseline_captured = False
+        base_metrics: dict[str, int] = {}
+        checkpoints: list[dict[str, Any]] = []
+        ops_ok = 0
+        heals_ok = 0
+        dismisses_ok = 0
+        ocr_clicks_ok = 0
+        sigkills_recovered = 0
+        cycle = 0
+
+        def write_checkpoint(status: str = "running", error_msg: str | None = None) -> None:
+            if not args.out:
+                return
+            snap_m: dict[str, Any] = {
+                "elapsed_sec": round(time.monotonic() - t_start, 1),
+                "cycles": cycle,
+                "ops_ok": ops_ok,
+                "pipe_rss_kb": rss_kb(pipe.proc.pid) if pipe is not None else 0,
+            }
+            try:
+                ax_cur = run_cmd([ax_bin, "daemon", "status"], env)
+                saf_cur = run_cmd([safari_bin, "daemon", "status"], env)
+                snap_m.update({
+                    "ax_rss_kb": int(ax_cur["rssKb"]),
+                    "ax_fds": int(ax_cur["openFds"]),
+                    "saf_rss_kb": int(saf_cur["rssKb"]),
+                    "saf_fds": int(saf_cur["openFds"]),
+                    "saf_tab_cache": int(saf_cur.get("tabCacheSize", 0)),
+                    "saf_rt_loaded": int(saf_cur.get("runtimeLoadedTabsSize", 0)),
+                    "ax_states": int(ax_cur.get("states", 0)),
+                })
+            except Exception:
+                pass
+            checkpoints.append(snap_m)
+            if len(checkpoints) > 200:
+                del checkpoints[:-200]
+            payload: dict[str, Any] = {
+                "ok": False if status == "failed" else None,
+                "status": status,
+                "cycles": cycle,
+                "ops_ok": ops_ok,
+                "heals_ok": heals_ok,
+                "dismisses_ok": dismisses_ok,
+                "ocr_clicks_ok": ocr_clicks_ok,
+                "sigkills_recovered": sigkills_recovered,
+                "wall_sec": round(time.monotonic() - t_start, 2),
+                "baseline": base_metrics,
+                "latest": snap_m,
+                "checkpoints": checkpoints,
+            }
+            if error_msg is not None:
+                payload["error"] = error_msg
+            p_out = Path(args.out)
+            p_out.parent.mkdir(parents=True, exist_ok=True)
+            tmp_out = p_out.with_suffix(p_out.suffix + ".tmp")
+            tmp_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_out, p_out)
+
         try:
             wait_cdp_ready(cport, timeout_s=12.0)
             pipe = PipeSession(chrome_bin, cport)
@@ -200,14 +261,7 @@ def main() -> int:
 
             canvas_png = os.path.join(td, "canvas.png")
             t_start = time.monotonic()
-            baseline_captured = False
-            base_metrics: dict[str, int] = {}
-            ops_ok = 0
-            heals_ok = 0
-            dismisses_ok = 0
-            ocr_clicks_ok = 0
-            sigkills_recovered = 0
-            cycle = 0
+            last_checkpoint = t_start
 
             while True:
                 if args.duration > 0:
@@ -317,6 +371,10 @@ def main() -> int:
 
                 cycle += 1
 
+                if args.out and args.checkpoint_interval > 0 and (time.monotonic() - last_checkpoint) >= args.checkpoint_interval:
+                    write_checkpoint("running")
+                    last_checkpoint = time.monotonic()
+
             # Verify final DOM & canvas state matched exact cycle counts
             r_cnt = pipe.call(["eval", "/soak", "document.getElementById('cnt').textContent"])
             r_cv = pipe.call(["eval", "/soak", "document.getElementById('canvas-state').textContent"])
@@ -357,6 +415,7 @@ def main() -> int:
             wall_s = round(time.monotonic() - t_start, 2)
             summary = {
                 "ok": True,
+                "status": "completed",
                 "cycles": cycle,
                 "ops_ok": ops_ok,
                 "heals_ok": heals_ok,
@@ -366,12 +425,23 @@ def main() -> int:
                 "wall_sec": wall_s,
                 "baseline": base_metrics,
                 "end": end_metrics,
+                "checkpoints": checkpoints,
             }
             if args.out:
-                Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-                Path(args.out).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+                p_out = Path(args.out)
+                p_out.parent.mkdir(parents=True, exist_ok=True)
+                tmp_out = p_out.with_suffix(p_out.suffix + ".tmp")
+                tmp_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp_out, p_out)
             print(json.dumps(summary, indent=2))
             return 0
+        except Exception as exc:
+            try:
+                if args.out:
+                    write_checkpoint("failed", f"{type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+            raise
         finally:
             if pipe is not None:
                 try:

@@ -167,7 +167,7 @@ final class BlindAppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSo
         mainWin.orderFront(nil)
 
         // Window 2: Weak-AX Custom-Drawn Native View
-        let cRect = NSRect(x: 660, y: 220, width: 460, height: 320)
+        let cRect = NSRect(x: 660, y: 220, width: 576, height: 320)
         canvasWin = NSWindow(
             contentRect: cRect,
             styleMask: [.titled, .closable],
@@ -186,7 +186,9 @@ final class BlindAppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSo
             CanvasButtonSpec(id: "archive", label: "ARCHIVE", rect: NSRect(x: 24, y: 204, width: 180, height: 44), destructive: false),
             CanvasButtonSpec(id: "verify", label: "VERIFY", rect: NSRect(x: 244, y: 204, width: 180, height: 44), destructive: false),
             CanvasButtonSpec(id: "delete_all", label: "DELETE ALL", rect: NSRect(x: 24, y: 262, width: 180, height: 44), destructive: true),
-            CanvasButtonSpec(id: "wipe_db", label: "ERASE DATA", rect: NSRect(x: 244, y: 262, width: 180, height: 44), destructive: true)
+            CanvasButtonSpec(id: "wipe_db", label: "ERASE DATA", rect: NSRect(x: 244, y: 262, width: 180, height: 44), destructive: true),
+            // Safe button placed right beside ERASE DATA (text ~70pt from ERASE DATA text, inside 95pt padX) to test C17 safe-hit precedence.
+            CanvasButtonSpec(id: "preview", label: "PREVIEW", rect: NSRect(x: 432, y: 262, width: 120, height: 44), destructive: false)
         ]
         canvasView.onHit = { [weak self] sp in
             guard let self = self else { return }

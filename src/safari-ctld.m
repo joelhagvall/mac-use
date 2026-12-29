@@ -3219,8 +3219,8 @@ static BOOL validateBatchSteps(NSArray *steps, NSString **errOut, NSInteger *bad
         @"select", @"press", @"scroll", @"upload", @"wait", @"net", @"eval", @"read", @"snapshot"
     ]];
     NSSet *netActions = [NSSet setWithArray:@[@"start", @"read", @"stop", @"clear"]];
-    NSArray *boolKeys = @[@"allowSubmit", @"css", @"fallbackCss", @"literalText", @"strict", @"heal", @"skipIfVerified", @"interactiveOnly", @"interactive", @"diff", @"compact", @"links", @"forms", @"buttons", @"captureBodies", @"clear"];
-    NSArray *strKeys = @[@"url", @"js", @"expr", @"verify", @"ref", @"query", @"text", @"selector", @"fallback", @"target", @"dir", @"key", @"path", @"action", @"filter"];
+    NSArray *boolKeys = @[@"allowSubmit", @"css", @"fallbackCss", @"literalText", @"strict", @"heal", @"double", @"doubleClick", @"skipIfVerified", @"interactiveOnly", @"interactive", @"diff", @"compact", @"links", @"forms", @"buttons", @"main", @"captureBodies", @"clear"];
+    NSArray *strKeys = @[@"url", @"js", @"expr", @"verify", @"ref", @"query", @"text", @"selector", @"scope", @"find", @"grep", @"fallback", @"target", @"dir", @"key", @"path", @"action", @"filter"];
     NSDictionary<NSString *, NSArray<NSNumber *> *> *numBounds = @{
         @"seconds":       @[@0.0, @300.0],
         @"timeout":       @[@0.01, @300.0],
@@ -3231,6 +3231,7 @@ static BOOL validateBatchSteps(NSArray *steps, NSString **errOut, NSInteger *bad
         @"max":           @[@0.0, @500000.0],
         @"maxText":       @[@0.0, @500000.0],
         @"maxRefs":       @[@1.0, @5000.0],
+        @"context":       @[@0.0, @20.0],
     };
 
     for (NSUInteger i = 0; i < steps.count; i++) {
@@ -3618,14 +3619,14 @@ static NSString *usageText(void) {
     @"OS input (click-os, drag, type-os) briefly raises Safari and restores focus/cursor unless --activate is passed (pass --activate for --right menus); hover uses DOM events in background (--activate for OS cursor).\n\n"
     @"Commands:\n"
     @"  safari-ctl tabs [needle] [--tsv] [--urls] [--compact]             (alias: list)\n"
-    @"  safari-ctl snapshot <target> [--max-text|--max 4000] [--max-refs 150] [--interactive-only|--interactive] [--compact] [--diff]\n"
+    @"  safari-ctl snapshot <target> [--max-text|--max 4000] [--max-refs 150] [--interactive-only|--interactive] [--selector|--scope CSS] [--main] [--query STR] [--compact] [--diff]\n"
     @"  safari-ctl snapshot-all [needle] [--max-text|--max 2000] [--max-refs 80] [--interactive-only|--interactive] [--compact]\n"
-    @"  safari-ctl read <target> [--max 12000] [--links] [--forms] [--buttons] [--compact]   (alias: text)\n"
+    @"  safari-ctl read <target> [--max 12000] [--selector|--scope CSS] [--main] [--find|--grep STR] [--context 2] [--links] [--forms] [--buttons] [--compact]   (alias: text)\n"
     @"  safari-ctl read-all [needle] [--max 4000] [--compact]\n"
     @"  safari-ctl eval <target> <js|@file|-> [--activate] [--timeout SEC]       (alias: js)\n"
     @"  safari-ctl wait <target> [js-expr] [--text STR] [--selector CSS] [--timeout 15] [--interval SEC]\n"
     @"  safari-ctl navigate <target> <url> [--wait] [--wait-expr EXPR] [--wait-text|--wait-until STR] [--wait-selector CSS] [--settle immediate|adaptive] [--timeout 15] [--activate] [--snapshot [--compact] [--diff] [--interactive-only] [--max-text N] [--max-refs N]]  (alias: goto)\n"
-    @"  safari-ctl click <target> <@eN|text-regex|css> [--css] [--literal|--text] [--strict] [--heal] [--allow-submit] [--activate] [--wait-expr EXPR] [--wait-text|--wait-until STR] [--wait-selector CSS] [--settle immediate|adaptive] [--timeout 10] [--snapshot [--compact] [--diff] [--max-text N] [--max-refs N] [--interactive-only]]\n"
+    @"  safari-ctl click <target> <@eN|text-regex|css> [--css] [--literal|--text] [--strict] [--heal] [--double] [--allow-submit] [--activate] [--wait-expr EXPR] [--wait-text|--wait-until STR] [--wait-selector CSS] [--settle immediate|adaptive] [--timeout 10] [--snapshot [--compact] [--diff] [--max-text N] [--max-refs N] [--interactive-only]]\n"
     @"  safari-ctl obstacles <target>\n"
     @"  safari-ctl dismiss <target> [--allow-submit] [--activate]\n"
     @"  safari-ctl click-os <target> <@eN|text|css> [--css] [--literal|--text] [--strict] [--double] [--right] [--allow-submit] [--activate]\n"
@@ -3924,8 +3925,62 @@ static NSString *snapshotCallJS(NSDictionary *vals, NSSet *bools) {
     BOOL interactiveOnly = [bools containsObject:@"--interactive-only"] || [bools containsObject:@"--interactive"];
     BOOL diff = [bools containsObject:@"--diff"];
     BOOL compact = [bools containsObject:@"--compact"];
-    return [NSString stringWithFormat:@"window.__sctl.snapshot(%@)",
-        jsonEncode(@{@"maxText": @(maxText), @"maxRefs": @(maxRefs), @"interactiveOnly": @(interactiveOnly), @"diff": @(diff), @"compact": @(compact)}, NO)];
+    NSMutableDictionary *opts = [@{@"maxText": @(maxText), @"maxRefs": @(maxRefs), @"interactiveOnly": @(interactiveOnly), @"diff": @(diff), @"compact": @(compact)} mutableCopy];
+    NSString *sel = vals[@"--selector"] ?: vals[@"--scope"];
+    if (sel.length > 0) opts[@"selector"] = sel;
+    if ([bools containsObject:@"--main"]) opts[@"main"] = @YES;
+    NSString *q = vals[@"--query"];
+    if (q.length > 0) opts[@"query"] = q;
+    return [NSString stringWithFormat:@"window.__sctl.snapshot(%@)", jsonEncode(opts, NO)];
+}
+
+static NSString *buildSnapCallJSFromDict(NSDictionary *t, BOOL forSnapshotOp) {
+    NSMutableDictionary *sv = [NSMutableDictionary dictionary];
+    NSMutableSet *sb = [NSMutableSet set];
+    if (t[@"maxText"]) sv[@"--max-text"] = [NSString stringWithFormat:@"%@", t[@"maxText"]];
+    else if (t[@"max"]) sv[@"--max"] = [NSString stringWithFormat:@"%@", t[@"max"]];
+    if (t[@"maxRefs"]) sv[@"--max-refs"] = [NSString stringWithFormat:@"%@", t[@"maxRefs"]];
+    if (isStrictJsonTrue(t[@"interactiveOnly"]) || isStrictJsonTrue(t[@"interactive"])) [sb addObject:@"--interactive-only"];
+    if (isStrictJsonTrue(t[@"diff"])) [sb addObject:@"--diff"];
+    if (isStrictJsonTrue(t[@"compact"])) [sb addObject:@"--compact"];
+    id rawSel = forSnapshotOp ? (t[@"selector"] ?: t[@"scope"]) : (t[@"snapshotSelector"] ?: t[@"snapshotScope"]);
+    if ([rawSel isKindOfClass:[NSString class]] && ((NSString *)rawSel).length > 0) sv[@"--selector"] = (NSString *)rawSel;
+    if (forSnapshotOp ? isStrictJsonTrue(t[@"main"]) : isStrictJsonTrue(t[@"snapshotMain"])) [sb addObject:@"--main"];
+    id rawQ = forSnapshotOp ? t[@"query"] : t[@"snapshotQuery"];
+    if ([rawQ isKindOfClass:[NSString class]] && ((NSString *)rawQ).length > 0) sv[@"--query"] = (NSString *)rawQ;
+    return snapshotCallJS(sv, sb);
+}
+
+static BOOL readDictNeedsRuntime(NSDictionary *s) {
+    if (isStrictJsonTrue(s[@"links"]) || isStrictJsonTrue(s[@"forms"]) || isStrictJsonTrue(s[@"buttons"]) ||
+        isStrictJsonTrue(s[@"main"]) || isStrictJsonTrue(s[@"compact"])) return YES;
+    id sel = s[@"selector"] ?: s[@"scope"];
+    if ([sel isKindOfClass:[NSString class]] && ((NSString *)sel).length > 0) return YES;
+    id find = s[@"find"] ?: s[@"grep"];
+    if ([find isKindOfClass:[NSString class]] && ((NSString *)find).length > 0) return YES;
+    return NO;
+}
+
+static NSString *buildReadCallJSFromDict(NSDictionary *s, NSInteger maxC) {
+    NSMutableDictionary *opts = [@{
+        @"max": @(maxC),
+        @"links": @(isStrictJsonTrue(s[@"links"])),
+        @"forms": @(isStrictJsonTrue(s[@"forms"])),
+        @"buttons": @(isStrictJsonTrue(s[@"buttons"])),
+    } mutableCopy];
+    id sel = s[@"selector"] ?: s[@"scope"];
+    if ([sel isKindOfClass:[NSString class]] && ((NSString *)sel).length > 0) opts[@"selector"] = (NSString *)sel;
+    if (isStrictJsonTrue(s[@"main"])) opts[@"main"] = @YES;
+    id find = s[@"find"] ?: s[@"grep"];
+    if ([find isKindOfClass:[NSString class]] && ((NSString *)find).length > 0) {
+        opts[@"find"] = (NSString *)find;
+        NSInteger ctxL = isStrictJsonNumber(s[@"context"]) ? [(NSNumber *)s[@"context"] integerValue] : 2;
+        if (ctxL < 0) ctxL = 0;
+        if (ctxL > 20) ctxL = 20;
+        opts[@"context"] = @(ctxL);
+    }
+    if (isStrictJsonTrue(s[@"compact"])) opts[@"compact"] = @YES;
+    return [NSString stringWithFormat:@"window.__sctl.read(%@)", jsonEncode(opts, NO)];
 }
 
 // Wait for a Safari tab to report visibilityState === 'visible' and complete 2 rAF ticks.
@@ -4622,11 +4677,11 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableSet *bools = [NSMutableSet set];
         NSMutableDictionary *vals = [NSMutableDictionary dictionary];
         NSString *argErr = nil;
-        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--interactive-only", @"--interactive", @"--compact", @"--diff"]],
-            [NSSet setWithArray:@[@"--max-text", @"--max", @"--max-refs"]], YES, bools, vals, nil, &argErr);
+        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--interactive-only", @"--interactive", @"--compact", @"--diff", @"--main"]],
+            [NSSet setWithArray:@[@"--max-text", @"--max", @"--max-refs", @"--selector", @"--scope", @"--query"]], YES, bools, vals, nil, &argErr);
         if (!pos) return [CmdResult fail:argErr code:1];
         if (!validateLimitFlags(vals, &argErr)) return [CmdResult fail:argErr code:1];
-        if (pos.count < 1) return [CmdResult fail:@"Usage: safari-ctl snapshot <target> [--max-text|--max 4000] [--max-refs 150] [--interactive-only|--interactive] [--compact] [--diff]" code:1];
+        if (pos.count < 1) return [CmdResult fail:@"Usage: safari-ctl snapshot <target> [--max-text|--max 4000] [--max-refs 150] [--selector|--scope CSS] [--main] [--query STR] [--interactive-only|--interactive] [--compact] [--diff]" code:1];
         NSString *target = pos[0];
         BOOL compact = [bools containsObject:@"--compact"];
         NSString *call = snapshotCallJS(vals, bools);
@@ -4636,6 +4691,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         id parsedObj = jsonParse(raw);
         if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from snapshot" code:3];
         NSMutableDictionary *parsed = [parsedObj mutableCopy];
+        if (parsed[@"ok"] != nil && ![parsed[@"ok"] boolValue]) {
+            return [CmdResult rawErr:jsonEncode(parsed, NO) code:3];
+        }
         if (compact && [parsed[@"compact"] isKindOfClass:[NSString class]]) {
             return [CmdResult ok:(NSString *)parsed[@"compact"]];
         }
@@ -4747,22 +4805,37 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableSet *bools = [NSMutableSet set];
         NSMutableDictionary *vals = [NSMutableDictionary dictionary];
         NSString *argErr = nil;
-        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--links", @"--forms", @"--buttons", @"--compact"]],
-            [NSSet setWithArray:@[@"--max"]], YES, bools, vals, nil, &argErr);
+        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--links", @"--forms", @"--buttons", @"--compact", @"--main"]],
+            [NSSet setWithArray:@[@"--max", @"--selector", @"--scope", @"--find", @"--grep", @"--context"]], YES, bools, vals, nil, &argErr);
         if (!pos) return [CmdResult fail:argErr code:1];
         if (!validateLimitFlags(vals, &argErr)) return [CmdResult fail:argErr code:1];
-        if (pos.count < 1) return [CmdResult fail:@"Usage: safari-ctl read <target> [--max 12000] [--links] [--forms] [--buttons] [--compact]" code:1];
+        if (pos.count < 1) return [CmdResult fail:@"Usage: safari-ctl read <target> [--max 12000] [--selector|--scope CSS] [--main] [--find|--grep STR] [--context N] [--links] [--forms] [--buttons] [--compact]" code:1];
         NSString *target = pos[0];
         NSInteger maxChars = vals[@"--max"] ? [vals[@"--max"] integerValue] : 12000;
         BOOL links = [bools containsObject:@"--links"];
         BOOL forms = [bools containsObject:@"--forms"];
         BOOL buttons = [bools containsObject:@"--buttons"];
         BOOL compact = [bools containsObject:@"--compact"];
-        NSString *optsJson = jsonEncode(@{@"max": @(maxChars), @"links": @(links), @"forms": @(forms), @"buttons": @(buttons)}, NO);
+        BOOL useMain = [bools containsObject:@"--main"];
+        NSString *sel = vals[@"--selector"] ?: vals[@"--scope"];
+        NSString *findStr = vals[@"--find"] ?: vals[@"--grep"];
+        NSInteger ctxLines = 2;
+        if (vals[@"--context"]) {
+            NSScanner *sc = [NSScanner scannerWithString:vals[@"--context"]];
+            if (![sc scanInteger:&ctxLines] || !sc.isAtEnd || ctxLines < 0 || ctxLines > 20) {
+                return [CmdResult fail:@"--context must be an integer between 0 and 20" code:1];
+            }
+        }
+        NSMutableDictionary *rOpts = [@{@"max": @(maxChars), @"links": @(links), @"forms": @(forms), @"buttons": @(buttons), @"compact": @(compact)} mutableCopy];
+        if (sel.length > 0) rOpts[@"selector"] = sel;
+        if (useMain) rOpts[@"main"] = @YES;
+        if (findStr.length > 0) { rOpts[@"find"] = findStr; rOpts[@"context"] = @(ctxLines); }
+        NSString *optsJson = jsonEncode(rOpts, NO);
         NSString *call = [NSString stringWithFormat:@"window.__sctl.read(%@)", optsJson];
         int w = 1, t = 0, code = 0; NSString *err = nil;
         NSString *raw = nil;
-        if (!links && !forms && !buttons) {
+        BOOL hasScopeOrFind = (sel.length > 0 || useMain || findStr.length > 0);
+        if (!links && !forms && !buttons && !hasScopeOrFind) {
             NSString *needFullTok = uniqueSentinel(@"NEED_FULL_READ");
             NSString *fastReadJs = buildFastInlineReadJS(maxChars, needFullTok);
             raw = evalRawTarget(target, fastReadJs, NO, 20.0, &w, &t, &err, &code);
@@ -4780,6 +4853,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             return [CmdResult rawErr:jsonEncode(parsed, NO) code:3];
         }
         if (compact) {
+            if (!links && !forms && !buttons && [parsed[@"compact"] isKindOfClass:[NSString class]]) {
+                return [CmdResult ok:(NSString *)parsed[@"compact"]];
+            }
             NSString *title = [parsed[@"title"] isKindOfClass:[NSString class]] ? parsed[@"title"] : @"";
             NSString *url = [parsed[@"url"] isKindOfClass:[NSString class]] ? parsed[@"url"] : @"";
             NSString *txt = [parsed[@"text"] isKindOfClass:[NSString class]] ? parsed[@"text"] : @"";
@@ -5169,7 +5245,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableDictionary *vals = [NSMutableDictionary dictionary];
         NSString *argErr = nil;
         NSMutableArray *pos = parseCmdArgs(args, 1,
-            [NSSet setWithArray:@[@"--css", @"--text", @"--literal", @"--strict", @"--heal", @"--allow-submit", @"--activate",
+            [NSSet setWithArray:@[@"--css", @"--text", @"--literal", @"--strict", @"--heal", @"--double", @"--allow-submit", @"--activate",
                                   @"--snapshot", @"--compact", @"--diff", @"--interactive-only", @"--interactive"]],
             [NSSet setWithArray:@[@"--wait-expr", @"--wait-text", @"--wait-until", @"--wait-selector", @"--settle", @"--timeout",
                                   @"--max-text", @"--max", @"--max-refs"]], YES, bools, vals, nil, &argErr);
@@ -5185,19 +5261,20 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                               compact || [bools containsObject:@"--diff"])) {
             return [CmdResult fail:@"--max-text, --max-refs, --interactive-only, --compact and --diff require --snapshot on click" code:1];
         }
-        if (pos.count < 2) return [CmdResult fail:@"Usage: safari-ctl click <target> <@eN|text-regex|css> [--css] [--literal|--text] [--strict] [--allow-submit] [--activate] [--wait-expr EXPR] [--wait-text|--wait-until STR] [--wait-selector CSS] [--settle immediate|adaptive] [--timeout 10] [--snapshot [--compact] [--diff] [--max-text N] [--max-refs N] [--interactive-only]]" code:1];
+        if (pos.count < 2) return [CmdResult fail:@"Usage: safari-ctl click <target> <@eN|text-regex|css> [--css] [--literal|--text] [--strict] [--double] [--allow-submit] [--activate] [--wait-expr EXPR] [--wait-text|--wait-until STR] [--wait-selector CSS] [--settle immediate|adaptive] [--timeout 10] [--snapshot [--compact] [--diff] [--max-text N] [--max-refs N] [--interactive-only]]" code:1];
         NSString *target = pos[0], *query = pos[1];
         BOOL isCss = [bools containsObject:@"--css"];
         BOOL literalText = [bools containsObject:@"--text"] || [bools containsObject:@"--literal"];
         BOOL strict = [bools containsObject:@"--strict"];
         BOOL heal = [bools containsObject:@"--heal"];
+        BOOL isDouble = [bools containsObject:@"--double"];
         BOOL allowSubmit = [bools containsObject:@"--allow-submit"];
         BOOL activate = [bools containsObject:@"--activate"];
         NSString *waitExpr = buildWaitConditionExpr(vals[@"--wait-expr"], waitTextVal, vals[@"--wait-selector"]);
         double waitTimeout = vals[@"--timeout"] ? [vals[@"--timeout"] doubleValue] : 10.0;
         NSString *call = [NSString stringWithFormat:@"window.__sctl.click(%@, %@, %@, \"\", false, %@)",
             jsonStringLiteral(query), isCss ? @"true" : @"false", allowSubmit ? @"true" : @"false",
-            jsonEncode(@{@"literalText": @(literalText), @"strict": @(strict), @"heal": @(heal)}, NO)];
+            jsonEncode(@{@"literalText": @(literalText), @"strict": @(strict), @"heal": @(heal), @"doubleClick": @(isDouble)}, NO)];
         BOOL needSettle = wantSnapshot && !settleImmediate && waitExpr.length == 0;
         if (needSettle) {
             call = [NSString stringWithFormat:@"(()=>{%@return %@;})()", settleArmJS(), call];
@@ -6551,7 +6628,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 NSString *baseCall = [NSString stringWithFormat:@"window.__sctl.click(%@, %@, %@, %@, %@, %@)",
                     jsonStringLiteral([NSString stringWithFormat:@"%@", q]), isCss ? @"true" : @"false", stepAllow ? @"true" : @"false",
                     jsonStringLiteral([NSString stringWithFormat:@"%@", fb]), fbCss ? @"true" : @"false",
-                    jsonEncode(@{@"literalText": @(isStrictJsonTrue(s[@"literalText"])), @"strict": @(isStrictJsonTrue(s[@"strict"])), @"heal": @(isStrictJsonTrue(s[@"heal"]))}, NO)];
+                    jsonEncode(@{@"literalText": @(isStrictJsonTrue(s[@"literalText"])), @"strict": @(isStrictJsonTrue(s[@"strict"])), @"heal": @(isStrictJsonTrue(s[@"heal"])), @"doubleClick": @(isStrictJsonTrue(s[@"double"]) || isStrictJsonTrue(s[@"doubleClick"]))}, NO)];
                 NSString *call = needBatchSettle
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
@@ -6717,6 +6794,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch scroll" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
                 r[@"step"] = @(i); r[@"op"] = op;
+                if (r[@"ok"] == nil) r[@"ok"] = @YES;
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
                     return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt}, NO) code:3];
@@ -6779,6 +6857,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch net" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
                 r[@"step"] = @(i); r[@"op"] = op;
+                if (r[@"ok"] == nil) r[@"ok"] = @YES;
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
                     return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt}, NO) code:1];
@@ -6811,9 +6890,8 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 allowNavRebind = YES;
                 [receipt addObject:@{@"step": @(i), @"op": op, @"ok": @YES, @"value": v}];
             } else if ([op isEqualToString:@"read"]) {
-                NSNumber *readMax = s[@"max"] ?: s[@"maxText"] ?: @12000;
-                NSString *call = [NSString stringWithFormat:@"window.__sctl.read(%@)",
-                    jsonEncode(@{@"max": readMax, @"links": @(isStrictJsonTrue(s[@"links"])), @"forms": @(isStrictJsonTrue(s[@"forms"])), @"buttons": @(isStrictJsonTrue(s[@"buttons"]))}, NO)];
+                NSInteger readMax = isStrictJsonNumber(s[@"max"] ?: s[@"maxText"]) ? [(NSNumber *)(s[@"max"] ?: s[@"maxText"]) integerValue] : 12000;
+                NSString *call = buildReadCallJSFromDict(s, readMax);
                 NSString *raw = evalBatchVerified(call, MIN(15.0, rem), YES, &err, &code);
                 if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
@@ -6826,23 +6904,18 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt}, NO) code:3];
                 }
             } else if ([op isEqualToString:@"snapshot"]) {
-                NSNumber *snapMax = s[@"maxText"] ?: s[@"max"] ?: @4000;
-                BOOL snapInter = isStrictJsonTrue(s[@"interactiveOnly"]) || isStrictJsonTrue(s[@"interactive"]);
-                NSString *call = [NSString stringWithFormat:@"window.__sctl.snapshot(%@)",
-                    jsonEncode(@{
-                        @"maxText": snapMax,
-                        @"maxRefs": s[@"maxRefs"] ?: @150,
-                        @"interactiveOnly": @(snapInter),
-                        @"diff": @(isStrictJsonTrue(s[@"diff"])),
-                        @"compact": @(isStrictJsonTrue(s[@"compact"])),
-                    }, NO)];
+                NSString *call = buildSnapCallJSFromDict(s, YES);
                 NSString *raw = evalBatchVerified(call, MIN(15.0, rem), YES, &err, &code);
                 if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch snapshot" code:3];
                 NSMutableDictionary *r = [parsedObj mutableCopy];
                 r[@"step"] = @(i); r[@"op"] = op;
+                if (r[@"ok"] == nil) r[@"ok"] = @YES;
                 [receipt addObject:r];
+                if (![r[@"ok"] boolValue]) {
+                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt}, NO) code:3];
+                }
             }
         }
         __block int reportTab = t > 0 ? t : 1;
@@ -7243,15 +7316,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSString *bootPfx = runtimeBootPrefix();
 
         NSString *(^buildSnapExprForTask)(NSDictionary *) = ^NSString *(NSDictionary *t) {
-            NSMutableDictionary *sv = [NSMutableDictionary dictionary];
-            NSMutableSet *sb = [NSMutableSet set];
-            if (t[@"maxText"]) sv[@"--max-text"] = [NSString stringWithFormat:@"%@", t[@"maxText"]];
-            else if (t[@"max"]) sv[@"--max"] = [NSString stringWithFormat:@"%@", t[@"max"]];
-            if (t[@"maxRefs"]) sv[@"--max-refs"] = [NSString stringWithFormat:@"%@", t[@"maxRefs"]];
-            if (isStrictJsonTrue(t[@"interactiveOnly"]) || isStrictJsonTrue(t[@"interactive"])) [sb addObject:@"--interactive-only"];
-            if (isStrictJsonTrue(t[@"diff"])) [sb addObject:@"--diff"];
-            if (isStrictJsonTrue(t[@"compact"])) [sb addObject:@"--compact"];
-            return snapshotCallJS(sv, sb);
+            return buildSnapCallJSFromDict(t, [t[@"op"] isEqualToString:@"snapshot"]);
         };
 
         NSMutableSet<NSString *> *shiftedTabs = [NSMutableSet set];
@@ -7311,13 +7376,11 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     [waveNeedsRt addObject:@NO];
                 } else if ([op isEqualToString:@"read"]) {
                     NSInteger maxC = parallelReadMaxChars(t);
-                    BOOL links = isStrictJsonTrue(t[@"links"]), forms = isStrictJsonTrue(t[@"forms"]), buttons = isStrictJsonTrue(t[@"buttons"]);
-                    if (!links && !forms && !buttons) {
+                    if (!readDictNeedsRuntime(t)) {
                         [waveCalls addObject:buildFastInlineReadJS(maxC, needFullTok)];
                         [waveNeedsRt addObject:@NO];
                     } else {
-                        [waveCalls addObject:[NSString stringWithFormat:@"window.__sctl.read(%@)",
-                            jsonEncode(@{@"max": @(maxC), @"links": @(links), @"forms": @(forms), @"buttons": @(buttons)}, NO)]];
+                        [waveCalls addObject:buildReadCallJSFromDict(t, maxC)];
                         [waveNeedsRt addObject:@YES];
                     }
                 } else if ([op isEqualToString:@"snapshot"]) {
@@ -7328,7 +7391,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     BOOL isCss = (isStrictJsonTrue(t[@"css"]) || (t[@"selector"] != nil && t[@"ref"] == nil)) && ![q hasPrefix:@"@e"];
                     NSString *base = [NSString stringWithFormat:@"window.__sctl.click(%@, %@, %@, \"\", false, %@)",
                         jsonStringLiteral(q), isCss ? @"true" : @"false", stepAllow ? @"true" : @"false",
-                        jsonEncode(@{@"literalText": @(isStrictJsonTrue(t[@"literalText"]) || isStrictJsonTrue(t[@"literal"])), @"strict": @(isStrictJsonTrue(t[@"strict"])), @"heal": @(isStrictJsonTrue(t[@"heal"]))}, NO)];
+                        jsonEncode(@{@"literalText": @(isStrictJsonTrue(t[@"literalText"]) || isStrictJsonTrue(t[@"literal"])), @"strict": @(isStrictJsonTrue(t[@"strict"])), @"heal": @(isStrictJsonTrue(t[@"heal"])), @"doubleClick": @(isStrictJsonTrue(t[@"double"]) || isStrictJsonTrue(t[@"doubleClick"]))}, NO)];
                     [waveCalls addObject:wantSnap ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", settleArmJS(), base] : base];
                     [waveNeedsRt addObject:@YES];
                 } else if ([op isEqualToString:@"fill"]) {
@@ -7649,6 +7712,10 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                         id sp = snRaws[@(si)] ? jsonParse(snRaws[@(si)]) : nil;
                         if ([sp isKindOfClass:[NSDictionary class]]) {
                             waveObjs[k][@"snapshot"] = sp;
+                            if (sp[@"ok"] != nil && ![sp[@"ok"] boolValue]) {
+                                waveObjs[k][@"ok"] = @NO;
+                                waveObjs[k][@"error"] = sp[@"error"] ?: @"Snapshot failed after action";
+                            }
                         } else {
                             waveObjs[k][@"ok"] = @NO;
                             waveObjs[k][@"snapshot"] = [NSNull null];
@@ -7735,6 +7802,10 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                                     id sp2 = raw2 ? jsonParse(raw2) : nil;
                                     if ([sp2 isKindOfClass:[NSDictionary class]]) {
                                         waveObjs[k][@"snapshot"] = sp2;
+                                        if (sp2[@"ok"] != nil && ![sp2[@"ok"] boolValue]) {
+                                            waveObjs[k][@"ok"] = @NO;
+                                            waveObjs[k][@"error"] = sp2[@"error"] ?: @"Snapshot failed after action";
+                                        }
                                     } else {
                                         if (rShifted) {
                                             [shiftedTabs addObject:[NSString stringWithFormat:@"%d:%d", rw, rt]];

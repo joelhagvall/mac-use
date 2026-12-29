@@ -51,4 +51,5 @@ jobs:
             test_chrome_settle_modes_and_wait_until \
             test_v011_adversarial_regressions \
             test_messy_realworld_sites_and_compact_tokens \
-            test_v017_visual_healing_and_reliability
+            test_v017_visual_healing_and_reliability \
+            test_v019_spa_batch_scoping_and_guards

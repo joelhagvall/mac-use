@@ -125,6 +125,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSou
                 self.window.makeKeyAndOrderFront(nil)
             case "close":
                 self.window.orderOut(nil)
+            case "add-danger":
+                if let cv = self.window.contentView {
+                    let db = self.makeButton(title: "Go", id: "deleteAccountBtn", x: 290, y: 80, action: #selector(self.onOther))
+                    cv.addSubview(db)
+                }
             default:
                 break
             }

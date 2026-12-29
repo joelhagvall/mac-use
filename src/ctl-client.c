@@ -351,7 +351,7 @@ static int needs_stdin(int argc, char **argv) {
     static const char *const eval_valued[] = {"--timeout", "--window", "--tab", NULL};
     static const char *const batch_valued[] = {
         "--timeout", "--window", "--tab", "--settle", "--wait-until", "--wait-text",
-        "--max-text", "--max", "--max-refs", NULL
+        "--max-text", "--max", "--max-refs", "--max-nodes", NULL
     };
     const char *const *valued = NULL;
     int allow_win_tab = 0;
@@ -365,7 +365,7 @@ static int needs_stdin(int argc, char **argv) {
         payload_pos = 1;
     } else if (strcmp(argv[0], "batch") == 0) {
         valued = batch_valued;
-        allow_win_tab = 1;
+        allow_win_tab = (strcmp(CTL_NAME, "safari-ctl") == 0);
         payload_pos = 1;
     } else {
         return 0;

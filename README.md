@@ -37,9 +37,9 @@ Benchmarked against 8 competing tools and 2 raw CDP baselines on the same Mac. R
 
 ## What's included
 
-- **`safari-ctl`** (C + Objective-C): controls your existing logged-in Safari tabs in the background without stealing focus. Supports compact page snapshots, delta diffs (`--diff`), multi-tab `parallel` runs, and explicit wait modes.
-- **`chrome-ctl`** (C): drives local or headless Chrome over direct CDP WebSockets. Supports compact snapshots, delta diffs, image/font/media blocking (`--fast`), multi-tab `parallel` runs, and a persistent `pipe` mode for sub-millisecond repeated calls.
-- **`mac-ax-ctl`** (C + Swift): reads and controls native macOS apps (and closed Shadow DOM) through macOS Accessibility, with compact output, diffs, and `pipe` mode.
+- **`safari-ctl`** (C + Objective-C): controls your existing logged-in Safari tabs in the background without stealing focus. Supports compact page snapshots, scoped/searchable `read` and `snapshot` (`--main`, `--selector`, `--find`, `--query`), delta diffs (`--diff`), `click --double`, multi-tab `parallel` runs, and explicit wait modes.
+- **`chrome-ctl`** (C): drives local or headless Chrome over direct CDP WebSockets. Supports compact and scoped/searchable snapshots and reads (`--main`, `--selector`, `--find`, `--query`), delta diffs on `click`/`fill`/`press`/`scroll`/`batch`, async multi-step `batch` (`wait`, `navigate`, `dblclick`, `select`), `fill --set`/`--press`, image/font/media blocking (`--fast`), multi-tab `parallel` runs, and a persistent `pipe` mode with warm WebSocket pooling.
+- **`mac-ax-ctl`** (C + Swift): reads and controls native macOS apps (and closed Shadow DOM) in the background through macOS Accessibility, with compact output, diffs (`inspect --diff`, `click --inspect --compact --diff`), multi-step `batch`, Vision OCR/coordinate grids, and `pipe` mode.
 - **`clip-ctl`**, **`mac-files-ctl`**, **`mac-notify`** (Objective-C): clipboard HTML/images/files, Finder tags + headless Numbers/Pages/Keynote export, and macOS notifications.
 
 ## Quick start

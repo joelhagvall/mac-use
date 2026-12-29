@@ -4755,6 +4755,19 @@ def test_chrome_pipe_push_cache_and_pool() -> str:
         _ws_send(bws, json.dumps({"method": "Target.targetDestroyed", "params": {"targetId": "T_SNAP"}}))
         time.sleep(0.03)
 
+        # 2c. G19: pipe-mode parallel reuses warm gPool sockets with ZERO extra WebSocket opens!
+        ws_before_par = f_stats["ws_opens"]
+        par_req = json.dumps([
+            {"target": "tab-a", "op": "eval", "js": "1"},
+            {"target": "push=alpha", "op": "eval", "js": "1"},
+        ])
+        for _ in range(2):
+            rp = fcall(["parallel", par_req])
+            assert rp["exit"] == 0, rp
+            rp_j = json.loads(rp["stdout"])
+            assert rp_j["ok"] is True and rp_j["results"][0]["value"] == "tab:T_A" and rp_j["results"][1]["value"] == "tab:T_PUSH", rp_j
+        assert f_stats["ws_opens"] == ws_before_par, f"pipe parallel opened new WS instead of reusing gPool: {ws_before_par} -> {f_stats['ws_opens']}"
+
         # 3. G1/C2/G14: Reorder server list without pushing events -> read-all must follow fresh /json/list order!
         with f_lock:
             f_tabs.reverse()
@@ -8401,6 +8414,511 @@ window.spawnShadowDlg = () => {
     return "v0.1.7 visual grounding + self-healing + daemon telemetry ok"
 
 
+def test_v019_spa_batch_scoping_and_guards():
+    """Verify v0.1.9 blind-panel wins: opacity:0 checkboxes + sibling labels, no el.value SUBMIT_GUARD
+    false positives, press defaultAction + --snapshot --diff, scroll --snapshot --diff, click --double,
+    fill --set/--press, async chrome-ctl batch (wait/sleep/navigate/dblclick/select), scoped/searchable
+    read & snapshot (with secret redaction), and pipe parallel pool reuse.
+    """
+    import http.server, urllib.request
+
+    def run_cmd(cmd, timeout=15):
+        return run(cmd, timeout=timeout)[0]
+
+    chrome_bin = CHROME_CTL_BIN
+    chrome_app = _resolve_chrome_bin()
+    assert chrome_app, "Chrome/Chromium binary required for v0.1.9 test"
+
+    # 1. Verify CLI help & validation contracts
+    h_batch = run_cmd([chrome_bin, "batch", "--help"], timeout=10)
+    assert h_batch.returncode == 0 and "Step ops:" in h_batch.stdout and "Wait op:" in h_batch.stdout, h_batch.stdout
+    h_saf = run_cmd([SAFARI_BIN, "--no-daemon", "--help"], timeout=10)
+    assert h_saf.returncode == 0 and "--selector|--scope" in h_saf.stdout and "--find|--grep" in h_saf.stdout and "--query" in h_saf.stdout and "--double" in h_saf.stdout, h_saf.stdout
+    for bad in (
+        [chrome_bin, "read", "active", "--context", "99"],
+        [chrome_bin, "fill", "active", "--set", "bad_no_equals"],
+        [chrome_bin, "batch", "active", '[{"op":"wait"}]'],
+        [chrome_bin, "batch", "active", '[{"op":"wait","selector":"#x","state":"bogus"}]'],
+        [chrome_bin, "batch", "active", '[{"op":"navigate"}]'],
+        [SAFARI_BIN, "--no-daemon", "read", "active", "--context", "99"],
+        [SAFARI_BIN, "--no-daemon", "snapshot", "active", "--selector"],
+        [SAFARI_BIN, "--no-daemon", "batch", "active", '[{"op":"read","context":999}]'],
+        [SAFARI_BIN, "--no-daemon", "batch", "active", '[{"op":"click","double":"false","selector":"#x"}]'],
+        [chrome_bin, "batch", "active", '[{"op":"sleep","ms":99999}]'],
+        [AX_BIN, "click", "Finder", "Close", "--diff"],
+        [AX_BIN, "batch", "Finder", "not-json"],
+        [AX_BIN, "batch", "Finder", '[{"op":"bogus"}]'],
+    ):
+        r = run_cmd(bad, timeout=15)
+        assert r.returncode == 1, (bad, r.returncode, r.stdout, r.stderr)
+
+    page1_html = """<!doctype html>
+<html><head><meta charset="utf-8"><title>v0.1.9 SPA Lab</title>
+<style>
+  .toggle { opacity: 0; width: 24px; height: 24px; cursor: pointer; }
+  .view { display: flex; align-items: center; gap: 8px; }
+</style></head>
+<body>
+<nav id="site-nav">
+  <a href="#n1">Nav Link One</a>
+  <a href="#n2">Nav Link Two</a>
+  <a href="#n3">Nav Link Three</a>
+  <a href="#n4">Nav Link Four</a>
+  <a href="#n5">Nav Link Five</a>
+</nav>
+<main id="main-area">
+  <h1>Release Dashboard</h1>
+  <h2>Billing Metrics</h2>
+  <p>Alpha intro paragraph line.</p>
+  <p>Needle marker: QUANTUM_FLUX_42 is active in cluster seven.</p>
+  <p>Trailing footer paragraph line.</p>
+  <div contenteditable="true" aria-label="API key">TOP_SECRET_KEY_9999</div>
+  <div role="textbox" aria-label="API key"><span id="secret-inner">VAULT_INNER_777</span></div>
+  <h2 contenteditable="true" aria-label="Secret token">HEADING_SECRET_888</h2>
+
+  <div id="todo-box">
+    <input id="new-todo" type="text" placeholder="What needs to be done?" />
+    <ul id="todo-list">
+      <li><div class="view"><input class="toggle" type="checkbox" /><label>Buy oat milk</label></div></li>
+      <li><div class="view"><input class="toggle" type="checkbox" aria-label="Toggle Todo" /><label>Ship v0.1.9</label></div></li>
+    </ul>
+  </div>
+  <div id="hidden-opacity-wrap" style="opacity:0"><input id="hidden-cb" class="toggle" type="checkbox" /><label>Ghost Checkbox</label></div>
+  <input id="late-lbl-inp" type="text" /><label for="late-lbl-inp">Deferred Forward Label</label>
+  <input id="late-ph-inp" type="text" placeholder="Fallback Hint" /><label for="late-ph-inp">Explicit Forward Label</label>
+  <input id="apos-inp" type="text" aria-label="Child's name" />
+  <div id="hidden-text-box" style="display:none">HIDDEN_DOM_TEXT</div>
+  <div id="deep-root"></div>
+
+  <button type="button" id="ce-danger-btn" contenteditable="true">Delete Account</button>
+  <a id="ce-danger-link" href="/v019-page2" contenteditable="true">Pay Now</a>
+  <div id="ce-role-btn" role="button" contenteditable="true" tabindex="0">Delete Account</div>
+  <button type="button" id="mutating-dbl">Safe Dbl</button>
+  <button type="button" id="delayed-click">Delayed Render</button>
+  <div id="delayed-slot"></div>
+  <input id="multi-a" type="text" placeholder="Field A" />
+  <input id="multi-b" type="text" placeholder="Field B" />
+  <div id="async-unverified-cb" role="checkbox" aria-checked="false" tabindex="0">Async Switch</div>
+  <form id="disabled-sub-form">
+    <input id="dis-inp" type="text" />
+    <button type="submit" id="dis-btn" disabled>Disabled Submit</button>
+  </form>
+  <form id="two-input-form">
+    <input id="two-a" type="text" />
+    <input id="two-b" type="text" />
+  </form>
+
+  <form id="pay-form">
+    <input id="form-input" name="note" type="text" placeholder="Order note" />
+    <button type="submit" id="form-sub">Save Note</button>
+  </form>
+
+  <select id="tier-sel"><option value="free">Free</option><option value="pro">Pro</option></select>
+  <button id="async-trigger" type="button">Load Async</button>
+  <div id="async-slot"></div>
+  <button id="dbl-target" type="button">Edit Item</button>
+  <button id="danger-dbl" type="button">Delete Account</button>
+  <a id="nav-next" href="/v019-page2">Go Page 2</a>
+  <div style="height:1400px"></div>
+  <button id="far-btn" type="button">Far Bottom Target</button>
+</main>
+<script>
+  window.__s = { todos: ['Buy oat milk'], formSubmits: 0, disSubmits: 0, twoSubmits: 0, dblCount: 0, dangerDbl: 0, mutDbl: 0, tier: 'free' };
+  document.getElementById('new-todo').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.value.trim()) {
+      const t = e.target.value.trim();
+      window.__s.todos.push(t);
+      const li = document.createElement('li');
+      li.innerHTML = '<div class="view"><input class="toggle" type="checkbox" /><label>' + t + '</label></div>';
+      document.getElementById('todo-list').appendChild(li);
+      e.target.value = '';
+    }
+  });
+  document.getElementById('pay-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    window.__s.formSubmits++;
+  });
+  document.getElementById('disabled-sub-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    window.__s.disSubmits++;
+  });
+  document.getElementById('two-input-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    window.__s.twoSubmits++;
+  });
+  document.getElementById('tier-sel').addEventListener('change', (e) => {
+    window.__s.tier = e.target.value;
+  });
+  document.getElementById('async-trigger').addEventListener('click', () => {
+    setTimeout(() => {
+      document.getElementById('async-slot').innerHTML = '<span id="async-done">ASYNC_READY_OK</span><button id="async-btn" type="button">Confirm Ready</button>';
+    }, 120);
+  });
+  let delayedGen = 0;
+  document.getElementById('delayed-click').addEventListener('click', () => {
+    const gen = ++delayedGen;
+    document.getElementById('delayed-slot').innerHTML = '';
+    setTimeout(() => {
+      document.getElementById('delayed-slot').innerHTML = '<button id="delayed-rendered" type="button" onclick="this.remove()">SETTLED_ASYNC_BTN_' + gen + '</button>';
+    }, 60);
+  });
+  // C23: 30-level deep DOM node with multiline whitespace text for checkWaitState depth/ws tests.
+  (() => {
+    let cur = document.getElementById('deep-root');
+    for (let i = 0; i < 30; i++) { const d = document.createElement('div'); cur.appendChild(d); cur = d; }
+    cur.innerHTML = '<span>Deep\\n   SPA   Text</span>';
+  })();
+  let mutClicks = 0;
+  document.getElementById('mutating-dbl').addEventListener('click', () => {
+    mutClicks++;
+    if (mutClicks >= 2) document.getElementById('mutating-dbl').textContent = 'Delete Everything';
+  });
+  document.getElementById('mutating-dbl').addEventListener('dblclick', () => {
+    window.__s.mutDbl++;
+  });
+  document.getElementById('dbl-target').addEventListener('dblclick', () => {
+    window.__s.dblCount++;
+    document.getElementById('dbl-target').textContent = 'Editing Active';
+  });
+  document.getElementById('danger-dbl').addEventListener('dblclick', () => {
+    window.__s.dangerDbl++;
+  });
+</script>
+</body></html>"""
+
+    page2_html = """<!doctype html>
+<html><head><meta charset="utf-8"><title>v0.1.9 Page 2</title></head>
+<body><main><h1>Second Page Landed</h1><p>Batch navigation succeeded.</p></main></body></html>"""
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = page2_html if self.path.startswith("/v019-page2") else page1_html
+            raw = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    port_http = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cdp_port = free_port()
+    with tempfile.TemporaryDirectory(prefix="macuse-v019-chrome-") as prof:
+        ch = subprocess.Popen(
+            [chrome_app, "--headless=new", f"--remote-debugging-port={cdp_port}", f"--user-data-dir={prof}",
+             "--no-first-run", "--no-default-browser-check", "--window-size=1280,800", f"http://127.0.0.1:{port_http}/v019"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            dl_cdp = time.time() + 15.0
+            while time.time() < dl_cdp:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/version", timeout=0.5) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+            def cc(*args, timeout=15):
+                return run_cmd([chrome_bin, "--port", str(cdp_port), *args], timeout=timeout)
+
+            p_nav0 = cc("navigate", "active", f"http://127.0.0.1:{port_http}/v019", "--wait")
+            assert p_nav0.returncode == 0, (p_nav0.returncode, p_nav0.stdout, p_nav0.stderr)
+
+            # 2. opacity:0 checkbox + sibling <label> visibility in snapshot (including generic aria-label + sibling label)
+            p_snap = cc("snapshot", "/v019", "--interactive", "--compact")
+            assert p_snap.returncode == 0, p_snap.stderr
+            assert 'checkbox "Buy oat milk" [ ]' in p_snap.stdout, p_snap.stdout
+            assert 'checkbox "Toggle Todo: Ship v0.1.9" [ ]' in p_snap.stdout, p_snap.stdout
+            # C6: opacity:0 checkbox inside opacity:0 ancestor MUST stay hidden!
+            assert "Ghost Checkbox" not in p_snap.stdout, p_snap.stdout
+            p_nf_el = cc("fill", "/v019", "--set", "#nav-next=oops")
+            assert p_nf_el.returncode == 3 and "NOT_FILLABLE" in p_nf_el.stdout and "Illegal invocation" not in p_nf_el.stderr, (p_nf_el.returncode, p_nf_el.stdout, p_nf_el.stderr)
+
+            # G3/N1/C16: contenteditable on activatable button/link/ARIA role="button" MUST still be blocked by SUBMIT_GUARD!
+            p_ce_b = cc("click", "/v019", "#ce-danger-btn", "--css")
+            assert p_ce_b.returncode == 3 and "SUBMIT_GUARD" in p_ce_b.stdout, (p_ce_b.returncode, p_ce_b.stdout)
+            p_ce_l = cc("click", "/v019", "#ce-danger-link", "--css")
+            assert p_ce_l.returncode == 3 and "SUBMIT_GUARD" in p_ce_l.stdout, (p_ce_l.returncode, p_ce_l.stdout)
+            p_ce_r = cc("click", "/v019", "#ce-role-btn", "--css")
+            assert p_ce_r.returncode == 3 and "SUBMIT_GUARD" in p_ce_r.stdout, (p_ce_r.returncode, p_ce_r.stdout)
+
+            # G4: dblclick re-checks SUBMIT_GUARD between 2nd click and dblclick!
+            p_mdbl = cc("click", "/v019", "#mutating-dbl", "--css", "--double")
+            assert p_mdbl.returncode == 3 and "SUBMIT_GUARD" in p_mdbl.stdout, (p_mdbl.returncode, p_mdbl.stdout)
+
+            # 3. Scoped snapshot (--selector, --main, --query before maxRefs cap, including forward <label for> G6)
+            p_sc = cc("snapshot", "/v019", "--selector", "#todo-box", "--interactive", "--compact")
+            assert p_sc.returncode == 0 and "Buy oat milk" in p_sc.stdout and "Nav Link One" not in p_sc.stdout, p_sc.stdout
+            p_q = cc("snapshot", "/v019", "--query", "Far Bottom", "--max-refs", "2", "--interactive", "--compact")
+            assert p_q.returncode == 0 and "Far Bottom Target" in p_q.stdout and "Nav Link One" not in p_q.stdout, p_q.stdout
+            p_q_fwd = cc("snapshot", "/v019", "--query", "Deferred Forward Label", "--max-refs", "2", "--interactive", "--compact")
+            assert p_q_fwd.returncode == 0 and "Deferred Forward Label" in p_q_fwd.stdout, p_q_fwd.stdout
+            p_q_ph = cc("snapshot", "/v019", "--query", "Explicit Forward Label", "--max-refs", "2", "--interactive", "--compact")
+            assert p_q_ph.returncode == 0 and "Explicit Forward Label" in p_q_ph.stdout, p_q_ph.stdout
+            # C24: placeholder fallback MUST remain searchable via --query alongside explicit forward label!
+            p_q_fb = cc("snapshot", "/v019", "--query", "Fallback Hint", "--max-refs", "2", "--interactive", "--compact")
+            assert p_q_fb.returncode == 0 and "Explicit Forward Label" in p_q_fb.stdout, p_q_fb.stdout
+            p_nf = cc("snapshot", "/v019", "--selector", "#does-not-exist", "--interactive", "--compact")
+            assert p_nf.returncode == 3 and "NOT_FOUND" in p_nf.stdout, (p_nf.returncode, p_nf.stdout)
+
+            # 4. Scoped & searchable read (--main, --selector, --find, 0-match headings, secret redaction preserved G1/G2/N2!)
+            p_r1 = cc("read", "/v019", "--main", "--find", "QUANTUM_FLUX_42", "--context", "1", "--compact")
+            assert p_r1.returncode == 0 and "QUANTUM_FLUX_42" in p_r1.stdout and "Nav Link One" not in p_r1.stdout, p_r1.stdout
+            p_r_sec = cc("read", "/v019", "--find", "TOP_SECRET_KEY_9999", "--compact")
+            assert p_r_sec.returncode == 0 and "matches=0" in p_r_sec.stdout and "No matches" in p_r_sec.stdout and "Release Dashboard" in p_r_sec.stdout and "HEADING_SECRET_888" not in p_r_sec.stdout, p_r_sec.stdout
+            p_r_in = cc("read", "/v019", "--selector", "#secret-inner", "--compact")
+            assert p_r_in.returncode == 0 and "VAULT_INNER_777" not in p_r_in.stdout and "[REDACTED]" in p_r_in.stdout, p_r_in.stdout
+            p_r_miss = cc("read", "/v019", "--find", "NONEXISTENT_XYZ_999")
+            assert p_r_miss.returncode == 0
+            r_miss_j = json.loads(p_r_miss.stdout)
+            assert r_miss_j["findMatches"] == 0 and "Release Dashboard" in r_miss_j.get("headings", []) and "HEADING_SECRET_888" not in str(r_miss_j.get("headings", [])), r_miss_j
+
+            # 5. fill --set (repeated C4/G18 + reject mix with JSON + UNVERIFIED_ASYNC_CHECK on --press G11) + non-form "Pay"
+            p_mset = cc("fill", "/v019", "--set", "#multi-a=valA", "--set", "#multi-b=valB", "--set", 'input[name="note"]=BracketEq', "--set", "Child's name=AposVal")
+            assert p_mset.returncode == 0, (p_mset.returncode, p_mset.stdout, p_mset.stderr)
+            mj = json.loads(p_mset.stdout)
+            assert mj["filled"]["#multi-a"]["value"] == "valA" and mj["filled"]["#multi-b"]["value"] == "valB" and mj["filled"]['input[name="note"]']["value"] == "BracketEq" and mj["filled"]["Child's name"]["value"] == "AposVal", mj
+            p_mix = cc("fill", "/v019", '{"#multi-a":"x"}', "--set", "#multi-b=y")
+            assert p_mix.returncode == 1 and "Cannot combine --set" in p_mix.stderr, (p_mix.returncode, p_mix.stderr)
+            p_uvp = cc("fill", "/v019", '{"#async-unverified-cb": true}', "--press", "Enter")
+            assert p_uvp.returncode == 3 and "UNVERIFIED_ASYNC_CHECK" in p_uvp.stdout, (p_uvp.returncode, p_uvp.stdout)
+            p_fill_pay = cc("fill", "/v019", "--set", "#new-todo=Pay INV-5953", "--press", "Enter", "--snapshot", "--interactive", "--compact", "--diff")
+            assert p_fill_pay.returncode == 0, (p_fill_pay.returncode, p_fill_pay.stdout, p_fill_pay.stderr)
+            assert "Pay INV-5953" in p_fill_pay.stdout, p_fill_pay.stdout
+
+            # 6. Form Enter without --allow-submit STILL blocked; with --allow-submit clicks default btn; C5 disabled btn & 2-input form do NOT submit!
+            p_f_fill = cc("fill", "/v019", "--set", "#form-input=hello")
+            assert p_f_fill.returncode == 0, p_f_fill.stdout
+            p_f_blk = cc("press", "/v019", "Enter", "#form-input")
+            assert p_f_blk.returncode == 3 and "SUBMIT_GUARD" in p_f_blk.stdout, (p_f_blk.returncode, p_f_blk.stdout)
+            p_f_ok = cc("press", "/v019", "Enter", "#form-input", "--allow-submit", "--snapshot", "--interactive", "--compact", "--diff")
+            assert p_f_ok.returncode == 0, (p_f_ok.returncode, p_f_ok.stdout, p_f_ok.stderr)
+            p_dis_ent = cc("press", "/v019", "Enter", "#dis-inp", "--allow-submit")
+            assert p_dis_ent.returncode == 0, p_dis_ent.stdout
+            p_two_ent = cc("press", "/v019", "Enter", "#two-a", "--allow-submit")
+            assert p_two_ent.returncode == 0, p_two_ent.stdout
+
+            # 7. click --double works on safe target, blocked on destructive target without --allow-submit!
+            p_dbl = cc("click", "/v019", "#dbl-target", "--css", "--double", "--snapshot", "--interactive", "--compact", "--diff")
+            assert p_dbl.returncode == 0 and "Editing Active" in p_dbl.stdout, (p_dbl.returncode, p_dbl.stdout)
+            p_dbl_blk = cc("click", "/v019", "#danger-dbl", "--css", "--double")
+            assert p_dbl_blk.returncode == 3 and "SUBMIT_GUARD" in p_dbl_blk.stdout, (p_dbl_blk.returncode, p_dbl_blk.stdout)
+
+            # 8. scroll --snapshot --compact --diff
+            p_scr = cc("scroll", "/v019", "down", "--snapshot", "--interactive", "--compact", "--diff")
+            assert p_scr.returncode == 0, (p_scr.returncode, p_scr.stdout, p_scr.stderr)
+
+            # 9. Async chrome-ctl batch: click async trigger -> wait text (selector+text + state:gone G12) -> select -> dblclick -> delayed click with adaptive settle (C1/G7/C14)
+            batch_steps = json.dumps([
+                {"op": "click", "selector": "#async-trigger"},
+                {"op": "wait", "selector": "#async-slot", "text": "ASYNC_READY_OK", "timeout": 3},
+                {"op": "wait", "text": "NEVER_PRESENT_TOKEN", "state": "gone", "timeout": 1},
+                {"op": "wait", "selector": "#async-btn", "state": "enabled", "timeout": 3},
+                {"op": "select", "selector": "#tier-sel", "option": "Pro"},
+                {"op": "dblclick", "selector": "#dbl-target"},
+                {"op": "click", "selector": "#delayed-click"},
+            ])
+            p_bat = cc("batch", "/v019", batch_steps, "--snapshot", "--interactive", "--compact", "--diff")
+            assert p_bat.returncode == 0 and "SETTLED_ASYNC_BTN_1" in p_bat.stdout and "[unsettled]" not in p_bat.stdout, (p_bat.returncode, p_bat.stdout, p_bat.stderr)
+
+            # G8: truncated sleep returns BATCH_TIMEOUT (not ok:true)
+            p_slp_to = cc("batch", "/v019", json.dumps([{"op": "sleep", "ms": 2000}]), "--timeout", "0.2")
+            assert p_slp_to.returncode == 3 and "BATCH_TIMEOUT" in p_slp_to.stdout, (p_slp_to.returncode, p_slp_to.stdout)
+
+            # G11: async batch aborts when sync chunk ends with unverified async checkbox (unless next step is `wait`, C17!)
+            p_uv_bat = cc("batch", "/v019", json.dumps([
+                {"op": "fill", "values": {"#async-unverified-cb": True}},
+                {"op": "sleep", "ms": 10},
+                {"op": "click", "selector": "#dbl-target"},
+            ]))
+            assert p_uv_bat.returncode == 3 and "UNVERIFIED_ASYNC_CHECK" in p_uv_bat.stdout, (p_uv_bat.returncode, p_uv_bat.stdout)
+            # C17 + C18/G9 + G12 + C23: fill unverified -> wait(timeout:0, selector+text & text-only present/hidden/gone, >24 DOM levels deep)
+            p_uv_wait = cc("batch", "/v019", json.dumps([
+                {"op": "fill", "values": {"#async-unverified-cb": True}},
+                {"op": "wait", "selector": "#hidden-text-box", "text": "HIDDEN_DOM_TEXT", "state": "present", "timeout": 0},
+                {"op": "wait", "text": "HIDDEN_DOM_TEXT", "state": "present", "timeout": 0},
+                {"op": "wait", "selector": "#hidden-text-box", "text": "HIDDEN_DOM_TEXT", "state": "hidden", "timeout": 0},
+                {"op": "wait", "selector": "#deep-root", "text": "Deep SPA Text", "state": "present", "timeout": 0},
+            ]))
+            assert p_uv_wait.returncode == 0 and json.loads(p_uv_wait.stdout)["ok"] is True, (p_uv_wait.returncode, p_uv_wait.stdout, p_uv_wait.stderr)
+            p_gone_hid = cc("batch", "/v019", json.dumps([
+                {"op": "wait", "selector": "#hidden-text-box", "text": "HIDDEN_DOM_TEXT", "state": "gone", "timeout": 0},
+            ]))
+            assert p_gone_hid.returncode == 3 and "WAIT_TIMEOUT" in p_gone_hid.stdout, (p_gone_hid.returncode, p_gone_hid.stdout)
+            p_gone_text = cc("batch", "/v019", json.dumps([
+                {"op": "wait", "text": "HIDDEN_DOM_TEXT", "state": "gone", "timeout": 0},
+            ]))
+            assert p_gone_text.returncode == 3 and "WAIT_TIMEOUT" in p_gone_text.stdout, (p_gone_text.returncode, p_gone_text.stdout)
+            p_gone_deep = cc("batch", "/v019", json.dumps([
+                {"op": "wait", "selector": "#deep-root", "text": "Deep SPA Text", "state": "gone", "timeout": 0},
+            ]))
+            assert p_gone_deep.returncode == 3 and "WAIT_TIMEOUT" in p_gone_deep.stdout, (p_gone_deep.returncode, p_gone_deep.stdout)
+            # G7 + G27: async batch ending with sleep after mutating click renders fresh gen=2 via adaptive settle!
+            p_bat_slp_settle = cc("batch", "/v019", json.dumps([
+                {"op": "click", "selector": "#delayed-click"},
+                {"op": "sleep", "ms": 10},
+            ]), "--snapshot", "--interactive", "--compact")
+            assert p_bat_slp_settle.returncode == 0 and "SETTLED_ASYNC_BTN_2" in p_bat_slp_settle.stdout and "[unsettled]" not in p_bat_slp_settle.stdout, (p_bat_slp_settle.returncode, p_bat_slp_settle.stdout)
+            # C25/G7: async batch ending with read-only chunk after mutating click + sleep STILL preserves adaptive settle (fresh gen=3)!
+            p_bat_read_settle = cc("batch", "/v019", json.dumps([
+                {"op": "click", "selector": "#delayed-click"},
+                {"op": "sleep", "ms": 10},
+                {"op": "read", "max": 200},
+            ]), "--snapshot", "--interactive", "--compact")
+            assert p_bat_read_settle.returncode == 0, (p_bat_read_settle.returncode, p_bat_read_settle.stdout, p_bat_read_settle.stderr)
+            brj = json.loads(p_bat_read_settle.stdout)
+            assert brj["ok"] is True and brj.get("settled") is True and "SETTLED_ASYNC_BTN_3" in str(brj.get("snapshot", {}).get("compact", "")), brj
+
+            # Guard check inside async batch: destructive click without both flags must block
+            p_bat_blk = cc("batch", "/v019", json.dumps([
+                {"op": "sleep", "ms": 10},
+                {"op": "click", "selector": "#danger-dbl"},
+            ]))
+            assert p_bat_blk.returncode == 3 and "SUBMIT_GUARD" in p_bat_blk.stdout, (p_bat_blk.returncode, p_bat_blk.stdout)
+
+            # G5: parallel click on a self-removing button + snapshot does NOT use click selector as snapshot filter!
+            p_par_cs = cc("parallel", json.dumps([
+                {"op": "click", "target": "/v019", "selector": "#delayed-rendered", "snapshot": True, "interactive": True, "compact": True},
+            ]))
+            assert p_par_cs.returncode == 0 and json.loads(p_par_cs.stdout)["ok"] is True, p_par_cs.stdout
+
+            # Check state before navigating away
+            st = json.loads(cc("eval", "/v019", "JSON.stringify(window.__s)").stdout)
+            assert "Pay INV-5953" in st["todos"] and st["formSubmits"] == 1 and st["disSubmits"] == 0 and st["twoSubmits"] == 0 and st["dblCount"] == 2 and st["dangerDbl"] == 0 and st["mutDbl"] == 0 and st["tier"] == "pro", st
+
+            # Async batch navigate (no [unsettled] on compact trailing snapshot)
+            p_bat_nav = cc("batch", "/v019", json.dumps([
+                {"op": "navigate", "url": f"http://127.0.0.1:{port_http}/v019-page2"},
+                {"op": "wait", "text": "Second Page Landed", "timeout": 5},
+            ]), "--snapshot", "--compact")
+            assert p_bat_nav.returncode == 0 and "Second Page Landed" in p_bat_nav.stdout and "[unsettled]" not in p_bat_nav.stdout, (p_bat_nav.returncode, p_bat_nav.stdout)
+
+            # 10. pipe-mode parallel with pooled WebSockets + scoped read & query snapshot
+            pipe_p = subprocess.Popen(
+                [chrome_bin, "--port", str(cdp_port), "pipe"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                par_payload = json.dumps([
+                    {"op": "read", "target": "active", "main": True, "find": "Second Page", "compact": True},
+                    {"op": "snapshot", "target": "active", "main": True, "interactive": True, "compact": True},
+                ])
+                # Warm up + run twice in pipe mode to exercise gPool reuse in parallelRunLoop!
+                for _ in range(2):
+                    pipe_p.stdin.write(json.dumps(["parallel", par_payload]) + "\n")
+                pipe_p.stdin.flush()
+                for _ in range(2):
+                    ln = pipe_p.stdout.readline()
+                    msg = json.loads(ln)
+                    assert msg["exit"] == 0, msg
+                    out_j = json.loads(msg["stdout"])
+                    assert out_j["ok"] is True and out_j["results"][0]["findMatches"] >= 1, out_j
+            finally:
+                pipe_p.stdin.close()
+                pipe_p.wait(timeout=5)
+        finally:
+            ch.terminate()
+            try:
+                ch.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ch.kill()
+            srv.shutdown()
+            srv.server_close()
+
+    return "v0.1.9 opacity:0/labels + async batch + scoped read/snap + press/dblclick + pipe parallel pool ok"
+
+
+def test_v019_ax_batch_and_click_diff():
+    """Verify mac-ax-ctl batch (set+set+set+click+get+inspect+diff) and click --inspect --compact --diff."""
+    def run_cmd(cmd, timeout=15):
+        return run(cmd, timeout=timeout)[0]
+
+    ensure_ax_fixture()
+    with tempfile.TemporaryDirectory(prefix="macuse-v019-ax-") as td:
+        journal = os.path.join(td, "journal.json")
+        pid_file = journal + ".pid"
+        fx = subprocess.Popen([str(AX_FIXTURE_BIN), journal], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            dl = time.time() + 10
+            while time.time() < dl and not os.path.exists(pid_file):
+                time.sleep(0.05)
+            assert os.path.exists(pid_file), "AX fixture failed to start"
+            pid = int(Path(pid_file).read_text().strip())
+            time.sleep(0.2)
+
+            # 1. Seed InspectDiffCache, then run click --inspect --compact --diff
+            p0 = run_cmd([AX_BIN, "inspect", f"pid:{pid}", "--all-panes", "--compact"], timeout=15)
+            assert p0.returncode == 0, p0.stderr
+            p_cd = run_cmd([AX_BIN, "click", f"pid:{pid}", "--id", "tax", "--all-panes", "--no-activate", "--inspect", "--compact", "--diff"], timeout=15)
+            assert p_cd.returncode == 0, (p_cd.returncode, p_cd.stdout, p_cd.stderr)
+            cd_j = json.loads(p_cd.stdout)
+            assert cd_j["ok"] is True and isinstance(cd_j.get("observation"), str), cd_j
+
+            # 2. Multi-step mac-ax-ctl batch in background (3x set + click + get + trailing compact diff)
+            steps = json.dumps([
+                {"op": "set", "id": "subject", "value": "MacUse"},
+                {"op": "set", "id": "amount", "value": "12"},
+                {"op": "set", "id": "extra", "value": "7"},
+                {"op": "click", "id": "quote"},
+                {"op": "get", "id": "output", "field": "AXValue"},
+            ])
+            p_b = run_cmd([AX_BIN, "batch", f"pid:{pid}", steps, "--all-panes", "--no-activate", "--inspect", "--compact", "--diff"], timeout=15)
+            assert p_b.returncode == 0, (p_b.returncode, p_b.stdout, p_b.stderr)
+            bj = json.loads(p_b.stdout)
+            assert bj["ok"] is True and len(bj["steps"]) == 5 and bj["steps"][4]["value"] == "MacUse quote 84", bj
+
+            # 3. Verify @file AND daemon-mode stdin '-' batch loading (C11/G17)
+            bf = os.path.join(td, "steps.json")
+            get_step_json = json.dumps([{"op": "get", "id": "output", "field": "AXValue"}])
+            Path(bf).write_text(get_step_json, encoding="utf-8")
+            p_bf = run_cmd([AX_BIN, "batch", f"pid:{pid}", "@" + bf, "--all-panes", "--no-activate"], timeout=15)
+            assert p_bf.returncode == 0 and json.loads(p_bf.stdout)["steps"][0]["value"] == "MacUse quote 84", p_bf.stdout
+            p_stdin, _ = run([AX_BIN, "batch", f"pid:{pid}", "-", "--all-panes", "--no-activate"], input_text=get_step_json, timeout=15)
+            assert p_stdin.returncode == 0 and json.loads(p_stdin.stdout)["steps"][0]["value"] == "MacUse quote 84", (p_stdin.returncode, p_stdin.stdout, p_stdin.stderr)
+            # C19: daemon-mode stdin '-' with --window and --max-nodes
+            p_stdin_w, _ = run([AX_BIN, "batch", f"pid:{pid}", "-", "--window", "AX Test Fixture", "--max-nodes", "500", "--all-panes", "--no-activate"], input_text=get_step_json, timeout=15)
+            assert p_stdin_w.returncode == 0 and json.loads(p_stdin_w.stdout)["steps"][0]["value"] == "MacUse quote 84", (p_stdin_w.returncode, p_stdin_w.stdout, p_stdin_w.stderr)
+
+            # 4. Pre-validation: invalid regex (G16), unsupported get field (C9), non-bool allowSubmit:1 & sleep ms:true (N3)
+            p_bad_re = run_cmd([AX_BIN, "batch", f"pid:{pid}", json.dumps([
+                {"op": "set", "id": "subject", "value": "SHOULD_NOT_RUN"},
+                {"op": "click", "pattern": "[unclosed"},
+            ]), "--all-panes", "--no-activate"], timeout=10)
+            assert p_bad_re.returncode == 1, (p_bad_re.returncode, p_bad_re.stderr)
+            p_chk_sub = run_cmd([AX_BIN, "get", f"pid:{pid}", "--id", "subject", "--all-panes"], timeout=10)
+            assert json.loads(p_chk_sub.stdout)["value"] == "MacUse", p_chk_sub.stdout
+            p_bad_fld = run_cmd([AX_BIN, "batch", f"pid:{pid}", json.dumps([{"op": "get", "id": "output", "field": "AXBogus"}]), "--all-panes"], timeout=10)
+            assert p_bad_fld.returncode == 1 and "unsupported field" in p_bad_fld.stderr.lower(), (p_bad_fld.returncode, p_bad_fld.stderr)
+            p_bad_bool = run_cmd([AX_BIN, "batch", f"pid:{pid}", json.dumps([{"op": "click", "id": "tax", "allowSubmit": 1}]), "--allow-submit", "--all-panes", "--no-activate"], timeout=10)
+            assert p_bad_bool.returncode == 1 and "boolean" in p_bad_bool.stderr.lower(), (p_bad_bool.returncode, p_bad_bool.stderr)
+            p_bad_ms = run_cmd([AX_BIN, "batch", f"pid:{pid}", json.dumps([{"op": "sleep", "ms": True}]), "--no-activate"], timeout=10)
+            assert p_bad_ms.returncode == 1, (p_bad_ms.returncode, p_bad_ms.stderr)
+
+            # 5. SUBMIT_GUARD on camelCase destructive AXIdentifier (deleteAccountBtn, N3): blocked without both flags, allowed with both!
+            Path(journal + ".cmd").write_text("add-danger", encoding="utf-8")
+            time.sleep(0.1)
+            p_blk1 = run_cmd([AX_BIN, "batch", f"pid:{pid}", json.dumps([{"op": "click", "id": "deleteAccountBtn"}]), "--all-panes", "--no-activate"], timeout=10)
+            assert p_blk1.returncode == 4 and "SUBMIT_GUARD" in p_blk1.stdout, (p_blk1.returncode, p_blk1.stdout)
+            p_blk2 = run_cmd([AX_BIN, "batch", f"pid:{pid}", json.dumps([{"op": "click", "id": "deleteAccountBtn"}]), "--allow-submit", "--all-panes", "--no-activate"], timeout=10)
+            assert p_blk2.returncode == 4 and "SUBMIT_GUARD" in p_blk2.stdout, (p_blk2.returncode, p_blk2.stdout)
+            p_ok_del = run_cmd([AX_BIN, "batch", f"pid:{pid}", json.dumps([{"op": "click", "id": "deleteAccountBtn", "allowSubmit": True}]), "--allow-submit", "--all-panes", "--no-activate"], timeout=10)
+            assert p_ok_del.returncode == 0 and json.loads(p_ok_del.stdout)["ok"] is True, (p_ok_del.returncode, p_ok_del.stdout, p_ok_del.stderr)
+            # verify:false reports verified:false (G14)
+            p_nv = run_cmd([AX_BIN, "batch", f"pid:{pid}", json.dumps([{"op": "set", "id": "subject", "value": "NoVer", "verify": False}]), "--all-panes", "--no-activate"], timeout=10)
+            assert p_nv.returncode == 0 and json.loads(p_nv.stdout)["steps"][0]["verified"] is False, p_nv.stdout
+        finally:
+            fx.terminate()
+            try:
+                fx.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                fx.kill()
+
+    return "v0.1.9 mac-ax-ctl batch + click --inspect --compact --diff ok"
+
+
 if __name__ == "__main__":
     print(f"Testing AX_BIN={AX_BIN}")
     print(f"Testing SAFARI_BIN={SAFARI_BIN}")
@@ -8442,6 +8960,8 @@ if __name__ == "__main__":
     test("messy real-world sites + tabs --compact tokens (inert/dialog/ARIA/Shadow+iframe/press/ce)", test_messy_realworld_sites_and_compact_tokens, ci=True)
     test("v0.1.6 deep-hunt regressions (B01-B07/S01-S08/C01-C13/D01-D05/F7-F8/N-F1..N-F11)", test_v016_deep_hunt_regressions, ci=True)
     test("v0.1.7 visual grounding, self-healing & daemon telemetry", test_v017_visual_healing_and_reliability, ci=True)
+    test("v0.1.9 SPA/batch/scoping/press/dblclick/pipe-pool", test_v019_spa_batch_scoping_and_guards, ci=True)
+    test("v0.1.9 mac-ax-ctl batch & click --inspect --compact --diff", test_v019_ax_batch_and_click_diff)
     test("harness-retro regressions (flags/fill-css/js/wait/TSV-parity/H1-py)", test_harness_retro_regressions)
 
     test("native CLIs + custom SHARE_DIR isolated install", test_standalone_native_clis_and_custom_install)

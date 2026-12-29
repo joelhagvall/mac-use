@@ -41,7 +41,8 @@ sys.path.insert(0, str(HERE))
 from tasks_50 import TASKS_50
 from verifier import verify_task
 
-BIN_DIR = Path.home() / ".local" / "bin"
+DEFAULT_BIN_DIR = Path.home() / ".local" / "bin"
+BIN_DIR = Path(os.environ.get("MAC_USE_BIN_DIR") or DEFAULT_BIN_DIR)
 BENCH_NODE_MODULES = Path.home() / ".cache" / "mac-use-bench" / "node_modules"
 CHROME_CTL = str(BIN_DIR / "chrome-ctl")
 AX_CTL = str(BIN_DIR / "mac-ax-ctl")
@@ -57,17 +58,20 @@ STRICT BACKGROUND RULE:
 Available `mac-use` CLIs:
 1. Chrome (`chrome-ctl`, connected via CHROME_CDP_PORT):
    - `chrome-ctl open <url> --wait` / `chrome-ctl navigate active <url> --wait` / `chrome-ctl tabs --compact`
-   - `chrome-ctl snapshot active --interactive --compact` (prints `@e1`, `@e2`, ... including Shadow DOM & iframes)
-   - `chrome-ctl read active --max 12000`
-   - `chrome-ctl click active <@ref|text> [--heal] [--allow-submit]`
-   - `chrome-ctl fill active '{"@e1": "value", "@e2": "option"}'` (fills inputs, textareas, contenteditable, and `<select>` dropdowns)
-   - `chrome-ctl press active Enter` (or Escape/Tab/etc.)
+   - `chrome-ctl snapshot active --interactive --compact [--selector CSS|--main] [--query STR] [--diff]` (prints `@e1`, `@e2`, ... including Shadow DOM, iframes, and custom opacity:0 checkboxes)
+   - `chrome-ctl read active [--main|--selector CSS] [--find STR --context 2] [--compact] [--max 12000]`
+   - `chrome-ctl click active <@ref|text> [--double] [--heal] [--allow-submit] [--snapshot --interactive --compact --diff]`
+   - `chrome-ctl fill active '{"@e1": "value"}' [--press Enter] [--click Q] [--snapshot --interactive --compact --diff]` (or JSON-free `--set @e1=value`)
+   - `chrome-ctl press active <Key> [selector] [--snapshot --interactive --compact --diff]`
+   - `chrome-ctl scroll active <down|up|px> [--snapshot --interactive --compact --diff]`
+   - `chrome-ctl batch active '[{"op":"fill","values":{"@e1":"..."}},{"op":"press","key":"Enter"},{"op":"wait","text":"..."}]' --snapshot --interactive --compact --diff` (supports click, dblclick, fill, select, press, scroll, wait, sleep, navigate, read, snapshot)
    - `chrome-ctl screenshot active ./view.png` -> `mac-ax-ctl grid ./view.png ./grid.png --scale 1 --step 50` -> Read `./grid.png` -> `chrome-ctl click-xy active <x> <y>` / `chrome-ctl drag-xy active <x1> <y1> <x2> <y2> --steps 16`
-   - `chrome-ctl parallel '[{"target":"...","op":"read","max":6000}, ...]'`
-   - `chrome-ctl eval active '<js>'` (use for double-click or reading canvas state if needed)
+   - `chrome-ctl parallel '[{"target":"...","op":"read","main":true,"find":"...","compact":true}, ...]'`
+   - `chrome-ctl eval active '<js>'`
 2. Native macOS Accessibility (`mac-ax-ctl`, works silently in background):
-   - `mac-ax-ctl apps` / `mac-ax-ctl inspect <App> --compact [--all-roles] [--limit 80]`
-   - `mac-ax-ctl click <App> <regex> --no-activate` (or `--id <axId> --no-activate`; uses AXPress in background!)
+   - `mac-ax-ctl apps` / `mac-ax-ctl inspect <App> --compact [--all-roles] [--limit 80] [--diff]`
+   - `mac-ax-ctl click <App> <regex> --no-activate [--inspect --compact --diff]` (or `--id <axId> --no-activate`; uses AXPress in background!)
+   - `mac-ax-ctl batch <App> '[{"op":"click","id":"Four"},{"op":"click","id":"Multiply"},...]' --no-activate [--inspect --compact --diff]` (runs multiple click/set/get/sleep steps in one call!)
    - `mac-ax-ctl get <App> --role AXTextArea --field AXValue`
    - `mac-ax-ctl set <App> --role AXTextArea "<new text>"`
    - `mac-ax-ctl ocr <App> [--query <text>]` (reads pixels from a background window like Preview!)
@@ -481,12 +485,14 @@ def build_clean_path(arm: str) -> str:
     parts = [p for p in os.environ.get("PATH", "").split(":") if p]
     bin_str = str(BIN_DIR)
     bin_real = str(BIN_DIR.resolve())
+    def_str = str(DEFAULT_BIN_DIR)
+    def_real = str(DEFAULT_BIN_DIR.resolve())
     if arm == "mac-use":
         return f"{bin_str}:" + ":".join(p for p in parts if p not in (bin_str, bin_real))
-    # Baseline arm: REMOVE ~/.local/bin so mac-use CLIs are NOT on PATH!
-    # Keep claude CLI accessible by copying/symlinking ONLY `claude` into a dedicated bin dir?
-    # Note: we invoke `claude` by absolute path from Python, so removing ~/.local/bin from child PATH is 100% clean!
-    return ":".join(p for p in parts if p not in (bin_str, bin_real))
+    # Baseline arm: REMOVE ~/.local/bin (and any overridden BIN_DIR) so mac-use CLIs are NOT on PATH!
+    # We invoke `claude` by absolute path from Python, so removing ~/.local/bin from child PATH is 100% clean.
+    blocked = {bin_str, bin_real, def_str, def_real}
+    return ":".join(p for p in parts if p not in blocked)
 
 
 def run_one_task(
@@ -535,13 +541,15 @@ def run_one_task(
 
         env = dict(os.environ)
         env["PATH"] = build_clean_path(arm)
+        if arm == "mac-use" and os.environ.get("MAC_USE_BIN_DIR") and not env.get("MAC_USE_SHARE_DIR"):
+            env["MAC_USE_SHARE_DIR"] = str(BIN_DIR)
         env["CHROME_CDP_PORT"] = str(worker.chrome_port)
         env["CLIP_CTL_PASTEBOARD"] = pb_name
         env["NODE_PATH"] = str(BENCH_NODE_MODULES)
         env["PWD"] = str(exec_cwd)
         env.pop("OLDPWD", None)
 
-        claude_bin = str(BIN_DIR / "claude")
+        claude_bin = str(DEFAULT_BIN_DIR / "claude")
         if not os.path.isfile(claude_bin):
             claude_bin = shutil.which("claude") or "claude"
 

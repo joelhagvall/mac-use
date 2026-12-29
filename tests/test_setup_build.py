@@ -563,6 +563,145 @@ class TestBuildAndSetup(unittest.TestCase):
             cold_bul,
         )
 
+        # Autonomous 100-task blind benchmark cost parity (including cache_write)
+        luna = json.loads((res_dir / "blind_nl_100_gpt6_luna.json").read_text(encoding="utf-8"))
+        haiku = json.loads((res_dir / "blind_nl_20_claude_haiku_55.json").read_text(encoding="utf-8"))
+        luna_no_cw = luna["est_api_cost_usd"]
+        luna_with_cw = luna_no_cw + luna["tokens"]["cache_write"] * 0.40 * 1.25 / 1_000_000.0
+        haiku_no_cw = haiku["est_api_cost_usd"]
+        haiku_with_cw = haiku_no_cw + haiku["tokens"]["cache_write"] * 1.00 * 1.25 / 1_000_000.0
+        self.assertIn(f"${luna_with_cw:.2f} (${luna_no_cw:.2f} excl. cache write)", readme)
+        self.assertIn(f"${haiku_with_cw:.2f} (${haiku_no_cw:.2f} excl. cache write)", readme)
+
+        # Real-world 50-task A/B ablation parity: derive from raw arm files + check comparison & README
+        import sys
+        ab_dir = str(REPO / "benchmarks" / "realworld_ab_50")
+        added_ab = ab_dir not in sys.path
+        if added_ab:
+            sys.path.insert(0, ab_dir)
+        try:
+            import run_realworld_ab as ab_run
+
+            for fname in ("realworld_ab_50_mac_use.json", "realworld_ab_50_baseline.json", "realworld_ab_50_comparison.json"):
+                raw = (res_dir / fname).read_text(encoding="utf-8")
+                self.assertNotIn("/Users/", raw, fname)
+            raw_a = json.loads((res_dir / "realworld_ab_50_mac_use.json").read_text(encoding="utf-8"))
+            raw_b = json.loads((res_dir / "realworld_ab_50_baseline.json").read_text(encoding="utf-8"))
+            ab = json.loads((res_dir / "realworld_ab_50_comparison.json").read_text(encoding="utf-8"))
+            recomputed = ab_run.build_comparison(raw_a, raw_b)
+            self.assertEqual(ab, recomputed, "realworld_ab_50_comparison.json drifted from raw arm JSONs")
+        finally:
+            if added_ab and ab_dir in sys.path:
+                sys.path.remove(ab_dir)
+
+        ab_sec = readme.split("## Real-world external and native macOS A/B ablation", 1)[1].split("## 10,000-workflow", 1)[0]
+        ma, ba, dl = ab["mac_use"], ab["baseline"], ab["deltas"]
+        ab_plain = ab_sec.replace("**", "")
+        self.assertIn(f"{ma['passed']} / 50 ({ma['pass_rate_pct']:.1f}%)", ab_plain)
+        self.assertIn(f"{ba['passed']} / 50 ({ba['pass_rate_pct']:.1f}%)", ab_plain)
+        self.assertIn(f"{dl['pass_rate_pp']:+.1f} pp", ab_plain)
+        self.assertIn(f"{ma['total_wall_sec']:.1f} s", ab_plain)
+        self.assertIn(f"{ba['total_wall_sec']:,.1f} s", ab_plain)
+        self.assertIn(f"{dl['wall_speedup_x']:.2f}x faster ({dl['wall_delta_pct']:+.1f}%)", ab_plain)
+        self.assertIn(f"{ma['median_task_sec']:.2f} s", ab_plain)
+        self.assertIn(f"{ba['median_task_sec']:.2f} s", ab_plain)
+        self.assertIn(f"{dl['median_speedup_x']:.2f}x faster ({dl['median_delta_pct']:+.1f}%)", ab_plain)
+        self.assertIn(f"{ma['p95_task_sec']:.2f} s", ab_plain)
+        self.assertIn(f"{ba['p95_task_sec']:.2f} s", ab_plain)
+        self.assertIn(f"{dl['p95_speedup_x']:.2f}x lower ({dl['p95_delta_pct']:+.1f}%)", ab_plain)
+        self.assertIn(f"| {ma['total_turns']} | {ba['total_turns']} | {dl['turns_delta_pct']:+.1f}% |", ab_plain)
+        self.assertIn(f"{ma['tokens']['output']:,}", ab_plain)
+        self.assertIn(f"{ba['tokens']['output']:,}", ab_plain)
+        self.assertIn(f"{dl['output_tokens_delta_pct']:+.1f}%", ab_plain)
+        self.assertIn(f"{ma['tokens']['cache_read'] / 1e6:.2f}M", ab_plain)
+        self.assertIn(f"{ba['tokens']['cache_read'] / 1e6:.2f}M", ab_plain)
+        self.assertIn(f"{dl['cache_read_delta_pct']:+.1f}%", ab_plain)
+        self.assertIn(f"${ma['total_cost_usd']:.4f}", ab_plain)
+        self.assertIn(f"${ba['total_cost_usd']:.4f}", ab_plain)
+        self.assertIn(f"{dl['cost_delta_pct']:+.1f}%", ab_plain)
+        self.assertIn(f"| {ma['native_ax_tasks_count']} / {ma['focus_steals']} | {ba['native_ax_tasks_count']} / {ba['focus_steals']} |", ab_plain)
+        for cat, st in ab["by_category"].items():
+            row_lines = [ln for ln in ab_sec.splitlines() if ln.startswith(f"| `{cat}` |")]
+            self.assertEqual(len(row_lines), 1, f"missing A/B category row {cat}")
+            plain = row_lines[0].replace("**", "")
+            self.assertIn(f"{st['mac_use_passed']}/{st['total']} / {st['mac_use_median_sec']:.2f} s / ${st['mac_use_cost_usd']:.4f}", plain)
+            self.assertIn(f"{st['baseline_passed']}/{st['total']} / {st['baseline_median_sec']:.2f} s / ${st['baseline_cost_usd']:.4f}", plain)
+            self.assertIn(f"{st['speedup_x']:.2f}x", plain)
+            self.assertIn(f"{st['cost_delta_pct']:+.1f}% cost", plain)
+
+    def test_realworld_ab_50_helpers(self) -> None:
+        import sys
+        ab_dir = str(REPO / "benchmarks" / "realworld_ab_50")
+        added = ab_dir not in sys.path
+        if added:
+            sys.path.insert(0, ab_dir)
+        try:
+            import run_realworld_ab as ab_run
+            import verifier as ab_ver
+
+            for raw, want in (
+                ("94,6", "94.6"),
+                ("39,98", "39.98"),
+                ("0,125", "0.125"),
+                ("3,14159", "3.14159"),
+                ("1,234.56", "1234.56"),
+                ("1.234.567,89", "1234567.89"),
+                ("1,650", "1650"),
+                ("1 234,56", "1234.56"),
+                ("3\u00a0500", "3500"),
+            ):
+                self.assertEqual(ab_ver._norm_num_str(raw), want, raw)
+
+            # C11 regression: Calculator display must read ONLY result value, never Last Expression operand.
+            controls_rw043 = [
+                {"role": "AXStaticText", "id": "StandardResultView", "desc": "StandardResultView", "val": ""},
+                {"role": "AXStaticText", "id": "", "desc": "StandardInputView;value:49,97", "val": ""},
+                {"role": "AXStaticText", "id": "", "desc": "Last Expression", "val": "39,98+9,99"},
+                {"role": "AXTextField", "id": "", "desc": "Edit field", "val": "49,97"},
+            ]
+            self.assertEqual(ab_ver.extract_calculator_result(controls_rw043), "49,97")
+            self.assertNotIn("39.98", ab_ver._norm_num_str(ab_ver.extract_calculator_result(controls_rw043)))
+
+            # Swedish/EU NBSP grouping separator in Calculator display (RW033 regression)
+            controls_rw033 = [
+                {"role": "AXStaticText", "id": "", "desc": "StandardInputView;value:3\u00a0500", "val": ""},
+                {"role": "AXStaticText", "id": "", "desc": "Last Expression", "val": "875\u00d74"},
+            ]
+            self.assertEqual(ab_ver._norm_num_str(ab_ver.extract_calculator_result(controls_rw033)), "3500")
+            # Sign-preserving match (G17): negative -3500 must NEVER match positive 3500
+            self.assertTrue(ab_ver._num_matches_exact("3\u00a0500", "3500"))
+            self.assertFalse(ab_ver._num_matches_exact("\u22123\u00a0500", "3500"))
+            self.assertFalse(ab_ver._num_matches_exact("-3500", "3500"))
+
+            # G20: build_comparison must reject mismatched arms/models/task IDs or incomplete runs
+            with self.assertRaises(ValueError):
+                ab_run.build_comparison({"arm": "mac-use", "completed": False, "model": "m", "results": []}, {"arm": "baseline", "completed": True, "model": "m", "results": []})
+            with self.assertRaises(ValueError):
+                ab_run.build_comparison({"arm": "mac-use", "completed": True, "model": "m1", "expected_total": 1, "results": [{"id": "RW001"}]}, {"arm": "baseline", "completed": True, "model": "m2", "expected_total": 1, "results": [{"id": "RW001"}]})
+            with self.assertRaises(ValueError):
+                ab_run.build_comparison({"arm": "mac-use", "completed": True, "model": "m", "expected_total": 1, "results": [{"id": "RW001"}]}, {"arm": "baseline", "completed": True, "model": "m", "expected_total": 1, "results": [{"id": "RW002"}]})
+
+            def clf(cmd: str, arm: str) -> dict:
+                d = {k: 0 for k in ("chrome_ctl", "mac_ax_ctl", "mac_files_clip", "playwright_node", "osascript_ax", "other_native", "image_reads", "other_shell", "baseline_arm_violations")}
+                ab_run.classify_cmd(cmd, d, arm)
+                return d
+
+            c1 = clf("chrome-ctl tabs && mac-ax-ctl apps", "mac-use")
+            self.assertEqual((c1["chrome_ctl"], c1["mac_ax_ctl"], c1["baseline_arm_violations"]), (1, 1, 0))
+            for bad in (
+                '"/tmp/bin/chrome-ctl" tabs',
+                "subprocess.run(['mac-ax-ctl','apps'])",
+                "execSync('chrome-ctl tabs')",
+                "execFileSync('chrome-ctl',['tabs'])",
+                "X=$(mac-ax-ctl apps)",
+                "timeout 5 chrome-ctl tabs",
+            ):
+                self.assertGreaterEqual(clf(bad, "baseline")["baseline_arm_violations"], 1, bad)
+            self.assertEqual(clf("echo chrome-ctl.c", "baseline")["baseline_arm_violations"], 0)
+        finally:
+            if added and ab_dir in sys.path:
+                sys.path.remove(ab_dir)
+
     def test_ci_workflows_and_strict_ci_chrome_guard(self) -> None:
         import sys
 

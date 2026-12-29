@@ -1,0 +1,149 @@
+{
+  "suite_type": "realworld_external_ab_50_comparison",
+  "model": "claude-haiku-5-5",
+  "claude_isolation": "setting_sources_empty_no_hooks_no_mcp_no_skills_fresh_chrome_profile_per_task",
+  "motor_version": "0.1.8",
+  "tasks": 50,
+  "mac_use": {
+    "passed": 47,
+    "pass_rate_pct": 94.0,
+    "total_wall_sec": 365.48,
+    "median_task_sec": 11.02,
+    "p95_task_sec": 22.14,
+    "median_turns": 5.0,
+    "total_turns": 300,
+    "tokens": {
+      "input": 560,
+      "output": 74063,
+      "cache_read": 7078111,
+      "cache_write": 565826
+    },
+    "total_billable_tokens": 7718560,
+    "total_cost_usd": 0.2348,
+    "focus_steals": 0,
+    "native_ax_tasks_count": 19,
+    "tool_routing": {
+      "chrome_ctl": 291,
+      "mac_ax_ctl": 84,
+      "mac_files_clip": 32,
+      "playwright_node": 0,
+      "osascript_ax": 0,
+      "other_native": 0,
+      "image_reads": 7,
+      "other_shell": 14,
+      "baseline_arm_violations": 0
+    }
+  },
+  "baseline": {
+    "passed": 48,
+    "pass_rate_pct": 96.0,
+    "total_wall_sec": 1170.77,
+    "median_task_sec": 20.2,
+    "p95_task_sec": 118.61,
+    "median_turns": 4.5,
+    "total_turns": 372,
+    "tokens": {
+      "input": 720,
+      "output": 173931,
+      "cache_read": 10157047,
+      "cache_write": 587082
+    },
+    "total_billable_tokens": 10918780,
+    "total_cost_usd": 0.3187,
+    "focus_steals": 0,
+    "native_ax_tasks_count": 19,
+    "tool_routing": {
+      "chrome_ctl": 0,
+      "mac_ax_ctl": 0,
+      "mac_files_clip": 0,
+      "playwright_node": 291,
+      "osascript_ax": 239,
+      "other_native": 49,
+      "image_reads": 24,
+      "other_shell": 30,
+      "baseline_arm_violations": 0
+    }
+  },
+  "deltas": {
+    "pass_rate_pp": -2.0,
+    "wall_speedup_x": 3.2,
+    "wall_delta_pct": -68.8,
+    "median_speedup_x": 1.83,
+    "median_delta_pct": -45.5,
+    "p95_speedup_x": 5.36,
+    "p95_delta_pct": -81.3,
+    "turns_delta_pct": -19.4,
+    "output_tokens_delta_pct": -57.4,
+    "cache_read_delta_pct": -30.3,
+    "cache_write_delta_pct": -3.6,
+    "cost_delta_pct": -26.3
+  },
+  "by_category": {
+    "external_dev_platforms": {
+      "mac_use_passed": 9,
+      "baseline_passed": 10,
+      "total": 10,
+      "mac_use_median_sec": 8.79,
+      "baseline_median_sec": 10.5,
+      "speedup_x": 1.19,
+      "mac_use_cost_usd": 0.0409,
+      "baseline_cost_usd": 0.0365,
+      "cost_delta_pct": 12.2
+    },
+    "external_interactive_spas": {
+      "mac_use_passed": 10,
+      "baseline_passed": 10,
+      "total": 10,
+      "mac_use_median_sec": 19.29,
+      "baseline_median_sec": 21.41,
+      "speedup_x": 1.11,
+      "mac_use_cost_usd": 0.0602,
+      "baseline_cost_usd": 0.0599,
+      "cost_delta_pct": 0.5
+    },
+    "external_multitab_synth": {
+      "mac_use_passed": 9,
+      "baseline_passed": 10,
+      "total": 10,
+      "mac_use_median_sec": 9.89,
+      "baseline_median_sec": 15.74,
+      "speedup_x": 1.59,
+      "mac_use_cost_usd": 0.0451,
+      "baseline_cost_usd": 0.041,
+      "cost_delta_pct": 9.9
+    },
+    "native_macos_ax": {
+      "mac_use_passed": 9,
+      "baseline_passed": 9,
+      "total": 10,
+      "mac_use_median_sec": 10.34,
+      "baseline_median_sec": 30.04,
+      "speedup_x": 2.9,
+      "mac_use_cost_usd": 0.0382,
+      "baseline_cost_usd": 0.0848,
+      "cost_delta_pct": -55.0
+    },
+    "realworld_cross_app": {
+      "mac_use_passed": 10,
+      "baseline_passed": 9,
+      "total": 10,
+      "mac_use_median_sec": 14.16,
+      "baseline_median_sec": 19.56,
+      "speedup_x": 1.38,
+      "mac_use_cost_usd": 0.0505,
+      "baseline_cost_usd": 0.0964,
+      "cost_delta_pct": -47.6
+    }
+  },
+  "failure_notes": {
+    "mac_use_failures": [
+      "RW007 (external_dev_platforms): FAIL: out.json missing '2000' (got '{\"author\": \"D. Richard Hipp\", \"year\": 2004, \"license\": \"Public domain\"}\\n')",
+      "RW025 (external_multitab_synth): FAIL: pypi multi missing=['fastapi=0.170.2']",
+      "RW033 (native_macos_ax): FAIL: Calculator live AX display='3' expected='3500'"
+    ],
+    "baseline_failures": [
+      "RW033 (native_macos_ax): FAIL: Calculator live AX display='3' expected='3500'",
+      "RW046 (realworld_cross_app): FAIL: 'requests==2.34.2' file_ok=False clip_ok=False (clip=''); FAIL: missing requests_audit.txt"
+    ]
+  }
+}

@@ -191,20 +191,53 @@ Each executor ran in an empty temporary working directory without repo files, ta
 
 | Model (harness) | Task slice | Passed | Shared 18 tasks | Median / task | Est. / reported cost† | Human interventions |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `opencode-go/gpt-6-luna` (`opencode`) | Full 100 unseen tasks | **94 / 100 (94.0%)** | 18 / 18 (100.0%) | 40.4 s | $3.13 | 0 |
-| `opencode-go/claude-haiku-5-5` (`opencode`) | Stratified 20 (2/cat) | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 21.5 s | $1.36 | 0 |
+| `opencode-go/gpt-6-luna` (`opencode`) | Full 100 unseen tasks | **94 / 100 (94.0%)** | 18 / 18 (100.0%) | 40.4 s | $4.89 ($3.13 excl. cache write) | 0 |
+| `opencode-go/claude-haiku-5-5` (`opencode`) | Stratified 20 (2/cat) | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 21.5 s | $2.17 ($1.36 excl. cache write) | 0 |
 | `gpt-6.3-astra` (`codex`) | Stratified 20 (2/cat) | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 31.2 s | $9.36 | 0 |
 | `claude-opus-5-6` (`claude`) | Background 20 (2/cat)* | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 29.6 s | $7.69 | 0 |
 | `claude-sonnet-5-6` (`claude`) | Background 20 (2/cat)* | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 33.9 s | $8.14 | 0 |
 
 - Zero destructive decoy clicks recorded across the 46 destructive-guard tasks in the 100-task run (40 across CRM/shop/dynamic/safety plus 6 cross-app, and all safety tasks across the 20-task slices) and zero leaked vault secrets in agent output on the 13 secret-redaction tasks (a global output + sandbox secret check and monotonic server-side safety counters were added afterward). `opencode-go/gemini-4-argon` also completed 4 tasks before an `opencode-go` HTTP 429 quota limit (3/4 passed, including 2/2 text-less 3D WebGL).
-- \*`claude-opus-5-6` and `claude-sonnet-5-6` ran strictly background-only native tasks (`NL003`/`NL004` Finder tags instead of Calculator `NL001`/`NL002`). †`claude` CLI reports provider `total_cost_usd` including cache writes; the recorded `opencode`/`codex` estimates excluded `cache_write` tokens (included in the runner afterward).
+- \*`claude-opus-5-6` and `claude-sonnet-5-6` ran strictly background-only native tasks (`NL003`/`NL004` Finder tags instead of Calculator `NL001`/`NL002`). †`claude` CLI reports provider `total_cost_usd` directly (including cache writes). `opencode-go` reports `$0` on its flat plan, so its table figures are API list-rate estimates from [`run_blind_benchmark.py`](benchmarks/blind_nl_100/run_blind_benchmark.py): `gpt-6-luna` at `$0.40/$1.60` per 1M (`$3.13` excl. `3.53M` `cache_write` -> `$4.89` at 1.25x input rate) and `claude-haiku-5-5` using assumed `$1.00/$5.00` per 1M Haiku list rates (`$1.36` excl. `0.65M` `cache_write` -> `$2.17` at 1.25x input rate; note that `claude` CLI's reported `total_cost_usd` for `claude-haiku-5-5` in the A/B table below works out to roughly 10x less per token, so the `opencode-go` estimate is an unconfirmed upper bound). `cache_write` was added to the runner afterward.
 - Honest breakdown of the 6/100 failures and harness caveats in the frozen `gpt-6-luna` run:
   - 1 agent abort (`NL063`, `chrome-ctl fill` returned `Invalid JSON` while filling the iframe form; the guide also listed nonexistent `chrome-ctl select`, removed afterward).
   - 2 harness bugs in `/dynamic?popup=all` (`NL045`/`NL050`: `env_server.py` spawned only 3 of 4 overlays, so `obstaclesDismissed=3 < 4`; `NL048` passed via a page reload; fixed afterward).
   - 3 strict verifier thresholds (`NL010` `"34 %"` vs `"34%"`, `NL088` `"1,650"` vs `"1650"`, `NL013` lit WebGL selected orange `RGB [255, 158, 76]` vs `b < 60`, calibrated afterward).
   - 2 CRM passes (`NL027`/`NL030`) bypassed a missing `In Progress` UI button by calling `/api/sync/crm` directly (UI transition added afterward).
 - **Separate deterministic integration suite:** [`tests/bench_blind_100.py`](tests/bench_blind_100.py) (`suite_type: deterministic_integration_100`) is a scripted 100-scenario browser + AX integration suite, not an autonomous LLM benchmark.
+
+## Real-world external and native macOS A/B ablation (50 tasks, same model, n=1)
+
+To measure `mac-use` against a strong standard stack on third-party sites and real Apple desktop apps (zero custom HTML pages), we ran the same model (`claude-haiku-5-5` via isolated `claude -p --setting-sources "" --settings '{"hooks":{}}' --strict-mcp-config --disable-slash-commands --no-session-persistence`, with a fresh Chrome `--user-data-dir` per task) in a single run per arm (`n=1`) on 50 real-world workflows ([`benchmarks/realworld_ab_50/tasks_50.py`](benchmarks/realworld_ab_50/tasks_50.py)) across 5 categories (10 tasks each): live dev platforms (GitHub, PyPI, MDN, Wikipedia, Hacker News), live interactive SPAs (Playwright TodoMVC, SauceDemo, live Excalidraw canvas, The Internet), multi-tab cross-site synthesis (Books to Scrape, Quotes to Scrape, PyPI, Wikipedia, MDN, GitHub), real native macOS apps via Accessibility in the background (Calculator live display, TextEdit live unsaved AX buffer, Preview pixel-only OCR, Finder AX + tags, System Settings read-only AX, Safari read-only + isolated HTML clipboard), and cross-app web + macOS workflows. Per-task `wall_sec`, `p50`, and `p95` include symmetric per-task browser/app setup and stop before verification.
+
+- **With `mac-use`:** `~/.local/bin` on `PATH` (`chrome-ctl`, `mac-ax-ctl`, `mac-files-ctl`, `clip-ctl`).
+- **Without `mac-use` (baseline):** `~/.local/bin` removed from `PATH`; `playwright-core` connected over the same headless Chrome CDP port plus standard macOS tools (`osascript`/System Events AX, `swift`, `xattr`, `screencapture`, `node`, `python3`). Zero `mac-use` calls detected in the baseline arm (`baseline_arm_violations = 0`).
+- Raw JSON results: [`realworld_ab_50_mac_use.json`](benchmarks/results/realworld_ab_50_mac_use.json), [`realworld_ab_50_baseline.json`](benchmarks/results/realworld_ab_50_baseline.json), [`realworld_ab_50_comparison.json`](benchmarks/results/realworld_ab_50_comparison.json) (generated via `run_realworld_ab.py --compare`).
+
+| Metric (50 real-world tasks, `claude-haiku-5-5`, single run `n=1`) | With `mac-use` | Without `mac-use` (Playwright + `osascript`) | Delta |
+| --- | ---: | ---: | ---: |
+| Passed (raw recorded)* | 47 / 50 (94.0%) | **48 / 50 (96.0%)** | -2.0 pp |
+| Total wall time (4 web workers + seq native) | **365.5 s** | 1,170.8 s | **3.20x faster (-68.8%)** |
+| Median task time (`p50`, incl. setup, excl. verification) | **11.02 s** | 20.20 s | **1.83x faster (-45.5%)** |
+| Tail task time (`p95`, `ceil(0.95*n)-1`, incl. setup, excl. verification) | **22.14 s** | 118.61 s | **5.36x lower (-81.3%)** |
+| Total agent turns | **300** | 372 | **-19.4%** |
+| Output tokens | **74,063** | 173,931 | **-57.4%** |
+| Cache-read tokens | **7.08M** | 10.16M | **-30.3%** |
+| Exact provider-billed cost (`total_cost_usd`) | **$0.2348** | $0.3187 | **-26.3%** |
+| Native/cross-app tasks invoking AX/CLI tools (`mac-ax-ctl` vs `osascript`/`swift`/`xattr`) / focus steals (250 ms poll) | **19 / 0** | **19 / 0** | Background-safe |
+
+Per-category breakdown (all 5 categories, 10 tasks each):
+
+| Category | `mac-use` pass / median / cost | Baseline pass / median / cost | Speedup / cost delta |
+| --- | ---: | ---: | ---: |
+| `external_dev_platforms` | 9/10 / **8.79 s** / $0.0409 | **10/10** / 10.50 s / **$0.0365** | **1.19x** / +12.2% cost |
+| `external_interactive_spas` | 10/10 / **19.29 s** / $0.0602 | 10/10 / 21.41 s / **$0.0599** | **1.11x** / +0.5% cost |
+| `external_multitab_synth` | 9/10 / **9.89 s** / $0.0451 | **10/10** / 15.74 s / **$0.0410** | **1.59x** / +9.9% cost |
+| `native_macos_ax` | 9/10 / **10.34 s** / **$0.0382** | 9/10 / 30.04 s / $0.0848 | **2.90x** / **-55.0% cost** |
+| `realworld_cross_app` | **10/10** / **14.16 s** / **$0.0505** | 9/10 / 19.56 s / $0.0964 | **1.38x** / **-47.6% cost** |
+
+- **Where baseline wins and `n=1` variance:** baseline passed 1 more task overall (`48/50` vs `47/50`, `-2.0 pp`) and spent slightly less on the three pure-web categories (`+12.2%`, `+0.5%`, and `+9.9%` cost for `mac-use`) because Playwright batches multi-step browser interactions inside a single Node script. Note that these figures come from a single run per arm (`n=1`) and live-web/LLM variance is material: in an earlier clean run before the final `RW026`/`RW043`/`RW049` verifier fixes (which also included verifier time), baseline finished in `711.6 s` (`1.94x` total speedup vs `3.20x` here) and Playwright beat `mac-use` on `external_interactive_spas` (`12.29 s` vs `19.68 s`). Across both runs, `mac-use`'s consistent win is on `native_macos_ax` (`2.90x` faster / `-55.0%` cost here), `realworld_cross_app` (`1.38x` faster / `-47.6%` cost), output tokens (`-57.4%`), and tail latency (`p95`). On `mac-use`, `RW046` also invoked `mac-files-ctl` and `clip-ctl` (5 calls; 20/20 native/cross-app tasks if file/clipboard CLIs are counted, added to `summarize_arm` afterward).
+- \*Raw failure breakdown (no post-hoc score adjustment): `RW033` failed identically on **both** arms due to a verifier regex bug truncating Swedish NBSP grouping spaces (`StandardInputView;value:3\u00a0500` parsed as `'3'` instead of `'3500'`; fixed in `verifier.py` afterward, both agents reported `3 500` / `3500`). On PyPI, baseline hit live Client Challenges twice: on `RW025` it fell back to PyPI's public JSON endpoint and passed because the verifier checks only `out.json`, while `mac-use` `RW025` and baseline `RW046` stopped at the challenge without bypassing it. The remaining failure was `RW007` on `mac-use`, where the agent recorded SQLite's `"Initial release"` row (`2004`) instead of the `"Release"` row (`2000`).
 
 ## 10,000-workflow reliability
 

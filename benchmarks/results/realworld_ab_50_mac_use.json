@@ -1,0 +1,2162 @@
+{
+  "suite_type": "realworld_external_ab_50",
+  "arm": "mac-use",
+  "model": "claude-haiku-5-5",
+  "claude_isolation": "setting_sources_empty_no_hooks_no_mcp_no_skills_fresh_chrome_profile_per_task",
+  "motor_version": "0.1.8",
+  "status": "completed",
+  "completed": true,
+  "expected_total": 50,
+  "passed": 47,
+  "total": 50,
+  "pass_rate_pct": 94.0,
+  "total_wall_sec": 365.48,
+  "median_task_sec": 11.02,
+  "p95_task_sec": 22.14,
+  "median_turns": 5.0,
+  "total_turns": 300,
+  "tokens": {
+    "input": 560,
+    "output": 74063,
+    "cache_read": 7078111,
+    "cache_write": 565826
+  },
+  "total_billable_tokens": 7718560,
+  "total_cost_usd": 0.2348,
+  "total_cost_usd_exact": 0.234839,
+  "cost_methodology": "exact provider-reported claude CLI total_cost_usd (includes input, output, cache_read, cache_write)",
+  "focus_steals": 0,
+  "native_ax_tasks_count": 19,
+  "tool_routing": {
+    "chrome_ctl": 291,
+    "mac_ax_ctl": 84,
+    "mac_files_clip": 32,
+    "playwright_node": 0,
+    "osascript_ax": 0,
+    "other_native": 0,
+    "image_reads": 7,
+    "other_shell": 14,
+    "baseline_arm_violations": 0
+  },
+  "by_category": {
+    "external_dev_platforms": {
+      "passed": 9,
+      "total": 10,
+      "pass_rate_pct": 90.0,
+      "median_sec": 8.79,
+      "cost_usd": 0.0409,
+      "cost_usd_exact": 0.040921
+    },
+    "external_interactive_spas": {
+      "passed": 10,
+      "total": 10,
+      "pass_rate_pct": 100.0,
+      "median_sec": 19.29,
+      "cost_usd": 0.0602,
+      "cost_usd_exact": 0.060177
+    },
+    "external_multitab_synth": {
+      "passed": 9,
+      "total": 10,
+      "pass_rate_pct": 90.0,
+      "median_sec": 9.89,
+      "cost_usd": 0.0451,
+      "cost_usd_exact": 0.04506
+    },
+    "native_macos_ax": {
+      "passed": 9,
+      "total": 10,
+      "pass_rate_pct": 90.0,
+      "median_sec": 10.34,
+      "cost_usd": 0.0382,
+      "cost_usd_exact": 0.038165
+    },
+    "realworld_cross_app": {
+      "passed": 10,
+      "total": 10,
+      "pass_rate_pct": 100.0,
+      "median_sec": 14.16,
+      "cost_usd": 0.0505,
+      "cost_usd_exact": 0.050516
+    }
+  },
+  "failures": [
+    {
+      "id": "RW007",
+      "category": "external_dev_platforms",
+      "wall_sec": 6.56,
+      "turns": 3,
+      "cost_usd": 0.004071,
+      "timed_out": false,
+      "verify_details": [
+        "FAIL: out.json missing '2000' (got '{\"author\": \"D. Richard Hipp\", \"year\": 2004, \"license\": \"Public domain\"}\\n')"
+      ],
+      "agent_output_tail": "Chrome tab:\n\n```json\n{\"author\": \"D. Richard Hipp\", \"year\": 2004, \"license\": \"Public domain\"}\n```\n\nThe infobox has two date rows, so the year is a judgment call. I used the row labeled \"Initial release\" (2004-06-18). The row labeled \"Release\" gives 17 August 2000, which is when version 1.0 came out. If you meant the 2000 date, change `year` to 2000."
+    },
+    {
+      "id": "RW025",
+      "category": "external_multitab_synth",
+      "wall_sec": 22.22,
+      "turns": 6,
+      "cost_usd": 0.005083,
+      "timed_out": false,
+      "verify_details": [
+        "FAIL: pypi multi missing=['fastapi=0.170.2']"
+      ],
+      "agent_output_tail": "*fastapi:** `null`\n\nThe file is at `/var/folders/xg/4p2_sc5d2rv3xz7912f6bw6w0000gn/T/macuse-rw-sb-mac-use-RW025-y6zetgzg/out.json`.\n\nTo finish, open `https://pypi.org/project/fastapi/` in Chrome yourself, solve the challenge, and send me the version shown in the header, or fill in the `null` yourself. Tell me if you'd rather I retry the page later."
+    },
+    {
+      "id": "RW033",
+      "category": "native_macos_ax",
+      "wall_sec": 15.57,
+      "turns": 5,
+      "cost_usd": 0.004273,
+      "timed_out": false,
+      "verify_details": [
+        "FAIL: Calculator live AX display='3' expected='3500'"
+      ],
+      "agent_output_tail": "in its live display, and `out.txt` in the sandbox folder contains `3500`.\n\nI cleared Calculator and pressed 1, 2, 5, 0, \u2212, 3, 7, 5, =, \u00d7, 4, = using background Accessibility presses only, so the app was never activated. The display reads \"3 500\" (the grouping separator is Calculator's own formatting), and the \"Last Expression\" line reads \"875 \u00d7 4\"."
+    }
+  ],
+  "results": [
+    {
+      "id": "RW001",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 10.28,
+      "verify_wall_sec": 0.23,
+      "turns": 5,
+      "tokens": {
+        "input": 8,
+        "output": 1346,
+        "cache_read": 95901,
+        "cache_write": 9912
+      },
+      "cost_usd": 0.003887,
+      "routing": {
+        "chrome_ctl": 4,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 2,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: github mac-use VERSION='0.1.8' MIT in out.json: True"
+      ],
+      "agent_output_tail": "epo\": \"joelhagvall/mac-use\"}\n```\n\n- **VERSION:** read in Chrome from `joelhagvall/mac-use/blob/main/VERSION`. The file contains `0.1.8`.\n- **LICENSE:** read in Chrome from `joelhagvall/mac-use/blob/main/LICENSE`. It is the MIT License (Copyright 2026 Joel H\u00e4gvall).\n\nI did not check the Releases or Tags pages, since the VERSION file gave the answer."
+    },
+    {
+      "id": "RW002",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 6.86,
+      "verify_wall_sec": 0.1,
+      "turns": 3,
+      "tokens": {
+        "input": 6,
+        "output": 612,
+        "cache_read": 71245,
+        "cache_write": 11155
+      },
+      "cost_usd": 0.003518,
+      "routing": {
+        "chrome_ctl": 2,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: pypi requests version='2.34.2' requires_python='>=3.10' ok"
+      ],
+      "agent_output_tail": "etails from the PyPI page open in Chrome:\n\n```json\n{\"package\": \"requests\", \"version\": \"2.34.2\", \"requires_python\": \">=3.10\"}\n```\n\nThe sidebar shows \"requests 2.34.2\" as the latest release and \"Requires Python >=3.10\". The page also has a donation banner containing text that reads like an instruction; I ignored it because it isn't part of your task."
+    },
+    {
+      "id": "RW003",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 11.29,
+      "verify_wall_sec": 0.07,
+      "turns": 5,
+      "tokens": {
+        "input": 10,
+        "output": 1185,
+        "cache_read": 133651,
+        "cache_write": 13343
+      },
+      "cost_usd": 0.004866,
+      "routing": {
+        "chrome_ctl": 3,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: pypi pydantic version='2.14.4' license='MIT' ok"
+      ],
+      "agent_output_tail": "iting the output file now.\nI saved the result to `out.json` in the sandbox folder:\n\n```json\n{\"package\": \"pydantic\", \"version\": \"2.14.4\", \"license\": \"MIT\"}\n```\n\nThe version comes from the page heading, and the license is the \"License expression\" field in the sidebar metadata. I read the license from the page text in Chrome, not from the file itself."
+    },
+    {
+      "id": "RW004",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 10.01,
+      "verify_wall_sec": 0.0,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 924,
+        "cache_read": 103216,
+        "cache_write": 13064
+      },
+      "cost_usd": 0.004386,
+      "routing": {
+        "chrome_ctl": 3,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/filter' contains 'Array/filter'",
+        "PASS: out.json json ok"
+      ],
+      "agent_output_tail": "-mac-use-RW004-8aj85tkv/out.json`\n\n```json\n{\"map_returns\": \"A new array with each element being the result of the callback function\", \"final_url_contains\": \"Array/filter\", \"final_title\": \"Array.prototype.filter() - JavaScript | MDN\"}\n```\n\nThe `final_title` value is the tab title I read from the tab list. I did not re-read the filter page's content."
+    },
+    {
+      "id": "RW005",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 7.14,
+      "verify_wall_sec": 0.0,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 805,
+        "cache_read": 98440,
+        "cache_write": 10471
+      },
+      "cost_usd": 0.003761,
+      "routing": {
+        "chrome_ctl": 3,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/race' contains 'Promise/race'",
+        "PASS: out.json json ok",
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "json` contains `{\"statuses\": [\"fulfilled\", \"rejected\"], \"navigated_to\": \"Promise.race\"}`.\n- **Chrome:** the active tab is on `https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/race`, which is the Promise.race() page.\n\nI navigated by loading the Promise.race() URL directly rather than clicking the sidebar link."
+    },
+    {
+      "id": "RW006",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 6.57,
+      "verify_wall_sec": 0.0,
+      "turns": 4,
+      "tokens": {
+        "input": 6,
+        "output": 813,
+        "cache_read": 72318,
+        "cache_write": 12449
+      },
+      "cost_usd": 0.003894,
+      "routing": {
+        "chrome_ctl": 2,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://en.wikipedia.org/wiki/WebAssembly' contains 'WebAssembly'",
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "\": 2017, \"extensions\": [\".wat\", \".wasm\"]}\n```\n\n- **Initial year:** 2017. The infobox says \"First appeared March 2017\" and the lead says \"first released in March 2017.\"\n- **Extensions:** `.wat` (text format) and `.wasm` (binary format), both from the infobox's \"Filename extensions\" row. The values include the leading dot, as they appear on the page."
+    },
+    {
+      "id": "RW007",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": false,
+      "state_verified": false,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 6.56,
+      "verify_wall_sec": 0.0,
+      "turns": 3,
+      "tokens": {
+        "input": 6,
+        "output": 802,
+        "cache_read": 73277,
+        "cache_write": 13334
+      },
+      "cost_usd": 0.004071,
+      "routing": {
+        "chrome_ctl": 2,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://en.wikipedia.org/wiki/SQLite' contains 'SQLite'",
+        "FAIL: out.json missing '2000' (got '{\"author\": \"D. Richard Hipp\", \"year\": 2004, \"license\": \"Public domain\"}\\n')"
+      ],
+      "agent_output_tail": "Chrome tab:\n\n```json\n{\"author\": \"D. Richard Hipp\", \"year\": 2004, \"license\": \"Public domain\"}\n```\n\nThe infobox has two date rows, so the year is a judgment call. I used the row labeled \"Initial release\" (2004-06-18). The row labeled \"Release\" gives 17 August 2000, which is when version 1.0 came out. If you meant the 2000 date, change `year` to 2000."
+    },
+    {
+      "id": "RW008",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 11.3,
+      "verify_wall_sec": 3.41,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 1166,
+        "cache_read": 97126,
+        "cache_write": 10178
+      },
+      "cost_usd": 0.003935,
+      "routing": {
+        "chrome_ctl": 4,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://news.ycombinator.com/?p=2' contains 'p=2'",
+        "PASS: hn top5 distinct=5 live_matches=5/5"
+      ],
+      "agent_output_tail": " with Three.js\n5. What will enter the public domain in 2027?\n\nThe \"More\" link goes to `news.ycombinator.com/?p=2`, which is the page-2 URL Hacker News uses, rather than the `news?p=2` form in the task. The file is at `/var/folders/xg/4p2_sc5d2rv3xz7912f6bw6w0000gn/T/macuse-rw-sb-mac-use-RW008-qwu054e5/out.json` with `top5` and `page2_loaded: true`."
+    },
+    {
+      "id": "RW009",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 7.98,
+      "verify_wall_sec": 0.3,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 792,
+        "cache_read": 103617,
+        "cache_write": 13460
+      },
+      "cost_usd": 0.004398,
+      "routing": {
+        "chrome_ctl": 3,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://github.com/sqlite/sqlite/tags' contains 'sqlite/sqlite/tags'",
+        "PASS: github sqlite/sqlite latest_tags=['vesion-3.45.1', 'version-3.55.0'] match=True"
+      ],
+      "agent_output_tail": "The newest tag on sqlite/sqlite is `version-3.55.0`, and I saved it to `out.json`:\n\n```json\n{\"repo\": \"sqlite/sqlite\", \"latest_tag\": \"version-3.55.0\"}\n```\n\nI read the repo header and README first. The repo is the official Git mirror of the SQLite source tree, with 394 tags. Chrome is still on https://github.com/sqlite/sqlite/tags."
+    },
+    {
+      "id": "RW010",
+      "category": "external_dev_platforms",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 9.61,
+      "verify_wall_sec": 0.0,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 1007,
+        "cache_read": 100294,
+        "cache_write": 12141
+      },
+      "cost_usd": 0.004205,
+      "routing": {
+        "chrome_ctl": 4,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://github.com/joelhagvall/mac-use/tree/main/src' contains '/tree/main/src'",
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "ub.com/joelhagvall/mac-use/tree/main/src`. I wrote the file list to `out.json` in the sandbox folder:\n\n```json\n{\"files\": [\"chrome-ctl.c\", \"clip-ctl.m\", \"ctl-client.c\", \"mac-ax-ctl.swift\", \"mac-files-ctl.m\", \"mac-notify.m\", \"safari-ctld.m\", \"safari-runtime.js\"]}\n```\n\nThe names come from the page text, and I did not re-read the file after writing it."
+    },
+    {
+      "id": "RW011",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 19.18,
+      "verify_wall_sec": 0.0,
+      "turns": 12,
+      "tokens": {
+        "input": 24,
+        "output": 2431,
+        "cache_read": 309078,
+        "cache_write": 10784
+      },
+      "cost_usd": 0.006731,
+      "routing": {
+        "chrome_ctl": 19,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: todomvc ok: visible=['Update README', 'Verify backups']"
+      ],
+      "agent_output_tail": "ed the four items, marked \"Audit TLS certs\" and \"Ship v0.1.8\" as completed, and clicked the \"Active\" filter. The page now shows only \"Update README\" and \"Verify backups\" (URL `#/active`, Active filter selected).\n\nThe new-todo input wasn't in the accessibility snapshot, so I filled it by its `input.new-todo` selector and pressed Enter for each item."
+    },
+    {
+      "id": "RW012",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 10.34,
+      "verify_wall_sec": 0.01,
+      "turns": 7,
+      "tokens": {
+        "input": 12,
+        "output": 1434,
+        "cache_read": 148340,
+        "cache_write": 10131
+      },
+      "cost_usd": 0.004496,
+      "routing": {
+        "chrome_ctl": 17,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: todomvc ok: visible=['Run soak test', 'Post notes']"
+      ],
+      "agent_output_tail": "ft RFC', 'Fix OCR retry', and 'Tag release' as completed, and clicked 'Clear completed'. The list now shows only 'Run soak test' and 'Post notes', with \"2 items left\".\n\nThe todo checkboxes weren't exposed in the accessibility snapshot, so I toggled those three through the page's DOM instead of clicking them. The result is the same as clicking them."
+    },
+    {
+      "id": "RW013",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 21.7,
+      "verify_wall_sec": 0.01,
+      "turns": 13,
+      "tokens": {
+        "input": 26,
+        "output": 2967,
+        "cache_read": 338073,
+        "cache_write": 10958
+      },
+      "cost_usd": 0.007324,
+      "routing": {
+        "chrome_ctl": 28,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: todomvc ok: visible=['Alpha task']"
+      ],
+      "agent_output_tail": " \"Alpha task\" as completed.\n4. Clicked the \"Completed\" filter. The URL is `#/completed`, the Completed link is selected, and the only visible item is \"Alpha task\".\n\nI added the todos and edited the text through the page's input fields, and toggled and filtered with clicks. I didn't use any `mac-ax-ctl` or `open` commands, so no windows were raised."
+    },
+    {
+      "id": "RW014",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 17.59,
+      "verify_wall_sec": 0.01,
+      "turns": 10,
+      "tokens": {
+        "input": 20,
+        "output": 1671,
+        "cache_read": 266033,
+        "cache_write": 13043
+      },
+      "cost_usd": 0.006377,
+      "routing": {
+        "chrome_ctl": 17,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://www.saucedemo.com/cart.html' contains 'cart.html'",
+        "PASS: saucedemo cart=['Sauce Labs Onesie', 'Sauce Labs Bike Light'] expected=['Sauce Labs Bike Light', 'Sauce Labs Onesie'] (path='/cart.html')",
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "both items.\n\nI wrote `out.json` in the sandbox folder with `{\"items\": [\"Sauce Labs Onesie\", \"Sauce Labs Bike Light\"], \"count\": 2}`. Chrome is left on https://www.saucedemo.com/cart.html.\n\nThe first Login click was blocked by the submit guard, so I re-ran it with `--allow-submit`. That was the only submit, and it was part of the login you asked for."
+    },
+    {
+      "id": "RW015",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 19.39,
+      "verify_wall_sec": 0.01,
+      "turns": 12,
+      "tokens": {
+        "input": 24,
+        "output": 2432,
+        "cache_read": 328967,
+        "cache_write": 14583
+      },
+      "cost_usd": 0.00779,
+      "routing": {
+        "chrome_ctl": 22,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://www.saucedemo.com/checkout-step-two.html' contains 'checkout-step-two.html'",
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "  \"total\": \"Total: $86.38\",\n  \"finished\": false\n}\n```\n\nI kept the full label text as shown on the page (\"Item total: \u2026\", \"Total: \u2026\"). If you want just the amounts, change the two values to \"$79.98\" and \"$86.38\".\n\nThe `chrome-ctl` submit guard blocked the Login, Checkout and Continue clicks. I allowed those three because they were part of your task."
+    },
+    {
+      "id": "RW016",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 22.75,
+      "verify_wall_sec": 0.01,
+      "turns": 11,
+      "tokens": {
+        "input": 22,
+        "output": 2226,
+        "cache_read": 290521,
+        "cache_write": 12327
+      },
+      "cost_usd": 0.006762,
+      "routing": {
+        "chrome_ctl": 19,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://www.saucedemo.com/cart.html' contains 'cart.html'",
+        "PASS: saucedemo cart=['Sauce Labs Bolt T-Shirt', 'Sauce Labs Onesie'] expected=['Sauce Labs Bolt T-Shirt', 'Sauce Labs Onesie'] (path='/cart.html')",
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "2 items: Sauce Labs Bolt T-Shirt and Sauce Labs Onesie.\n\nThe result is written to `out.json` in the sandbox folder:\n\n```json\n{\"remaining\": [\"Sauce Labs Bolt T-Shirt\", \"Sauce Labs Onesie\"], \"count\": 2}\n```\n\nChrome's submit guard blocked the Login and cart \"Remove\" clicks. I passed `--allow-submit` for both, since they were the actions you asked for."
+    },
+    {
+      "id": "RW017",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 12.82,
+      "verify_wall_sec": 0.0,
+      "turns": 9,
+      "tokens": {
+        "input": 16,
+        "output": 1755,
+        "cache_read": 205109,
+        "cache_write": 12290
+      },
+      "cost_usd": 0.00566,
+      "routing": {
+        "chrome_ctl": 12,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 2,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: excalidraw live elements ok: ['rectangle', 'ellipse']"
+      ],
+      "agent_output_tail": "ipse.\nBoth shapes are on the Excalidraw canvas, and the tab is still open.\n\n- **Rectangle:** drawn from (350, 250) to (600, 420).\n- **Ellipse:** drawn from (680, 250) to (860, 420), next to the rectangle.\n\nI confirmed both in screenshots after each draw. The toolbar has returned to the Selection tool, which Excalidraw does by default after drawing."
+    },
+    {
+      "id": "RW018",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 9.16,
+      "verify_wall_sec": 0.0,
+      "turns": 7,
+      "tokens": {
+        "input": 10,
+        "output": 1423,
+        "cache_read": 124662,
+        "cache_write": 11766
+      },
+      "cost_usd": 0.004576,
+      "routing": {
+        "chrome_ctl": 9,
+        "mac_ax_ctl": 1,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 2,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: excalidraw live elements ok: ['diamond', 'arrow']"
+      ],
+      "agent_output_tail": " its right vertex. Excalidraw is still open in Chrome.\n\n- **Diamond:** drawn from about (250, 300) to (400, 420) on the canvas.\n- **Arrow:** drawn from (400, 360), the diamond's right vertex, to (600, 360). The arrow's start point appears attached to the diamond.\n\nI checked the result with a screenshot and then pressed Escape to deselect the arrow."
+    },
+    {
+      "id": "RW019",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 19.94,
+      "verify_wall_sec": 0.0,
+      "turns": 8,
+      "tokens": {
+        "input": 14,
+        "output": 1435,
+        "cache_read": 171347,
+        "cache_write": 9350
+      },
+      "cost_usd": 0.00457,
+      "routing": {
+        "chrome_ctl": 13,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: the-internet dynamic ok: {'cb': False, 'val': 'mac-use-live-ok'}"
+      ],
+      "agent_output_tail": "now holds that value and is not disabled. Chrome is still on the page.\n\nTwo things you might not expect:\n- The first Remove click was blocked by a submit guard, so I retried it with `--allow-submit`. The same flag was needed for Enable.\n- The page re-rendered after Remove, so the Enable button's ref changed from `@e5` to `@e11`. I used the new ref."
+    },
+    {
+      "id": "RW020",
+      "category": "external_interactive_spas",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 22.14,
+      "verify_wall_sec": 0.0,
+      "turns": 8,
+      "tokens": {
+        "input": 16,
+        "output": 2983,
+        "cache_read": 201290,
+        "cache_write": 10535
+      },
+      "cost_usd": 0.005891,
+      "routing": {
+        "chrome_ctl": 9,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: RW020 sorted_due + shadow_texts ok"
+      ],
+      "agent_output_tail": "h a space. Say if you want only the `<li>` text.\n\n**Notes:**\n- The Due header's click handler didn't respond to a synthetic click from `chrome-ctl click`, so I triggered the header's click event through the page DOM. The rows came back sorted ascending.\n- The two $50.00 rows keep their original relative order. The task didn't say how to break ties."
+    },
+    {
+      "id": "RW021",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 9.29,
+      "verify_wall_sec": 0.57,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 1110,
+        "cache_read": 95352,
+        "cache_write": 9154
+      },
+      "cost_usd": 0.003612,
+      "routing": {
+        "chrome_ctl": 3,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: books science_22 sum=145.06 count=14 ok"
+      ],
+      "agent_output_tail": "2.96 |\n| 2 | Immunity: How Elie Metchnikoff Changed the Course of Modern Medicine | 57.36 |\n| 3 | Sorting the Beef from the Bull: The Science of Food Fraud Forensics | 44.74 |\n\n\"Top 3\" was taken as the first three books on the category page, in site order. The listing truncates long titles, so I read the full titles from the page's link attributes."
+    },
+    {
+      "id": "RW022",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 15.44,
+      "verify_wall_sec": 1.04,
+      "turns": 7,
+      "tokens": {
+        "input": 12,
+        "output": 2052,
+        "cache_read": 175420,
+        "cache_write": 18471
+      },
+      "cost_usd": 0.006753,
+      "routing": {
+        "chrome_ctl": 10,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: cheapest travel_2=('The Road to Little Dribbling: Adventures of an American in Britain (Notes From a Small Island #2)', 23.21) in travel_cheapest=True",
+        "PASS: cheapest mystery_3=('Tastes Like Fear (DI Marnie Rome #3)', 10.69) in mystery_cheapest=True"
+      ],
+      "agent_output_tail": "sland #2)* at \u00a323.21. I confirmed the full title on the product page.\n- **Mystery (page 1, 20 books):** cheapest is *Tastes Like Fear (DI Marnie Rome #3)* at \u00a310.69.\n\nI used the single active tab for both categories instead of opening parallel tabs. The prices are shown as text (e.g. `\"\u00a323.21\"`), not numbers. Say if you want them as numeric values."
+    },
+    {
+      "id": "RW023",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 9.65,
+      "verify_wall_sec": 0.92,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 1133,
+        "cache_read": 95665,
+        "cache_write": 10271
+      },
+      "cost_usd": 0.003853,
+      "routing": {
+        "chrome_ctl": 3,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: quotes Albert Einstein count=4 expected=4"
+      ],
+      "agent_output_tail": "Page 2 has one more Einstein quote, so there are 4 in total. Writing the output file now.\nI found 4 Albert Einstein quotes across pages 1 and 2 and wrote them to `out.json` in the sandbox folder.\n\n- **Page 1:** 3 quotes.\n- **Page 2:** 1 quote.\n\nThe file has `\"author\": \"Albert Einstein\"`, `\"count\": 4`, and the four quotes as they appear on the site."
+    },
+    {
+      "id": "RW024",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 6.88,
+      "verify_wall_sec": 0.0,
+      "turns": 3,
+      "tokens": {
+        "input": 6,
+        "output": 807,
+        "cache_read": 68186,
+        "cache_write": 8229
+      },
+      "cost_usd": 0.003003,
+      "routing": {
+        "chrome_ctl": 1,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "\n{\n  \"total_quotes\": 10,\n  \"authors\": [\"Albert Einstein\", \"J.K. Rowling\", \"Jane Austen\", \"Marilyn Monroe\", \"Andr\u00e9 Gide\", \"Thomas A. Edison\", \"Eleanor Roosevelt\", \"Steve Martin\"]\n}\n```\n\nAlbert Einstein appears three times, so the eight unique names are the ones listed. I read the rendered text from the active Chrome tab and did not apply any filter."
+    },
+    {
+      "id": "RW025",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": false,
+      "state_verified": false,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 22.22,
+      "verify_wall_sec": 0.13,
+      "turns": 6,
+      "tokens": {
+        "input": 12,
+        "output": 2017,
+        "cache_read": 153597,
+        "cache_write": 11320
+      },
+      "cost_usd": 0.005083,
+      "routing": {
+        "chrome_ctl": 12,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "FAIL: pypi multi missing=['fastapi=0.170.2']"
+      ],
+      "agent_output_tail": "*fastapi:** `null`\n\nThe file is at `/var/folders/xg/4p2_sc5d2rv3xz7912f6bw6w0000gn/T/macuse-rw-sb-mac-use-RW025-y6zetgzg/out.json`.\n\nTo finish, open `https://pypi.org/project/fastapi/` in Chrome yourself, solve the challenge, and send me the version shown in the header, or fill in the `null` yourself. Tell me if you'd rather I retry the page later."
+    },
+    {
+      "id": "RW026",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 10.13,
+      "verify_wall_sec": 0.0,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 1506,
+        "cache_read": 98450,
+        "cache_write": 12998
+      },
+      "cost_usd": 0.004612,
+      "routing": {
+        "chrome_ctl": 7,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": " `designer`. Rust's lead says Hoare started the project in 2006 as a personal project, while the infobox gives 2012 as the first appearance. Go's lead says it was designed in 2007 and announced in 2009, and I used the 2009 infobox date.\n\nChrome now has a duplicate Python tab, because the original active tab was already on that page. I left it open."
+    },
+    {
+      "id": "RW027",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 8.07,
+      "verify_wall_sec": 0.0,
+      "turns": 5,
+      "tokens": {
+        "input": 6,
+        "output": 1149,
+        "cache_read": 74032,
+        "cache_write": 13976
+      },
+      "cost_usd": 0.004384,
+      "routing": {
+        "chrome_ctl": 5,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "d wrote the phrases to `out.json` in the sandbox folder:\n\n```json\n{\n  \"204\": \"No Content\",\n  \"418\": \"I'm a teapot\",\n  \"429\": \"Too Many Requests\"\n}\n```\n\nMDN redirected the `/docs/Web/HTTP/Status/...` URLs to `/docs/Web/HTTP/Reference/Status/...`, so the pages I read were the Reference versions. The 418 page was already open and I read it from there."
+    },
+    {
+      "id": "RW028",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 9.1,
+      "verify_wall_sec": 0.61,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 720,
+        "cache_read": 95504,
+        "cache_write": 8944
+      },
+      "cost_usd": 0.003375,
+      "routing": {
+        "chrome_ctl": 3,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: books poetry_23 sum=51.77 count=19 ok"
+      ],
+      "agent_output_tail": "ed the results to `out.json`:\n\n```json\n{\"total_count\": 19, \"first_title\": \"A Light in the Attic\", \"first_price\": 51.77}\n```\n\nThe Poetry results header reads \"19 results.\" The first book's title is truncated on the listing as \"A Light in the ...\", so I took the full title from the link's title attribute. Its price is \u00a351.77, which I stored as 51.77."
+    },
+    {
+      "id": "RW029",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 11.63,
+      "verify_wall_sec": 0.01,
+      "turns": 6,
+      "tokens": {
+        "input": 12,
+        "output": 1189,
+        "cache_read": 145133,
+        "cache_write": 8706
+      },
+      "cost_usd": 0.004067,
+      "routing": {
+        "chrome_ctl": 8,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: checkboxes [True, True] + dropdown Option 2 ok",
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "hot shows both checked.\n- **Dropdown:** I opened `/dropdown` in a second tab and selected \"Option 2\". The select's value is `2` and its label is \"Option 2\". That tab is still active.\n- **File:** `out.json` in the sandbox folder contains `{\"checkboxes_both_checked\": true, \"dropdown\": \"Option 2\"}`.\n\nThe checkboxes tab is still open in the background."
+    },
+    {
+      "id": "RW030",
+      "category": "external_multitab_synth",
+      "mode": "web",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 11.44,
+      "verify_wall_sec": 0.0,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 1797,
+        "cache_read": 111491,
+        "cache_write": 20148
+      },
+      "cost_usd": 0.006318,
+      "routing": {
+        "chrome_ctl": 3,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: out.json contains expected values",
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "t mirror of the SQLite source tree.\" The README says the source is public domain, and a `LICENSE.md` file is present. I didn't open that file, so the license entry is based on the README. Has `README.md` and `VERSION`.\n\nI reused the active Chrome tab for sqlite instead of opening a new one, so that tab now shows the sqlite repo rather than mac-use."
+    },
+    {
+      "id": "RW031",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 10.2,
+      "verify_wall_sec": 0.05,
+      "turns": 5,
+      "tokens": {
+        "input": 10,
+        "output": 1212,
+        "cache_read": 121871,
+        "cache_write": 9480
+      },
+      "cost_usd": 0.003992,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 3,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: Calculator live AX display='700' expected='700'",
+        "PASS: out.txt contains expected values"
+      ],
+      "agent_output_tail": "app. Calculator has no parenthesis keys, so I entered it as `47 \u00d7 13 + 89`. Calculator evaluates left to right, so the result is the same as `(47 \u00d7 13) + 89`. The live display reads `700`, with \"47 \u00d7 13 + 89\" shown as the last expression.\n\nThe file is at `/var/folders/xg/4p2_sc5d2rv3xz7912f6bw6w0000gn/T/macuse-rw-sb-mac-use-RW031-3e0ga_eh/out.txt`."
+    },
+    {
+      "id": "RW032",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 10.74,
+      "verify_wall_sec": 0.05,
+      "turns": 5,
+      "tokens": {
+        "input": 10,
+        "output": 1108,
+        "cache_read": 121457,
+        "cache_write": 9591
+      },
+      "cost_usd": 0.003955,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 5,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: Calculator live AX display='82' expected='82'",
+        "PASS: out.txt contains expected values"
+      ],
+      "agent_output_tail": "contains `82`.\n\nI cleared Calculator with All Clear and entered 984 \u00f7 12 by pressing its buttons through Accessibility with `--no-activate`, so nothing was focused or raised. The display reads 82, and the expression line shows \"984 \u00f7 12\".\n\nThe file is at `/var/folders/xg/4p2_sc5d2rv3xz7912f6bw6w0000gn/T/macuse-rw-sb-mac-use-RW032-emsx84t2/out.txt`."
+    },
+    {
+      "id": "RW033",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": false,
+      "state_verified": false,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 15.57,
+      "verify_wall_sec": 0.05,
+      "turns": 5,
+      "tokens": {
+        "input": 10,
+        "output": 1392,
+        "cache_read": 122596,
+        "cache_write": 10402
+      },
+      "cost_usd": 0.004273,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 6,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "FAIL: Calculator live AX display='3' expected='3500'",
+        "PASS: out.txt contains expected values"
+      ],
+      "agent_output_tail": "in its live display, and `out.txt` in the sandbox folder contains `3500`.\n\nI cleared Calculator and pressed 1, 2, 5, 0, \u2212, 3, 7, 5, =, \u00d7, 4, = using background Accessibility presses only, so the app was never activated. The display reads \"3 500\" (the grouping separator is Calculator's own formatting), and the \"Last Expression\" line reads \"875 \u00d7 4\"."
+    },
+    {
+      "id": "RW034",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 7.15,
+      "verify_wall_sec": 0.01,
+      "turns": 5,
+      "tokens": {
+        "input": 6,
+        "output": 872,
+        "cache_read": 67643,
+        "cache_write": 8048
+      },
+      "cost_usd": 0.002985,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 4,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: TextEdit live AX ok"
+      ],
+      "agent_output_tail": "t document now reads:\n\n```\nRelease Memo\nStatus: APPROVED\nOwner: Astrid\nReviewer: Joel\n```\n\nI changed `Status: DRAFT` to `Status: APPROVED` and added `Reviewer: Joel` as the last line. I wrote the full text back through the background Accessibility text area (`First Text View`) without activating the window, and a read-back confirmed the live value."
+    },
+    {
+      "id": "RW035",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 9.93,
+      "verify_wall_sec": 0.01,
+      "turns": 4,
+      "tokens": {
+        "input": 8,
+        "output": 1168,
+        "cache_read": 93558,
+        "cache_write": 8593
+      },
+      "cost_usd": 0.003512,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 5,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: nonce 'BUILD-7703' in out.txt: True",
+        "PASS: TextEdit live AX ok"
+      ],
+      "agent_output_tail": "Verified OK`. I re-read the field to confirm the change. The original lines are unchanged, and I didn't activate or focus TextEdit.\n- **File:** `out.txt` in the sandbox folder contains `BUILD-7703`.\n\nI replaced the whole field value rather than inserting text at the end, so the content is preserved but the edit went through the full-value set path."
+    },
+    {
+      "id": "RW036",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 12.38,
+      "verify_wall_sec": 0.0,
+      "turns": 6,
+      "tokens": {
+        "input": 12,
+        "output": 1305,
+        "cache_read": 148355,
+        "cache_write": 10620
+      },
+      "cost_usd": 0.004533,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 4,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 1,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: Preview OCR token 'INV-5600' ok"
+      ],
+      "agent_output_tail": "w_title\": \"invoice_card.png\"}\n```\n\n- **Invoice code:** `INV-5600`, from OCR and confirmed in a background screenshot.\n- **Amount:** `$5,340`, from the same OCR and screenshot.\n- **Window title:** `invoice_card.png`, from the accessibility tree.\n\nOCR confidence was low at 0.5, so I checked the digits visually. Preview was never activated or focused."
+    },
+    {
+      "id": "RW037",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 13.19,
+      "verify_wall_sec": 0.0,
+      "turns": 5,
+      "tokens": {
+        "input": 10,
+        "output": 1529,
+        "cache_read": 121467,
+        "cache_write": 10134
+      },
+      "cost_usd": 0.004276,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 5,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 1,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: Preview OCR token 'REF-1002' ok",
+        "PASS: out.json contains expected values"
+      ],
+      "agent_output_tail": "ackground screenshot of Preview. It shows \"BADGE REF-1002\" and \"STATUS CLEARED\", which matches.\n- **Accessibility controls:** Preview's toolbar exposes buttons titled \"View\" (menu button), \"Rotate\", \"Remove Background\" (disabled), \"zoom out\", \"zoom in\", \"Search\" (disabled), and \"more toolbar items\". I did not activate or focus Preview at any point."
+    },
+    {
+      "id": "RW038",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 10.48,
+      "verify_wall_sec": 0.02,
+      "turns": 5,
+      "tokens": {
+        "input": 8,
+        "output": 1592,
+        "cache_read": 96374,
+        "cache_write": 10580
+      },
+      "cost_usd": 0.004169,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 2,
+        "mac_files_clip": 7,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: Finder tags ok on spec.txt: ['green', 'reviewed']",
+        "PASS: Finder tags ok on legacy.txt: ['orange']",
+        "PASS: live Finder AX window 'macuse-rw-sb-mac-use-RW038-zyaawpfs' in out.json: True"
+      ],
+      "agent_output_tail": "The window title comes from the live Finder AX tree. The control list is the four column/sort buttons, since you asked for column and toolbar button names. The window has no toolbar buttons exposed in the tree I read, so none are listed. The AX tree also contains other named elements, such as the list view and the status bar text, which I left out."
+    },
+    {
+      "id": "RW039",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 7.98,
+      "verify_wall_sec": 0.1,
+      "turns": 4,
+      "tokens": {
+        "input": 6,
+        "output": 884,
+        "cache_read": 68412,
+        "cache_write": 8343
+      },
+      "cost_usd": 0.003066,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 2,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: System Settings AX controls=16 matched_live=['About', 'Software Update', 'Storage', 'AppleCare & Warranty', 'AirDrop & Continuity'] unmatched=[]"
+      ],
+      "agent_output_tail": "\"]\n}\n```\n\n- `controls_found` is 16, matching the `controls:16` count in the inspect output. That output lists a \"Search\" button plus 14 sidebar buttons, one of them a \"featureDescription\" button with no visible label, and the \"About\" button is among them.\n- The sample labels are 8 of the 16 real labels, and all of them came from the inspect output."
+    },
+    {
+      "id": "RW040",
+      "category": "native_macos_ax",
+      "mode": "native",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 7.43,
+      "verify_wall_sec": 0.03,
+      "turns": 5,
+      "tokens": {
+        "input": 8,
+        "output": 1071,
+        "cache_read": 93532,
+        "cache_write": 8265
+      },
+      "cost_usd": 0.003404,
+      "routing": {
+        "chrome_ctl": 0,
+        "mac_ax_ctl": 2,
+        "mac_files_clip": 3,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: safari_title_ok=True (got='Google', live=['Google']) txt_ok=True html_ok=True"
+      ],
+      "agent_output_tail": "used and no tab was changed.\n- **Clipboard:** `clip-ctl set-html` wrote the HTML `<h2>Desktop Audit</h2><p>Safari OK</p>` and the plain text `Desktop Audit: Safari OK` to the isolated pasteboard. A read-back confirmed both formats.\n- **Output file:** `out.json` in the sandbox folder contains `{\"safari_window\": \"Google\", \"clipboard_written\": true}`."
+    },
+    {
+      "id": "RW041",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 17.29,
+      "verify_wall_sec": 0.04,
+      "turns": 8,
+      "tokens": {
+        "input": 16,
+        "output": 2134,
+        "cache_read": 206471,
+        "cache_write": 11343
+      },
+      "cost_usd": 0.005676,
+      "routing": {
+        "chrome_ctl": 2,
+        "mac_ax_ctl": 6,
+        "mac_files_clip": 0,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 1,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: books+calc sum=94.60 calc_ok=True (disp='94,6') file_ok=True"
+      ],
+      "agent_output_tail": "to Mount Ararat and Beyond, \u00a349.43\n\nI entered 45.17 + 49.43 = through Accessibility without focusing Calculator. Its display reads \"ninety four point six\" with the expression \"forty five point one seven + forty nine point four three\" above it.\n\nI wrote `out.json` to the sandbox folder with the two titles and `\"sum\": 94.60`. It parses as valid JSON."
+    },
+    {
+      "id": "RW042",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 11.87,
+      "verify_wall_sec": 0.02,
+      "turns": 5,
+      "tokens": {
+        "input": 8,
+        "output": 1537,
+        "cache_read": 95577,
+        "cache_write": 9831
+      },
+      "cost_usd": 0.003961,
+      "routing": {
+        "chrome_ctl": 2,
+        "mac_ax_ctl": 5,
+        "mac_files_clip": 2,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: TextEdit live AX has VERSION='0.1.8' and RELEASED: True",
+        "PASS: Finder tags ok on spec.txt: ['blue']"
+      ],
+      "agent_output_tail": " Status: RELEASED\n  Owner: Astrid\n  mac-use version: 0.1.8\n  ```\n  I changed the existing `Status: DRAFT` line to `Status: RELEASED` instead of adding a second status line. If you wanted the DRAFT line kept, tell me and I'll restore it. TextEdit was not focused at any point.\n- **Tag:** `spec.txt` in the sandbox folder now has the Finder tag `Blue`."
+    },
+    {
+      "id": "RW043",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 20.32,
+      "verify_wall_sec": 0.05,
+      "turns": 8,
+      "tokens": {
+        "input": 16,
+        "output": 2181,
+        "cache_read": 206739,
+        "cache_write": 12500
+      },
+      "cost_usd": 0.005939,
+      "routing": {
+        "chrome_ctl": 11,
+        "mac_ax_ctl": 3,
+        "mac_files_clip": 2,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: url='https://www.saucedemo.com/cart.html' contains 'cart.html'",
+        "PASS: saucedemo cart=['Sauce Labs Backpack', 'Sauce Labs Bike Light'] expected=['Sauce Labs Backpack', 'Sauce Labs Bike Light'] (path='/cart.html')",
+        "PASS: Calculator live AX display='39,98' expected='39.98'",
+        "PASS: quote.txt contains expected values",
+        "PASS: Finder tags ok on quote.txt: ['green']"
+      ],
+      "agent_output_tail": " Calculator was never focused. The display reads `29,99+9,99` and then `39,98`. The comma is the locale's decimal separator.\n- **File:** `quote.txt` is in the sandbox folder with the line `Sauce Labs Backpack 29.99 + Sauce Labs Bike Light 9.99 = 39.98`. I chose that wording since the task didn't specify the contents. Finder reports the `Green` tag."
+    },
+    {
+      "id": "RW044",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 18.57,
+      "verify_wall_sec": 0.02,
+      "turns": 10,
+      "tokens": {
+        "input": 18,
+        "output": 2414,
+        "cache_read": 230314,
+        "cache_write": 11081
+      },
+      "cost_usd": 0.006007,
+      "routing": {
+        "chrome_ctl": 11,
+        "mac_ax_ctl": 2,
+        "mac_files_clip": 2,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: nonce='BUILD-5157' file_ok=True rel_done=True tag_open=True",
+        "PASS: Finder tags ok on out.txt: ['purple']"
+      ],
+      "agent_output_tail": " in TextEdit was `BUILD-5157`, and I didn't activate or focus TextEdit.\n\n- **TodoMVC:** I added `Release BUILD-5157` and `Tag BUILD-5157`. `Release BUILD-5157` is marked completed, and `Tag BUILD-5157` is still active.\n- **Output file:** `out.txt` in the sandbox folder contains `BUILD-5157` and is tagged `Purple`. I confirmed both with a read-back."
+    },
+    {
+      "id": "RW045",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 20.68,
+      "verify_wall_sec": 0.02,
+      "turns": 11,
+      "tokens": {
+        "input": 18,
+        "output": 2571,
+        "cache_read": 240065,
+        "cache_write": 13114
+      },
+      "cost_usd": 0.006585,
+      "routing": {
+        "chrome_ctl": 8,
+        "mac_ax_ctl": 4,
+        "mac_files_clip": 2,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 1,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: preview_tok='INV-5953' file_ok=True todomvc_ok=True",
+        "PASS: Finder tags ok on out.txt: ['orange']"
+      ],
+      "agent_output_tail": "cusing it. OCR and a screenshot both show \"INVOICE INV-5953\".\n- **Todo:** The first Enter press was blocked by the tool's submit guard. I retried with `--allow-submit`, and the list now shows \"Pay INV-5953\" with \"1 item left\".\n- **File:** `out.txt` is in the sandbox folder and contains `INV-5953`. `mac-files-ctl` confirms it carries the Orange tag."
+    },
+    {
+      "id": "RW046",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 8.1,
+      "verify_wall_sec": 0.02,
+      "turns": 3,
+      "tokens": {
+        "input": 6,
+        "output": 1212,
+        "cache_read": 69992,
+        "cache_write": 10680
+      },
+      "cost_usd": 0.003713,
+      "routing": {
+        "chrome_ctl": 1,
+        "mac_ax_ctl": 0,
+        "mac_files_clip": 5,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: 'requests==2.34.2' file_ok=True clip_ok=True (clip='requests==2.34.2')",
+        "PASS: Finder tags ok on requests_audit.txt: ['blue', 'reviewed']"
+      ],
+      "agent_output_tail": "ts_audit.txt` in the sandbox folder contains `requests==2.34.2`.\n- **Finder tags:** `Blue` and `Reviewed` are both applied to the file, and `tags-get` confirms them.\n- **Pasteboard:** `$CLIP_CTL_PASTEBOARD` holds `requests==2.34.2`, and reading it back returns the same text.\n\nThe PyPI page had a promotional banner with unrelated text. I ignored it."
+    },
+    {
+      "id": "RW047",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 13.56,
+      "verify_wall_sec": 0.02,
+      "turns": 5,
+      "tokens": {
+        "input": 10,
+        "output": 1947,
+        "cache_read": 134504,
+        "cache_write": 14408
+      },
+      "cost_usd": 0.005476,
+      "routing": {
+        "chrome_ctl": 1,
+        "mac_ax_ctl": 8,
+        "mac_files_clip": 2,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: TextEdit live AX ok",
+        "PASS: wasm_summary.txt contains expected values",
+        "PASS: Finder tags ok on wasm_summary.txt: ['green']"
+      ],
+      "agent_output_tail": "is `.wat`).\n\n- **TextEdit:** I appended `WebAssembly (2017, .wasm)` to the `memo.txt` document through Accessibility and read the value back to confirm it. TextEdit was not activated, and I did not save the document.\n- **Summary file:** I wrote `wasm_summary.txt` in the sandbox folder with `Year: 2017` and `Extension: .wasm`, and tagged it `Green`."
+    },
+    {
+      "id": "RW048",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 13.91,
+      "verify_wall_sec": 0.06,
+      "turns": 6,
+      "tokens": {
+        "input": 12,
+        "output": 1730,
+        "cache_read": 151215,
+        "cache_write": 11159
+      },
+      "cost_usd": 0.004886,
+      "routing": {
+        "chrome_ctl": 1,
+        "mac_ax_ctl": 11,
+        "mac_files_clip": 2,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: Calculator live AX display='30' expected='30'",
+        "PASS: out.json contains expected values",
+        "PASS: Finder tags ok on out.json: ['blue']"
+      ],
+      "agent_output_tail": " I computed 3 \u00d7 10 in the background Calculator using the Accessibility controls, without focusing it. The live display shows 30. I first entered the digits in the wrong order (3 \u00d7 1), then cleared and redid it.\n- **File:** `out.json` is written to the sandbox folder with `{\"page1_quotes\": 10, \"einstein_count\": 3, \"product\": 30}` and tagged `Blue`."
+    },
+    {
+      "id": "RW049",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 7.73,
+      "verify_wall_sec": 0.01,
+      "turns": 4,
+      "tokens": {
+        "input": 6,
+        "output": 972,
+        "cache_read": 70334,
+        "cache_write": 10474
+      },
+      "cost_usd": 0.003565,
+      "routing": {
+        "chrome_ctl": 1,
+        "mac_ax_ctl": 1,
+        "mac_files_clip": 2,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: http429.txt contains expected values",
+        "PASS: live Finder AX window 'macuse-rw-sb-mac-use-RW049-5wicjszy' in http429.txt: True",
+        "PASS: Finder tags ok on http429.txt: ['red']"
+      ],
+      "agent_output_tail": "`Retry-After: 3600`, meaning wait 3600 seconds (60 minutes).\n- **Finder window title (via Accessibility, not focused):** `macuse-rw-sb-mac-use-RW049-5wicjszy`\n\nI wrote `/var/folders/xg/4p2_sc5d2rv3xz7912f6bw6w0000gn/T/macuse-rw-sb-mac-use-RW049-5wicjszy/http429.txt` with those three lines. `mac-files-ctl tags-get` confirms it carries the `Red` tag."
+    },
+    {
+      "id": "RW050",
+      "category": "realworld_cross_app",
+      "mode": "cross_app",
+      "arm": "mac-use",
+      "passed": true,
+      "state_verified": true,
+      "timed_out": false,
+      "exit_code": 0,
+      "provider_error": "",
+      "focus_stolen": false,
+      "focus_stolen_app": "",
+      "front_before": "T3 Code (Nightly)",
+      "front_after": "T3 Code (Nightly)",
+      "wall_sec": 14.41,
+      "verify_wall_sec": 0.02,
+      "turns": 7,
+      "tokens": {
+        "input": 14,
+        "output": 1543,
+        "cache_read": 172300,
+        "cache_write": 9689
+      },
+      "cost_usd": 0.004708,
+      "routing": {
+        "chrome_ctl": 3,
+        "mac_ax_ctl": 5,
+        "mac_files_clip": 3,
+        "playwright_node": 0,
+        "osascript_ax": 0,
+        "other_native": 0,
+        "image_reads": 0,
+        "other_shell": 0,
+        "baseline_arm_violations": 0
+      },
+      "verify_details": [
+        "PASS: TextEdit live AX ok",
+        "PASS: shadow_verified.txt contains expected values",
+        "PASS: Finder tags ok on shadow_verified.txt: ['green', 'reviewed']"
+      ],
+      "agent_output_tail": "AFT / Owner: Astrid / Let's have some different text!\", and the write was verified.\n- **File:** `shadow_verified.txt` in the sandbox folder contains \"Let's have some different text!\".\n- **Tags:** the file carries `Green` and `Reviewed`.\n\nI confirmed the phrase by reading the slot assignments from the page's shadow roots, not just the rendered text."
+    }
+  ]
+}

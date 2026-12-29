@@ -1,8 +1,8 @@
 class MacUse < Formula
   desc "Native browser and desktop automation CLIs for AI agents on macOS"
   homepage "https://github.com/joelhagvall/mac-use"
-  url "https://github.com/joelhagvall/mac-use/releases/download/v0.1.6/mac-use-v0.1.6.tar.gz"
-  sha256 "ecabf8e434dab2db4175656502131b7e9068a26ddc09c3998590a847a8a99882"
+  url "https://github.com/joelhagvall/mac-use/releases/download/v0.1.7/mac-use-v0.1.7.tar.gz"
+  sha256 "a32a8528472a3e05ab64a60ff2aba604fed8067d4e58b31e6b925e1fee8b23d1"
   license "MIT"
   head "https://github.com/joelhagvall/mac-use.git", branch: "main"
 

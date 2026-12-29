@@ -21,7 +21,7 @@ jobs:
     name: Publish GitHub Release and verify Homebrew formula
     needs: check
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

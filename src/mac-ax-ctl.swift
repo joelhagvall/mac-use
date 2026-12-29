@@ -611,9 +611,9 @@ func usage() -> String {
       mac-ax-ctl doctor
       mac-ax-ctl apps
       mac-ax-ctl launch <AppName|BundleId|Path.app> [--activate] [--hide]
-      mac-ax-ctl inspect <AppName|pid:N> [--all-panes] [--limit 80] [--max-nodes 4000] [--window <substr>] [--all-roles] [--all-rows] [--enable-ax] [--compact] [--diff] [--state-ttl 60]
+      mac-ax-ctl inspect <AppName|pid:N> [--all-panes] [--limit 80] [--max-nodes 4000] [--window <substr>] [--query <regex>] [--all-roles] [--all-rows] [--enable-ax] [--compact] [--diff] [--state-ttl 60]
       mac-ax-ctl click <AppName|pid:N> [<regex>] [--id <axId>] [--role <role>] [--all-panes] [--window <substr>] [--strict] [--visible] [--no-activate] [--inspect [--compact] [--diff]] [--state-id <id>]
-      mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--inspect [--compact] [--diff]]
+      mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--compact] [--inspect [--compact] [--diff]]
       mac-ax-ctl click-xy <x> <y> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--double] [--right] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl move-xy <x> <y> [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
       mac-ax-ctl drag-xy <x1> <y1> <x2> <y2> [--app <AppName|pid:N> [--window <substr>] [--allow-submit] [--no-activate]] [--steps 12] [--modifiers <cmd,shift,alt,ctrl>] [--timeout <sec>] [--state-id <id>] [--dry-run]
@@ -1480,6 +1480,7 @@ struct InspectDiffKey: Hashable {
     let allRows: Bool
     let limit: Int
     let maxNodes: Int
+    let query: String
 }
 
 final class InspectDiffCache: @unchecked Sendable {
@@ -1700,6 +1701,7 @@ struct InspectOptions {
     var limit = 80
     var maxNodes = 4000
     var stateTtlSec = 60.0
+    var query: String? = nil
 }
 
 // Shared by `inspect` and `click --inspect`. With settleMs > 0 it rescans until two consecutive scans agree.
@@ -1716,6 +1718,9 @@ func observeWindow(
     let axApp = AXUIElementCreateApplication(resolved.pid)
     AXUIElementSetMessagingTimeout(axApp, 1.0)
     let explicitAxEnabled = options.enableAx ? maybeEnableEnhancedAX(axApp, resolved: resolved, force: true) : false
+    let queryMatcher: ((ControlInfo) -> Bool)? = try options.query.map {
+        try makeMatcher(pattern: $0, idFilter: nil, roleFilter: nil)
+    }
     var attemptedHydrationInCall = false
 
     func scanOnce() throws -> (epoch: UInt64?, window: AXUIElement, title: String, result: ScanResult) {
@@ -1742,14 +1747,16 @@ func observeWindow(
             maxNodes: options.maxNodes,
             limit: options.limit,
             allRoles: options.allRoles,
-            pruneAbove: options.allRows ? nil : kInspectPruneAbove
+            pruneAbove: options.allRows ? nil : kInspectPruneAbove,
+            filter: queryMatcher
         )
         let chromeSubroles: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
         let onlyChrome = !res.controls.isEmpty && res.controls.allSatisfy { chromeSubroles.contains($0.subrole) }
         let skipCachedMissing = !options.enableAx && initialWebState == .missing && gHydrationAttemptCache.wasTriedMissing(pid: resolved.pid, window: win)
+        let emptyTriggersHydration = res.controls.isEmpty && !(queryMatcher != nil && (initialWebState == .populated || (initialWebState == .missing && res.scannedNodes > 0)))
         let needsHydration = shouldHydrate && !skipCachedMissing && (isChromium
-            ? (res.controls.isEmpty || initialWebState != .populated)
-            : (res.controls.isEmpty || initialWebState == .empty || onlyChrome))
+            ? (emptyTriggersHydration || initialWebState != .populated)
+            : (emptyTriggersHydration || initialWebState == .empty || onlyChrome))
         if needsHydration {
             attemptedHydrationInCall = true
             let enabledNow = explicitAxEnabled || maybeEnableEnhancedAX(axApp, resolved: resolved, force: true)
@@ -1771,7 +1778,8 @@ func observeWindow(
                             maxNodes: options.maxNodes,
                             limit: options.limit,
                             allRoles: options.allRoles,
-                            pruneAbove: options.allRows ? nil : kInspectPruneAbove
+                            pruneAbove: options.allRows ? nil : kInspectPruneAbove,
+                            filter: queryMatcher
                         )
                         res = retry
                         if retryWebState == .populated || (!retry.controls.isEmpty && retry.controls.count > beforeCount && retryWebState != .empty) {
@@ -1786,7 +1794,8 @@ func observeWindow(
                         maxNodes: options.maxNodes,
                         limit: options.limit,
                         allRoles: options.allRoles,
-                        pruneAbove: options.allRows ? nil : kInspectPruneAbove
+                        pruneAbove: options.allRows ? nil : kInspectPruneAbove,
+                        filter: queryMatcher
                     )
                 }
                 if finalWebState == .missing {
@@ -1823,7 +1832,8 @@ func observeWindow(
         allRoles: options.allRoles,
         allRows: options.allRows,
         limit: options.limit,
-        maxNodes: options.maxNodes
+        maxNodes: options.maxNodes,
+        query: options.query ?? ""
     )
     let diffRes: (hasBase: Bool, added: [ControlSnap], changed: [(ControlSnap, ControlSnap)], removed: [ControlSnap])?
     if options.diff {
@@ -3994,7 +4004,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
 
         case "inspect":
             guard args.count >= 2 else {
-                try fail("Usage: mac-ax-ctl inspect <AppName|pid:N> [--all-panes] [--limit 80] [--max-nodes 4000] [--window <substr>] [--all-roles] [--all-rows] [--enable-ax] [--compact] [--diff] [--state-ttl 60]")
+                try fail("Usage: mac-ax-ctl inspect <AppName|pid:N> [--all-panes] [--limit 80] [--max-nodes 4000] [--window <substr>] [--query <regex>] [--all-roles] [--all-rows] [--enable-ax] [--compact] [--diff] [--state-ttl 60]")
             }
             let appSpec = args[1]
             if appSpec.hasPrefix("-") {
@@ -4029,6 +4039,12 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                         try fail("Missing value for --window", code: 1)
                     }
                     windowFilter = args[i]
+                case "--query":
+                    i += 1
+                    guard i < args.count, !args[i].isEmpty else {
+                        try fail("Missing value for --query", code: 1)
+                    }
+                    options.query = args[i]
                 case "--state-ttl":
                     i += 1
                     guard i < args.count else {
@@ -4274,7 +4290,7 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
 
         case "batch":
             guard args.count >= 3 else {
-                try fail("Usage: mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--inspect [--compact] [--diff]] [--max-nodes 4000]")
+                try fail("Usage: mac-ax-ctl batch <AppName|pid:N> <json|-> [--window <substr>] [--all-panes] [--no-activate] [--allow-submit] [--compact] [--inspect [--compact] [--diff]] [--max-nodes 4000]")
             }
             let appSpec = args[1]
             if appSpec.hasPrefix("-") {
@@ -4319,8 +4335,8 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 else { try fail("Unexpected extra argument '\(args[i])' for batch", code: 1) }
                 i += 1
             }
-            if (compactInspect || diffInspect) && !inspectAfter {
-                try fail("--compact and --diff require --inspect on batch", code: 1)
+            if diffInspect && !inspectAfter {
+                try fail("--diff requires --inspect on batch", code: 1)
             }
             guard let rawArg = payloadArg else {
                 try fail("Missing JSON array payload for batch", code: 1)
@@ -4629,6 +4645,21 @@ func dispatchAx(_ args: [String], isDaemon: Bool, clientFd: Int32 = -1, clientCw
                 let data = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
                 let s = (String(data: data, encoding: .utf8) ?? "{\"ok\":false}") + "\n"
                 throw AxReturn(code: Int32(failCode), stdout: s, stderr: "")
+            }
+            if compactInspect && !inspectAfter {
+                var summary = "ok app=\(escapeCompactField(appName)) steps=\(stepResults.count) ms=\(Int((nowMs() - t0).rounded()))"
+                var getLines: [String] = []
+                for sr in stepResults {
+                    if (sr["op"] as? String) == "get", let idx = sr["step"] as? Int {
+                        let fld = sr["field"] as? String ?? "AXValue"
+                        let val = escapeCompactField(sr["value"] as? String ?? "")
+                        getLines.append("[\(idx)] get \(fld)=\"\(val)\"")
+                    }
+                }
+                if !getLines.isEmpty {
+                    summary += "\n" + getLines.joined(separator: "\n")
+                }
+                throw AxReturn(code: 0, stdout: summary + "\n", stderr: "")
             }
             try printJSON(out)
 

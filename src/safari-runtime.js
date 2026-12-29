@@ -440,7 +440,14 @@
     const num = Number(String(refId).slice(2));
     if (!store || !store.byId || !Object.prototype.hasOwnProperty.call(store.byId, refId)) {
       if (num > 0 && num <= seq) {
-        return { ok: false, error: 'STALE_REF', ref: refId };
+        const res = { ok: false, error: 'STALE_REF', ref: refId };
+        if (store && store.prevById && store.byEl && Object.prototype.hasOwnProperty.call(store.prevById, refId)) {
+          const oldEl = store.prevById[refId];
+          if (oldEl && isConnectedToTop(oldEl) && store.byEl.has(oldEl)) {
+            res.currentRef = store.byEl.get(oldEl);
+          }
+        }
+        return res;
       }
       return { ok: false, error: 'UNKNOWN_REF', ref: refId };
     }
@@ -2016,8 +2023,8 @@
   };
 
   // H7: Redact sensitive contenteditable/ARIA-textbox values and extract visible text across open Shadow DOM & same-origin iframes.
-  // Keeps the zero-overhead innerText fast path when there are no sensitive nodes, Shadow DOMs, or non-empty iframes.
-  const extractRedactedBodyText = (preScannedSensNodes, preHasShadowOrFrame, rootEl) => {
+  // Keeps the zero-overhead innerText fast path when there are no sensitive nodes, Shadow DOMs, non-empty iframes, or noise stripping.
+  const extractRedactedBodyText = (preScannedSensNodes, preHasShadowOrFrame, rootEl, stripNoise) => {
     const startNode = rootEl || document.body;
     if (!startNode) return '';
     if (rootEl && (isSensitiveBodyNode(startNode) || isSensitiveInput(startNode) || hasSensitiveAncestor(startNode))) {
@@ -2039,11 +2046,23 @@
         return true;
       }, 0, { inShadow: false, inFrame: false });
     }
-    if (sensNodes.length === 0 && !hasShadowOrFrame) {
+    let hasNoise = false;
+    if (stripNoise) {
+      try {
+        hasNoise = Boolean(startNode.querySelector && startNode.querySelector('nav, aside, footer, [role~="navigation" i], [role~="complementary" i], [role~="contentinfo" i]'));
+      } catch (e) { hasNoise = true; }
+    }
+    if (sensNodes.length === 0 && !hasShadowOrFrame && !hasNoise) {
       return sanitizeSurrogates((startNode.innerText || '').replace(/\n{3,}/g, '\n\n').trim());
     }
     const chunks = [];
     const visited = typeof WeakSet === 'function' ? new WeakSet() : null;
+    const CSS_BLOCK_DISPLAY = { block: 1, flex: 1, grid: 1, 'list-item': 1, table: 1, 'table-row': 1, 'table-caption': 1, 'table-header-group': 1, 'table-row-group': 1, 'table-footer-group': 1, 'flow-root': 1 };
+    const pushLeadingNl = () => {
+      let ci = chunks.length - 1;
+      while (ci >= 0 && /^[ \t]*$/.test(chunks[ci])) ci--;
+      if (ci >= 0 && !chunks[ci].endsWith('\n')) chunks.push('\n');
+    };
     const walkText = (node, depth, preserveWs, visHidden) => {
       if (!node || depth > 24) return;
       if (node.nodeType === 3) {
@@ -2061,25 +2080,38 @@
       const tag = (node.tagName || '').toUpperCase();
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' ||
           tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') return;
+      if (stripNoise && node !== startNode) {
+        if (tag === 'NAV' || tag === 'ASIDE' || tag === 'FOOTER') return;
+        const rToks = getRoleTokens(node);
+        for (let ri = 0; ri < rToks.length; ri++) {
+          if (rToks[ri] === 'navigation' || rToks[ri] === 'complementary' || rToks[ri] === 'contentinfo') return;
+        }
+      }
       if (node.hidden || (tag === 'DIALOG' && !node.open)) return;
       const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
       let nextPreserveWs = preserveWs;
       let nextVisHidden = Boolean(visHidden);
+      let isCssBlock = false;
       try {
         const st = win.getComputedStyle && win.getComputedStyle(node);
         if (st) {
           if (st.display === 'none') return;
           if (st.visibility === 'hidden' || st.visibility === 'collapse') nextVisHidden = true;
           else if (st.visibility === 'visible') nextVisHidden = false;
+          if (st.display && CSS_BLOCK_DISPLAY[st.display]) isCssBlock = true;
           const ws = st.whiteSpace || '';
           nextPreserveWs = ws.startsWith('pre') || ws === 'break-spaces';
         }
       } catch (e) {}
+      const isTableCell = (tag === 'TD' || tag === 'TH');
+      const isBlock = !isTableCell && (BLOCK_TAGS.test(tag) || isCssBlock);
       if (isSensitiveBodyNode(node)) {
         if (!nextVisHidden) {
+          if (isBlock && node !== startNode) pushLeadingNl();
           const hasVal = ((node.innerText || node.textContent || '').trim()).length > 0;
           if (hasVal) chunks.push('[REDACTED]');
-          if (BLOCK_TAGS.test(tag)) chunks.push('\n');
+          if (isTableCell) chunks.push('\t');
+          else if (isBlock) chunks.push('\n');
         }
         return;
       }
@@ -2088,6 +2120,7 @@
         return;
       }
       if (tag === 'DETAILS' && !node.open) {
+        if (!nextVisHidden && isBlock && node !== startNode) pushLeadingNl();
         const kids = node.children || [];
         for (let i = 0; i < kids.length; i++) {
           if ((kids[i].tagName || '').toUpperCase() === 'SUMMARY') {
@@ -2103,7 +2136,7 @@
         try {
           const idoc = node.contentDocument;
           if (idoc && idoc.body) {
-            chunks.push('\n');
+            pushLeadingNl();
             walkText(idoc.body, depth + 1, false, false);
             chunks.push('\n');
           }
@@ -2111,9 +2144,13 @@
         return;
       }
       if (node.shadowRoot) {
+        if (!nextVisHidden && isBlock && node !== startNode) pushLeadingNl();
         const srKids = node.shadowRoot.childNodes;
         for (let i = 0; i < srKids.length; i++) walkText(srKids[i], depth + 1, nextPreserveWs, nextVisHidden);
-        if (!nextVisHidden && BLOCK_TAGS.test(tag)) chunks.push('\n');
+        if (!nextVisHidden) {
+          if (isTableCell) chunks.push('\t');
+          else if (isBlock) chunks.push('\n');
+        }
         return;
       }
       if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {
@@ -2123,12 +2160,16 @@
           return;
         }
       }
+      if (!nextVisHidden && isBlock && node !== startNode) pushLeadingNl();
       const kids = node.childNodes;
       for (let i = 0; i < kids.length; i++) walkText(kids[i], depth, nextPreserveWs, nextVisHidden);
-      if (!nextVisHidden && BLOCK_TAGS.test(tag)) chunks.push('\n');
+      if (!nextVisHidden) {
+        if (isTableCell) chunks.push('\t');
+        else if (isBlock) chunks.push('\n');
+      }
     };
     walkText(startNode, 0, false, false);
-    return sanitizeSurrogates(chunks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim());
+    return sanitizeSurrogates(chunks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/\t+$/g, '').replace(/\n{3,}/g, '\n\n').trim());
   };
 
   const resolveScopeElement = (selector, useMain, modalCtx) => {
@@ -2144,24 +2185,100 @@
       return { el: all[0], error: '' };
     }
     if (useMain) {
-      const cands = queryAllDeep('main, [role="main"], article');
-      for (let i = 0; i < cands.length; i++) {
-        if (!isInert(cands[i], modalCtx) && isVisible(cands[i])) return { el: cands[i], error: '' };
+      const mainCands = queryAllDeep('main, [role="main"]');
+      for (let i = 0; i < mainCands.length; i++) {
+        if (!isInert(mainCands[i], modalCtx) && isVisible(mainCands[i])) return { el: mainCands[i], error: '' };
       }
+      // Fall back to <article> ONLY when there is a single visible top-level article (not a multi-card product/feed grid).
+      const artCands = queryAllDeep('article');
+      let visArt = null;
+      let visArtCount = 0;
+      for (let i = 0; i < artCands.length; i++) {
+        const ac = artCands[i];
+        let hasArtAnc = false;
+        let ap = flatParentSameDoc(ac);
+        while (ap) {
+          if ((ap.tagName || '').toUpperCase() === 'ARTICLE') { hasArtAnc = true; break; }
+          ap = flatParentSameDoc(ap);
+        }
+        if (hasArtAnc) continue;
+        if (!isInert(ac, modalCtx) && isVisible(ac)) {
+          visArt = ac;
+          visArtCount++;
+          if (visArtCount > 1) break;
+        }
+      }
+      if (visArtCount === 1 && visArt) return { el: visArt, error: '' };
     }
     return { el: null, error: '' };
   };
 
-  const filterTextByFind = (text, needle, contextLines) => {
+  const parseFindTerms = (needle) => {
+    const raw = String(needle);
+    const terms = [];
+    let cur = '';
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === '\\' && i + 1 < raw.length && raw[i + 1] === '|') {
+        cur += '|';
+        i++;
+      } else if (raw[i] === '|') {
+        const t = cur.trim().toLowerCase();
+        if (t) terms.push(t);
+        cur = '';
+      } else {
+        cur += raw[i];
+      }
+    }
+    const last = cur.trim().toLowerCase();
+    if (last) terms.push(last);
+    return terms.length > 0 ? terms : [raw.toLowerCase()];
+  };
+
+  const filterTextByFind = (text, needle, contextLines, maxChars) => {
     if (!needle) return { text, matchCount: 0 };
-    const lowNeedle = String(needle).toLowerCase();
+    const terms = parseFindTerms(needle);
     const lines = text ? text.split('\n') : [];
     const ctx = Math.max(0, Math.min(20, Number.isFinite(Number(contextLines)) ? Math.floor(Number(contextLines)) : 2));
-    const hits = [];
+    const perTermHits = terms.map(() => []);
+    const allMatchLines = [];
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].toLowerCase().indexOf(lowNeedle) !== -1) hits.push(i);
+      const lowLine = lines[i].toLowerCase();
+      let matchedAny = false;
+      for (let ti = 0; ti < terms.length; ti++) {
+        if (lowLine.indexOf(terms[ti]) !== -1) {
+          perTermHits[ti].push(i);
+          matchedAny = true;
+        }
+      }
+      if (matchedAny) allMatchLines.push(i);
     }
-    if (hits.length === 0) return { text: '', matchCount: 0 };
+    const totalMatches = allMatchLines.length;
+    if (totalMatches === 0) return { text: '', matchCount: 0 };
+    // Round-robin balanced sampling across terms prevents early/common terms from starving later OR terms.
+    const capBudget = (maxChars !== undefined && maxChars > 12000) ? 1000 : (terms.length > 1 ? 4 : 10);
+    const maxTotalHits = (maxChars !== undefined && maxChars > 12000) ? 1000 : 12;
+    const pickedSet = Object.create(null);
+    const hits = [];
+    const termIdx = terms.map(() => 0);
+    const termPicked = terms.map(() => 0);
+    let progressed = true;
+    while (hits.length < maxTotalHits && progressed) {
+      progressed = false;
+      for (let ti = 0; ti < perTermHits.length && hits.length < maxTotalHits; ti++) {
+        const th = perTermHits[ti];
+        while (termPicked[ti] < capBudget && termIdx[ti] < th.length) {
+          const lineIdx = th[termIdx[ti]++];
+          if (!pickedSet[lineIdx]) {
+            pickedSet[lineIdx] = 1;
+            hits.push(lineIdx);
+            termPicked[ti]++;
+            progressed = true;
+            break;
+          }
+        }
+      }
+    }
+    hits.sort((a, b) => a - b);
     const ranges = [];
     for (let i = 0; i < hits.length; i++) {
       const lo = Math.max(0, hits[i] - ctx);
@@ -2172,12 +2289,36 @@
         ranges.push([lo, hi]);
       }
     }
+    // Count only matching lines outside the final merged output ranges so footer counts are exact.
+    let omitted = 0;
+    let ri = 0;
+    for (let mi = 0; mi < allMatchLines.length; mi++) {
+      const ln = allMatchLines[mi];
+      while (ri < ranges.length && ranges[ri][1] < ln) ri++;
+      if (ri >= ranges.length || ln < ranges[ri][0]) omitted++;
+    }
     const out = [];
     for (let r = 0; r < ranges.length; r++) {
       if (r > 0) out.push('...');
       for (let li = ranges[r][0]; li <= ranges[r][1]; li++) out.push(lines[li]);
     }
-    return { text: out.join('\n'), matchCount: hits.length };
+    if (omitted > 0) out.push('... (+' + omitted + ' more matching lines; narrow --find or pass --max >12000)');
+    return { text: out.join('\n'), matchCount: totalMatches };
+  };
+
+  const getPageMetaDesc = () => {
+    try {
+      const nodes = document.querySelectorAll('meta[property="og:description" i], meta[name="description" i]');
+      for (let i = 0; i < nodes.length; i++) {
+        const m = nodes[i];
+        const raw = m && m.getAttribute ? (m.getAttribute('content') || '') : '';
+        const clean = sanitizeSurrogates(collapseWs(raw));
+        if (!clean) continue;
+        if (matchesSensitiveMeta(clean)) return '[REDACTED]';
+        return safeSlice(clean, 220);
+      }
+      return '';
+    } catch (e) { return ''; }
   };
 
   const compactQuote = (s) => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\s+/g, ' ').trim() + '"';
@@ -2320,7 +2461,14 @@
     const reuseRefs = Boolean(wantDiff && prevStore && prevStore.doc === document && prevStore.byEl);
     const startRefSeq = Number(window.__sctlRefSeq || 0);
     let refSeq = startRefSeq;
-    let store = { gen: prevGen + 1, doc: document, byId: Object.create(null), byMeta: Object.create(null), byEl: typeof WeakMap === 'function' ? new WeakMap() : null };
+    let store = {
+      gen: prevGen + 1,
+      doc: document,
+      byId: Object.create(null),
+      byMeta: Object.create(null),
+      byEl: typeof WeakMap === 'function' ? new WeakMap() : null,
+      prevById: (prevStore && prevStore.doc === document) ? prevStore.byId : null,
+    };
     let refs = [];
     let crossOriginFrames = [];
     let sensCeNodes = [];
@@ -2485,7 +2633,14 @@
       // Rare path: an open <dialog:modal> inside Shadow DOM or a same-origin iframe was found;
       // re-walk once with the full modal context so maxRefs, stacked modals, and labelMap stay exact.
       refSeq = startRefSeq;
-      store = { gen: prevGen + 1, doc: document, byId: Object.create(null), byMeta: Object.create(null), byEl: typeof WeakMap === 'function' ? new WeakMap() : null };
+      store = {
+        gen: prevGen + 1,
+        doc: document,
+        byId: Object.create(null),
+        byMeta: Object.create(null),
+        byEl: typeof WeakMap === 'function' ? new WeakMap() : null,
+        prevById: (prevStore && prevStore.doc === document) ? prevStore.byId : null,
+      };
       refs = [];
       crossOriginFrames = [];
       sensCeNodes = [];
@@ -2736,6 +2891,7 @@
     const findStr = typeof (o.find || o.grep) === 'string' ? String(o.find || o.grep).trim() : '';
     const contextLines = o.context !== undefined ? o.context : 2;
     const wantCompact = Boolean(o.compact);
+    const wantMeta = Boolean(o.meta);
     let scopeEl = null;
     if (scopeSel || useMain) {
       const sc = resolveScopeElement(scopeSel, useMain, createLightModalContext());
@@ -2836,10 +2992,13 @@
       if (buttons) out.buttons = buttons;
       if (forms) out.forms = forms;
     }
-    let text = extractRedactedBodyText(scopeEl ? null : sensCeNodes, hasShadowOrFrame, scopeEl);
+    let text = extractRedactedBodyText(scopeEl ? null : sensCeNodes, hasShadowOrFrame, scopeEl, useMain && !scopeSel);
+    const pageMeta = (wantMeta || useMain) ? getPageMetaDesc() : '';
+    if ((wantMeta || useMain) && pageMeta) out.metaDescription = pageMeta;
     if (findStr) {
       const fullLen = text.length;
-      const fRes = filterTextByFind(text, findStr, contextLines);
+      const searchSource = (pageMeta && text.indexOf(pageMeta) === -1) ? ('meta: ' + pageMeta + '\n' + text) : text;
+      const fRes = filterTextByFind(searchSource, findStr, contextLines, maxChars);
       out.find = findStr;
       out.findMatches = fRes.matchCount;
       out.fullTextLength = fullLen;
@@ -2867,6 +3026,9 @@
         + (findStr ? (' [find=' + compactQuote(findStr) + ' matches=' + (out.findMatches || 0) + ']') : '')
         + (out.truncated ? ' [trunc]' : '');
       let body = out.text;
+      if (!findStr && pageMeta && body.indexOf(pageMeta) === -1) {
+        body = body ? ('meta: ' + pageMeta + '\n' + body) : ('meta: ' + pageMeta);
+      }
       if (!body && out.headings && out.headings.length > 0) {
         body = 'No matches (fullTextLength=' + out.fullTextLength + '). Headings:\n- ' + out.headings.join('\n- ');
       }
@@ -2955,7 +3117,9 @@
             }
             if (h.ambiguous) return { refError: h.error, ambiguous: true, count: h.count, matches: [] };
           }
-          return { refError: r.error, matches: [] };
+          const errRes = { refError: r.error, matches: [] };
+          if (r.currentRef) errRes.currentRef = r.currentRef;
+          return errRes;
         }
         return { matches: [r.el] };
       }
@@ -2993,15 +3157,69 @@
           }
           return kept;
         };
-        const ex = filterInnermost(exact);
-        const pt = filterInnermost(partial);
+        const isNativeToggle = (el) => {
+          const t = (el && el.tagName || '').toUpperCase();
+          return t === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+        };
+        const isCoupledLabelToggle = (lbl, cb) => {
+          if (!lbl || !cb || (lbl.tagName || '').toUpperCase() !== 'LABEL' || !isNativeToggle(cb)) return false;
+          if (lbl.control === cb) return true;
+          if (lbl.contains && lbl.contains(cb)) return true;
+          return findSiblingCheckboxLabel(cb) === lbl;
+        };
+        const collapseCoupledPairs = (arr) => {
+          if (arr.length <= 1) return arr;
+          const dropped = new Set();
+          for (let i = 0; i < arr.length; i++) {
+            if (dropped.has(i)) continue;
+            const a = arr[i];
+            const aIsLbl = (a.tagName || '').toUpperCase() === 'LABEL';
+            const aIsCb = isNativeToggle(a);
+            if (!aIsLbl && !aIsCb) continue;
+            for (let j = i + 1; j < arr.length; j++) {
+              if (dropped.has(j)) continue;
+              const b = arr[j];
+              if (aIsLbl && isCoupledLabelToggle(a, b)) {
+                // Keep label for double-click (inline edit), keep checkbox/radio for single click.
+                if (isDouble) dropped.add(j);
+                else { dropped.add(i); break; }
+              } else if (aIsCb && isCoupledLabelToggle(b, a)) {
+                if (isDouble) { dropped.add(i); break; }
+                else dropped.add(j);
+              }
+            }
+          }
+          if (dropped.size === 0) return arr;
+          const outArr = [];
+          for (let i = 0; i < arr.length; i++) if (!dropped.has(i)) outArr.push(arr[i]);
+          return outArr;
+        };
+        const ex = collapseCoupledPairs(filterInnermost(exact));
+        let pt = collapseCoupledPairs(filterInnermost(partial));
+        if (ex.length > 0 && pt.length > 0) {
+          // Collapse cross-tier coupled pairs (e.g. exact unbound <label> "Ship v0.1.9" + partial checkbox "Toggle Todo: Ship v0.1.9"):
+          // choose checkbox for single click (so it actually toggles) and label for double-click, while keeping --strict unambiguous.
+          pt = pt.filter((pEl) => {
+            for (let ei = 0; ei < ex.length; ei++) {
+              if (isCoupledLabelToggle(ex[ei], pEl)) {
+                if (!isDouble) ex[ei] = pEl;
+                return false;
+              }
+              if (isCoupledLabelToggle(pEl, ex[ei])) {
+                if (isDouble) ex[ei] = pEl;
+                return false;
+              }
+            }
+            return true;
+          });
+        }
         if (strict) {
           return ex.length > 0 && pt.length === 0 ? ex : ex.concat(pt);
         }
         return ex.length > 0 ? ex.concat(pt) : pt;
       };
       let hits = matchSelector(
-        'button, a, [role~="button" i], [role~="tab" i], [role~="menuitem" i], [role~="menuitemcheckbox" i], [role~="menuitemradio" i], [role~="option" i], [role~="link" i], [role~="checkbox" i], [role~="radio" i], [role~="switch" i], [role~="treeitem" i], [role~="searchbox" i], [role~="spinbutton" i], [role~="slider" i], summary, label, input[type="button"], input[type="submit"]',
+        'button, a, [role~="button" i], [role~="tab" i], [role~="menuitem" i], [role~="menuitemcheckbox" i], [role~="menuitemradio" i], [role~="option" i], [role~="link" i], [role~="checkbox" i], [role~="radio" i], [role~="switch" i], [role~="treeitem" i], [role~="searchbox" i], [role~="spinbutton" i], [role~="slider" i], summary, label, input[type="button"], input[type="submit"], input[type="checkbox"], input[type="radio"]',
         false
       );
       if (hits.length === 0) {
@@ -3017,6 +3235,7 @@
     if (res.refError) {
       const errOut = { ok: false, error: res.refError, query };
       if (res.ambiguous) { errOut.ambiguous = true; errOut.count = res.count; }
+      if (res.currentRef) { errOut.currentRef = res.currentRef; errOut.hint = 'Use ' + res.currentRef + ' (or pass --diff on --snapshot to keep @eN refs stable)'; }
       return safeStringify(errOut);
     }
     if (res.matches.length === 0 && fallbackQuery) {
@@ -3092,7 +3311,16 @@
     for (const [key, val] of Object.entries(vals)) {
       if (mutatedAny) modalCtx = createModalContext();
       const found = findControlDeep(key, false, modalCtx);
-      if (!found.ok) { filled[key] = { ok: false, error: found.error || 'MISSING' }; allOk = false; continue; }
+      if (!found.ok) {
+        const fe = { ok: false, error: found.error || 'MISSING' };
+        if (found.currentRef) {
+          fe.currentRef = found.currentRef;
+          fe.hint = 'Use ' + found.currentRef + ' (or pass --diff on --snapshot to keep @eN refs stable)';
+        }
+        filled[key] = fe;
+        allOk = false;
+        continue;
+      }
       const info = setNativeValue(found.el, val, allow, modalCtx);
       mutatedAny = true;
       const entry = Object.assign({ ok: info.ok !== false }, info);
@@ -3596,6 +3824,16 @@
       }
     }
     const receipt = [];
+    const makeBatchFail = (stepIdxVal, resObj) => {
+      const bOut = { ok: false, failedStep: stepIdxVal, exitCode: (resObj && (resObj.blocked || resObj.ambiguous)) ? 4 : 3, receipt };
+      if (resObj && resObj.error) bOut.error = resObj.error;
+      if (resObj && resObj.blocked) bOut.blocked = true;
+      if (resObj && resObj.reason) bOut.reason = resObj.reason;
+      if (resObj && resObj.blocked && resObj.reason === 'SUBMIT_GUARD') {
+        bOut.hint = 'Pass --allow-submit on CLI AND "allowSubmit": true on this step';
+      }
+      return safeStringify(bOut);
+    };
     for (let i = 0; i < steps.length; i++) {
       const s = steps[i];
       const op = s.op;
@@ -3604,7 +3842,7 @@
         const readMax = s.max !== undefined ? s.max : (s.maxText !== undefined ? s.maxText : 12000);
         const r = JSON.parse(read({
           max: readMax, links: s.links, forms: s.forms, buttons: s.buttons,
-          selector: s.selector || s.scope, main: s.main, find: s.find || s.grep, context: s.context, compact: s.compact,
+          selector: s.selector || s.scope, main: s.main, find: s.find || s.grep, context: s.context, compact: s.compact, meta: s.meta,
         }));
         receipt.push(Object.assign({ step: stepIdx, op }, r));
         if (!r.ok) {
@@ -3635,9 +3873,7 @@
           { literalText: Boolean(s.literalText), strict: Boolean(s.strict), heal: Boolean(s.heal), doubleClick: op === 'dblclick' || Boolean(s.double || s.doubleClick) }
         ));
         receipt.push(Object.assign({ step: stepIdx, op }, r));
-        if (!r.ok) {
-          return safeStringify({ ok: false, failedStep: stepIdx, exitCode: (r.blocked || r.ambiguous) ? 4 : 3, receipt });
-        }
+        if (!r.ok) return makeBatchFail(stepIdx, r);
       } else if (op === 'select') {
         const r = JSON.parse(select(
           s.ref || s.query || s.selector || '',
@@ -3646,31 +3882,61 @@
           Boolean(allowSubmit === true && s.allowSubmit === true)
         ));
         receipt.push(Object.assign({ step: stepIdx, op }, r));
-        if (!r.ok) {
-          return safeStringify({ ok: false, failedStep: stepIdx, exitCode: r.blocked ? 4 : 3, receipt });
-        }
+        if (!r.ok) return makeBatchFail(stepIdx, r);
       } else if (op === 'fill') {
-        const r = JSON.parse(fill(s.values !== undefined ? s.values : {}, s._filesData || {}, s.checks !== undefined ? s.checks : [], Boolean(allowSubmit === true && s.allowSubmit === true)));
-        receipt.push(Object.assign({ step: stepIdx, op }, r));
-        if (!r.ok) {
-          return safeStringify({ ok: false, failedStep: stepIdx, exitCode: r.blocked ? 4 : 3, receipt });
-        }
-        if (i + 1 < steps.length) {
-          let hasUnverified = false;
+        const stepAllow = Boolean(allowSubmit === true && s.allowSubmit === true);
+        const r = JSON.parse(fill(s.values !== undefined ? s.values : {}, s._filesData || {}, s.checks !== undefined ? s.checks : [], stepAllow));
+        const hasUnverifiedFill = () => {
           const fm = r.filled || {};
-          for (const fk in fm) { if (fm[fk] && fm[fk].verified === false) { hasUnverified = true; break; } }
+          for (const fk in fm) { if (fm[fk] && fm[fk].verified === false) return true; }
           const cm = r.checked || {};
-          for (const ck in cm) { if (cm[ck] && cm[ck].verified === false) { hasUnverified = true; break; } }
-          if (hasUnverified) {
-            return safeStringify({ ok: false, error: 'UNVERIFIED_ASYNC_CHECK', failedStep: stepIdx, exitCode: 3, receipt });
+          for (const ck in cm) { if (cm[ck] && cm[ck].verified === false) return true; }
+          return false;
+        };
+        if (!r.ok) {
+          receipt.push(Object.assign({ step: stepIdx, op }, r));
+          return makeBatchFail(stepIdx, r);
+        }
+        const wantInlineClick = typeof s.click === 'string' && s.click.length > 0;
+        const wantInlinePress = typeof s.press === 'string' && s.press.length > 0;
+        if ((wantInlineClick || wantInlinePress) && hasUnverifiedFill()) {
+          r.ok = false;
+          r.error = 'UNVERIFIED_ASYNC_CHECK';
+          receipt.push(Object.assign({ step: stepIdx, op }, r));
+          return safeStringify({ ok: false, error: 'UNVERIFIED_ASYNC_CHECK', failedStep: stepIdx, exitCode: 3, receipt });
+        }
+        if (wantInlineClick) {
+          const c = JSON.parse(click(s.click, Boolean(s.css && !isRefSpec(s.click)), stepAllow, '', false, {}));
+          r.click = c;
+          if (!c.ok) {
+            r.ok = false;
+            if (c.blocked) r.blocked = true;
+            if (c.reason) r.reason = c.reason;
+            if (c.error) r.error = c.error;
+            receipt.push(Object.assign({ step: stepIdx, op }, r));
+            return makeBatchFail(stepIdx, c);
           }
+        }
+        if (wantInlinePress) {
+          const p = JSON.parse(press(s.press, '', s.modifiers || {}, stepAllow));
+          r.press = p;
+          if (!p.ok) {
+            r.ok = false;
+            if (p.blocked) r.blocked = true;
+            if (p.reason) r.reason = p.reason;
+            if (p.error) r.error = p.error;
+            receipt.push(Object.assign({ step: stepIdx, op }, r));
+            return makeBatchFail(stepIdx, p);
+          }
+        }
+        receipt.push(Object.assign({ step: stepIdx, op }, r));
+        if (i + 1 < steps.length && hasUnverifiedFill()) {
+          return safeStringify({ ok: false, error: 'UNVERIFIED_ASYNC_CHECK', failedStep: stepIdx, exitCode: 3, receipt });
         }
       } else if (op === 'press') {
         const r = JSON.parse(press(s.key, s.ref || s.selector || '', s.modifiers || {}, Boolean(allowSubmit === true && s.allowSubmit === true)));
         receipt.push(Object.assign({ step: stepIdx, op }, r));
-        if (!r.ok) {
-          return safeStringify({ ok: false, failedStep: stepIdx, exitCode: r.blocked ? 4 : 3, receipt });
-        }
+        if (!r.ok) return makeBatchFail(stepIdx, r);
       } else if (op === 'scroll') {
         const r = JSON.parse(scroll(s.ref || s.target || s.dir || 'down', s.px !== undefined ? s.px : 600));
         receipt.push(Object.assign({ step: stepIdx, op }, r));

@@ -19,13 +19,14 @@ If missing from `$PATH`, ask the user to install via Homebrew (`brew tap joelhag
 
 ## High-leverage patterns
 
-- **Compact tabs, snapshots, and diffs:** Use `tabs --compact` for minimal tab lists. Keep `--interactive-only` consistent between baseline and `--diff` snapshots (`--interactive-only --compact` then `--interactive-only --compact --diff`, or omit it on both so unchanged text is not reported as new).
-- **Act + inspect in one call:** Add `--snapshot --compact` to `open`, and `--snapshot --compact [--diff]` to `navigate`, `click`, `fill`, and `batch` (or `--inspect --compact` to `mac-ax-ctl click`).
+- **Compact tabs, snapshots, and diffs:** Use `tabs --compact` for minimal tab lists. Keep `--interactive-only` consistent between baseline and `--diff` snapshots (always pass `--diff` on follow-up `--snapshot` calls to keep `@eN` refs stable and cut tokens ~90%).
+- **Targeted reading:** Use `read --main --find "term1|term2" --context 1 --compact` (`|` matches any term, `--main` strips nav/aside/footer noise and includes `meta:` description), or `chrome-ctl open`/`navigate --wait --fast --read --main --compact` in one call. Filter large snapshots with `--selector CSS`, `--main`, or `--query STR`.
+- **Act + inspect in one call:** Add `--snapshot --compact` to `open`, and `--snapshot --compact [--diff]` to `navigate`, `click`, `fill`, `batch`, and (`chrome-ctl`) `press`/`scroll` (or `--inspect --compact --diff` to `mac-ax-ctl click`/`batch`).
 - **Wait modes (`safari-ctl`, `chrome-ctl`):** `--settle immediate` for instant UI toggles, default `--settle adaptive` otherwise, `--wait-until "text"` when you know the target text.
-- **Scale up:** Use `pipe` (NDJSON) for repeated calls without process spawn and `chrome-ctl --fast` to block images, fonts, and media.
-  - Dependent steps on one tab: `batch active '[{"op":"fill","values":{"email":"a@b.com"}},{"op":"click","query":"Save"}]' --snapshot --compact`
-  - Independent tabs: `parallel '[{"target":"1:1","op":"read","max":200},{"target":"1:2","op":"snapshot","compact":true}]'`
-- **Native apps (`mac-ax-ctl`):** Pass `--no-activate` on `click`, `--visible` in long lists, and prefer `set` over `type`/`hotkey` in the background.
+- **Scale up (collapse turns):** Use `pipe` (NDJSON) for repeated calls and `chrome-ctl --fast` to block images, fonts, and media.
+  - Dependent steps on one tab (`chrome-ctl`): `chrome-ctl batch active '[{"op":"fill","values":{"@e2":"hello"},"press":"Enter"},{"op":"wait","text":"Saved"}]' --snapshot --interactive --compact --diff` (or `--compact` alone for a 1-line receipt; in `safari-ctl batch`, `wait` takes `"expr"`).
+  - Independent tabs/URLs (`chrome-ctl`): `chrome-ctl parallel '[{"op":"open","url":"https://a.example","fast":true,"read":true,"main":true,"find":"a|b"},{"op":"open","url":"https://b.example","fast":true,"read":true,"main":true,"find":"a|b"}]' --compact`
+- **Native apps (`mac-ax-ctl`):** Pass `--no-activate` on `click`/`batch`, `--query <regex>` on `inspect`, `--visible` in long lists, `--compact` on `batch`, and prefer `set` over `type`/`hotkey` in the background.
 
 ## Safety
 

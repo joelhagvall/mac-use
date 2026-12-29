@@ -8453,7 +8453,7 @@ def test_v019_spa_batch_scoping_and_guards():
         assert r.returncode == 1, (bad, r.returncode, r.stdout, r.stderr)
 
     page1_html = """<!doctype html>
-<html><head><meta charset="utf-8"><title>v0.1.9 SPA Lab</title>
+<html><head><meta charset="utf-8"><meta property="og:description" content=""><meta name="Description" content="Compact v0.1.10 dashboard meta summary"><title>v0.1.9 SPA Lab</title>
 <style>
   .toggle { opacity: 0; width: 24px; height: 24px; cursor: pointer; }
   .view { display: flex; align-items: center; gap: 8px; }
@@ -8467,11 +8467,28 @@ def test_v019_spa_batch_scoping_and_guards():
   <a href="#n5">Nav Link Five</a>
 </nav>
 <main id="main-area">
+  <nav id="inner-nav">INNER_NAV_NOISE_999</nav>
   <h1>Release Dashboard</h1>
   <h2>Billing Metrics</h2>
   <p>Alpha intro paragraph line.</p>
   <p>Needle marker: QUANTUM_FLUX_42 is active in cluster seven.</p>
+  <p>License tier: MIT_PUBLIC_99 confirmed.</p>
+  <div>Latest<div>v1.2</div></div>
+  <table><tr><th>PkgLicense</th><td>APACHE_TABLE_20</td></tr></table>
+  <ul id="indent-list">
+    <li>INDENT_ROW_A</li>
+    <li>INDENT_ROW_B</li>
+    <li>INDENT_ROW_C</li>
+  </ul>
+  <div id="rr-block">
+    <p>RR_A line 1</p><p>RR_A line 2</p><p>RR_A line 3</p><p>RR_A line 4</p><p>RR_A line 5</p>
+    <p>RR_B line 1</p><p>RR_B line 2</p><p>RR_B line 3</p><p>RR_B line 4</p><p>RR_B line 5</p>
+    <p>RR_C line 1</p><p>RR_C line 2</p><p>RR_C line 3</p><p>RR_C line 4</p><p>RR_C line 5</p>
+    <p>RR_D lone late match 77</p>
+  </div>
   <p>Trailing footer paragraph line.</p>
+  <aside id="inner-aside">INNER_ASIDE_NOISE_999</aside>
+  <footer id="inner-footer">INNER_FOOTER_NOISE_999</footer>
   <div contenteditable="true" aria-label="API key">TOP_SECRET_KEY_9999</div>
   <div role="textbox" aria-label="API key"><span id="secret-inner">VAULT_INNER_777</span></div>
   <h2 contenteditable="true" aria-label="Secret token">HEADING_SECRET_888</h2>
@@ -8484,6 +8501,10 @@ def test_v019_spa_batch_scoping_and_guards():
     </ul>
   </div>
   <div id="hidden-opacity-wrap" style="opacity:0"><input id="hidden-cb" class="toggle" type="checkbox" /><label>Ghost Checkbox</label></div>
+  <input id="rem-cb" type="checkbox" /><label for="rem-cb">Remember me</label>
+  <label for="email-inp">Email</label><input id="email-inp" type="text" />
+  <input id="email-alerts-cb" type="checkbox" aria-label="Email alerts" />
+  <button id="exact-edit-btn" type="button">Edit</button><label for="edit-name-inp">Edit name</label><input id="edit-name-inp" type="text" />
   <input id="late-lbl-inp" type="text" /><label for="late-lbl-inp">Deferred Forward Label</label>
   <input id="late-ph-inp" type="text" placeholder="Fallback Hint" /><label for="late-ph-inp">Explicit Forward Label</label>
   <input id="apos-inp" type="text" aria-label="Child's name" />
@@ -8587,8 +8608,14 @@ def test_v019_spa_batch_scoping_and_guards():
 </body></html>"""
 
     page2_html = """<!doctype html>
-<html><head><meta charset="utf-8"><title>v0.1.9 Page 2</title></head>
-<body><main><h1>Second Page Landed</h1><p>Batch navigation succeeded.</p></main></body></html>"""
+<html><head><meta charset="utf-8"><meta name="description" content="Grid listing summary"><title>v0.1.9 Page 2</title></head>
+<body>
+<nav>TOP_NAV_GRID_NOISE</nav>
+<article class="card"><h1>Card One</h1><p>PRICE_ONE_11</p></article>
+<article class="card"><h2>Card Two</h2><p>PRICE_TWO_22</p></article>
+<p>Second Page Landed. Batch navigation succeeded.</p>
+<footer>BOTTOM_FOOTER_GRID_NOISE</footer>
+</body></html>"""
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -8664,9 +8691,60 @@ def test_v019_spa_batch_scoping_and_guards():
             p_nf = cc("snapshot", "/v019", "--selector", "#does-not-exist", "--interactive", "--compact")
             assert p_nf.returncode == 3 and "NOT_FOUND" in p_nf.stdout, (p_nf.returncode, p_nf.stdout)
 
-            # 4. Scoped & searchable read (--main, --selector, --find, 0-match headings, secret redaction preserved G1/G2/N2!)
-            p_r1 = cc("read", "/v019", "--main", "--find", "QUANTUM_FLUX_42", "--context", "1", "--compact")
-            assert p_r1.returncode == 0 and "QUANTUM_FLUX_42" in p_r1.stdout and "Nav Link One" not in p_r1.stdout, p_r1.stdout
+            # 4. Scoped & searchable read (--main strips inner nav/aside/footer + includes meta, multi-term | --find round-robin, block/table formatting, 0-match headings, secret redaction preserved G1/G2/N2!)
+            p_r1 = cc("read", "/v019", "--main", "--find", "QUANTUM_FLUX_42|MIT_PUBLIC_99", "--context", "0", "--compact")
+            assert p_r1.returncode == 0 and "QUANTUM_FLUX_42" in p_r1.stdout and "MIT_PUBLIC_99" in p_r1.stdout and "Nav Link One" not in p_r1.stdout, p_r1.stdout
+            # C3/G1/N5: 4-term OR --find distributes slots round-robin so term 4 late on page is never starved
+            p_rr = cc("read", "/v019", "--main", "--find", "RR_A|RR_B|RR_C|RR_D", "--context", "0", "--compact")
+            assert p_rr.returncode == 0 and "RR_A line 1" in p_rr.stdout and "RR_D lone late match 77" in p_rr.stdout, p_rr.stdout
+            # C4/C14/G10/N6: block boundary before nested <div>, tab-separated table cells, no spurious blank lines between indented <li> siblings, JSON metaDescription, empty og:description fallback
+            p_r_main_clean = cc("read", "/v019", "--main", "--compact")
+            assert p_r_main_clean.returncode == 0 and "INNER_NAV_NOISE_999" not in p_r_main_clean.stdout and "INNER_ASIDE_NOISE_999" not in p_r_main_clean.stdout and "INNER_FOOTER_NOISE_999" not in p_r_main_clean.stdout and "meta: Compact v0.1.10 dashboard meta summary" in p_r_main_clean.stdout, p_r_main_clean.stdout
+            assert "Latestv1.2" not in p_r_main_clean.stdout and "Latest\nv1.2" in p_r_main_clean.stdout and "PkgLicense\tAPACHE_TABLE_20" in p_r_main_clean.stdout, p_r_main_clean.stdout
+            p_r_ind = cc("read", "/v019", "--main", "--find", "INDENT_ROW_B", "--context", "1", "--compact")
+            assert p_r_ind.returncode == 0 and "INDENT_ROW_A" in p_r_ind.stdout and "INDENT_ROW_B" in p_r_ind.stdout and "INDENT_ROW_C" in p_r_ind.stdout, p_r_ind.stdout
+            p_r_main_json = cc("read", "/v019", "--main")
+            assert p_r_main_json.returncode == 0 and json.loads(p_r_main_json.stdout).get("metaDescription") == "Compact v0.1.10 dashboard meta summary", p_r_main_json.stdout
+            # C5/C6/G2/G3/N2: coupled label+checkbox stays unambiguous under --strict, exact match beats partial checkbox/label, and clicking unbound TodoMVC label text ("Ship v0.1.9") toggles its coupled checkbox!
+            p_rem_strict = cc("click", "/v019", "Remember me", "--strict")
+            assert p_rem_strict.returncode == 0 and json.loads(p_rem_strict.stdout)["ok"] is True, (p_rem_strict.returncode, p_rem_strict.stdout)
+            p_rem_chk = json.loads(cc("eval", "/v019", "document.getElementById('rem-cb').checked").stdout)
+            assert p_rem_chk is True, p_rem_chk
+            p_email_exact = cc("click", "/v019", "Email")
+            assert p_email_exact.returncode == 0 and json.loads(p_email_exact.stdout).get("tag") == "LABEL", p_email_exact.stdout
+            p_edit_dbl = cc("click", "/v019", "Edit", "--double")
+            assert p_edit_dbl.returncode == 0 and json.loads(p_edit_dbl.stdout).get("tag") == "BUTTON", p_edit_dbl.stdout
+            # G2: Single click on unbound TodoMVC label text "Ship v0.1.9" selects coupled checkbox (toggles checked=true) and stays unambiguous under --strict!
+            p_cb_lbl = cc("click", "/v019", "Ship v0.1.9", "--strict")
+            assert p_cb_lbl.returncode == 0 and json.loads(p_cb_lbl.stdout).get("tag") == "INPUT", (p_cb_lbl.returncode, p_cb_lbl.stdout)
+            p_cb_chk1 = json.loads(cc("eval", "/v019", "document.querySelectorAll('#todo-list input.toggle')[1].checked").stdout)
+            assert p_cb_chk1 is True, p_cb_chk1
+            # Click native checkbox by its snapshot-printed label ("Toggle Todo: Ship v0.1.9") toggles it back to false + STALE_REF currentRef hint!
+            p_cb_clk = cc("click", "/v019", "Toggle Todo: Ship v0.1.9")
+            assert p_cb_clk.returncode == 0 and json.loads(p_cb_clk.stdout)["ok"] is True, (p_cb_clk.returncode, p_cb_clk.stdout)
+            p_cb_chk2 = json.loads(cc("eval", "/v019", "document.querySelectorAll('#todo-list input.toggle')[1].checked").stdout)
+            assert p_cb_chk2 is False, p_cb_chk2
+            p_s_old = cc("snapshot", "/v019", "--selector", "#todo-box", "--interactive", "--compact")
+            old_ref = [ln.split()[0] for ln in p_s_old.stdout.splitlines() if "What needs to be done?" in ln][0]
+            p_s_new = cc("snapshot", "/v019", "--selector", "#todo-box", "--interactive", "--compact")
+            new_ref = [ln.split()[0] for ln in p_s_new.stdout.splitlines() if "What needs to be done?" in ln][0]
+            assert old_ref != new_ref
+            p_st_hint = cc("click", "/v019", old_ref)
+            st_hj = json.loads(p_st_hint.stdout)
+            assert p_st_hint.returncode == 3 and st_hj["error"] == "STALE_REF" and st_hj.get("currentRef") == new_ref, st_hj
+            # Batch fill inline press + batch --compact 1-line receipt + [unverified-async-check] (C8/G5) + inline SUBMIT_GUARD hint (C9/G8/N7)!
+            p_bfp = cc("batch", "/v019", json.dumps([
+                {"op": "fill", "values": {new_ref: "Inline Batch Press"}, "press": "Enter"},
+            ]), "--compact")
+            assert p_bfp.returncode == 0 and p_bfp.stdout.strip().startswith("batch ok (1 steps)"), (p_bfp.returncode, p_bfp.stdout, p_bfp.stderr)
+            p_bf_uv = cc("batch", "/v019", json.dumps([
+                {"op": "fill", "values": {"#async-unverified-cb": True}},
+            ]), "--compact")
+            assert p_bf_uv.returncode == 0 and "[unverified-async-check]" in p_bf_uv.stdout, (p_bf_uv.returncode, p_bf_uv.stdout)
+            p_bf_blk = cc("batch", "/v019", json.dumps([
+                {"op": "fill", "values": {"#multi-a": "blk"}, "click": "#danger-dbl", "css": True},
+            ]))
+            assert p_bf_blk.returncode == 3 and "SUBMIT_GUARD" in p_bf_blk.stdout and "allowSubmit" in p_bf_blk.stdout, (p_bf_blk.returncode, p_bf_blk.stdout)
             p_r_sec = cc("read", "/v019", "--find", "TOP_SECRET_KEY_9999", "--compact")
             assert p_r_sec.returncode == 0 and "matches=0" in p_r_sec.stdout and "No matches" in p_r_sec.stdout and "Release Dashboard" in p_r_sec.stdout and "HEADING_SECRET_888" not in p_r_sec.stdout, p_r_sec.stdout
             p_r_in = cc("read", "/v019", "--selector", "#secret-inner", "--compact")
@@ -8772,12 +8850,12 @@ def test_v019_spa_batch_scoping_and_guards():
             brj = json.loads(p_bat_read_settle.stdout)
             assert brj["ok"] is True and brj.get("settled") is True and "SETTLED_ASYNC_BTN_3" in str(brj.get("snapshot", {}).get("compact", "")), brj
 
-            # Guard check inside async batch: destructive click without both flags must block
+            # Guard check inside async batch: destructive click without both flags must block AND include allowSubmit hint
             p_bat_blk = cc("batch", "/v019", json.dumps([
                 {"op": "sleep", "ms": 10},
                 {"op": "click", "selector": "#danger-dbl"},
             ]))
-            assert p_bat_blk.returncode == 3 and "SUBMIT_GUARD" in p_bat_blk.stdout, (p_bat_blk.returncode, p_bat_blk.stdout)
+            assert p_bat_blk.returncode == 3 and "SUBMIT_GUARD" in p_bat_blk.stdout and "allowSubmit" in p_bat_blk.stdout, (p_bat_blk.returncode, p_bat_blk.stdout)
 
             # G5: parallel click on a self-removing button + snapshot does NOT use click selector as snapshot filter!
             p_par_cs = cc("parallel", json.dumps([
@@ -8789,12 +8867,38 @@ def test_v019_spa_batch_scoping_and_guards():
             st = json.loads(cc("eval", "/v019", "JSON.stringify(window.__s)").stdout)
             assert "Pay INV-5953" in st["todos"] and st["formSubmits"] == 1 and st["disSubmits"] == 0 and st["twoSubmits"] == 0 and st["dblCount"] == 2 and st["dangerDbl"] == 0 and st["mutDbl"] == 0 and st["tier"] == "pro", st
 
-            # Async batch navigate (no [unsettled] on compact trailing snapshot)
+            # Async batch navigate (no [unsettled] on compact trailing snapshot) + multi-<article> --main reads ALL cards (not just card 1!)
             p_bat_nav = cc("batch", "/v019", json.dumps([
                 {"op": "navigate", "url": f"http://127.0.0.1:{port_http}/v019-page2"},
                 {"op": "wait", "text": "Second Page Landed", "timeout": 5},
             ]), "--snapshot", "--compact")
             assert p_bat_nav.returncode == 0 and "Second Page Landed" in p_bat_nav.stdout and "[unsettled]" not in p_bat_nav.stdout, (p_bat_nav.returncode, p_bat_nav.stdout)
+            p_grid_r = cc("read", "active", "--main", "--compact")
+            assert p_grid_r.returncode == 0 and "PRICE_ONE_11" in p_grid_r.stdout and "PRICE_TWO_22" in p_grid_r.stdout and "TOP_NAV_GRID_NOISE" not in p_grid_r.stdout and "BOTTOM_FOOTER_GRID_NOISE" not in p_grid_r.stdout, p_grid_r.stdout
+
+            # open --read & navigate --read & flag mismatch checks (N8) & parallel --compact (C7/G4/G6/N4)
+            p_or = cc("open", f"http://127.0.0.1:{port_http}/v019-page2?from=open", "--wait", "--fast", "--read", "--main", "--find", "PRICE_ONE_11|PRICE_TWO_22", "--context", "0", "--compact")
+            assert p_or.returncode == 0 and "PRICE_ONE_11" in p_or.stdout and "PRICE_TWO_22" in p_or.stdout, (p_or.returncode, p_or.stdout, p_or.stderr)
+            p_or_bad = cc("open", f"http://127.0.0.1:{port_http}/v019-page2", "--read", "--snapshot")
+            assert p_or_bad.returncode == 1 and "Cannot combine --read and --snapshot" in p_or_bad.stderr, (p_or_bad.returncode, p_or_bad.stderr)
+            p_or_bad2 = cc("open", f"http://127.0.0.1:{port_http}/v019-page2", "--find", "PRICE_ONE_11")
+            assert p_or_bad2.returncode == 1 and "require --read" in p_or_bad2.stderr, (p_or_bad2.returncode, p_or_bad2.stderr)
+            p_or_bad3 = cc("open", f"http://127.0.0.1:{port_http}/v019-page2", "--read", "--interactive")
+            assert p_or_bad3.returncode == 1 and "cannot be combined with --read" in p_or_bad3.stderr, (p_or_bad3.returncode, p_or_bad3.stderr)
+            p_or_bad4 = cc("open", f"http://127.0.0.1:{port_http}/v019-page2", "--main")
+            assert p_or_bad4.returncode == 1 and "require --read or --snapshot" in p_or_bad4.stderr, (p_or_bad4.returncode, p_or_bad4.stderr)
+            p_par_or = cc("parallel", json.dumps([
+                {"op": "open", "url": f"http://127.0.0.1:{port_http}/v019", "fast": True, "read": True, "main": True, "find": "QUANTUM_FLUX_42", "context": 0},
+                {"op": "open", "url": f"http://127.0.0.1:{port_http}/v019-page2?from=par", "fast": True, "read": True, "main": True, "find": "PRICE_TWO_22", "context": 0},
+            ]), "--compact")
+            assert p_par_or.returncode == 0 and "=== [0] open" in p_par_or.stdout and "QUANTUM_FLUX_42" in p_par_or.stdout and "=== [1] open" in p_par_or.stdout and "PRICE_TWO_22" in p_par_or.stdout, (p_par_or.returncode, p_par_or.stdout, p_par_or.stderr)
+            # C7/G4/G6/G8/N4: parallel --compact preserves structured links JSON, batch+read+snapshot receipt data, and full JSON error with parallel task allowSubmit hint
+            p_par_st = cc("parallel", json.dumps([
+                {"op": "read", "target": "v0.1.9 SPA Lab", "links": True, "max": 200},
+                {"op": "batch", "target": "v0.1.9 SPA Lab", "steps": [{"op": "read", "links": True, "max": 200}], "snapshot": True, "interactive": True},
+                {"op": "batch", "target": "v0.1.9 SPA Lab", "steps": [{"op": "click", "selector": "#danger-dbl", "css": True}]},
+            ]), "--compact")
+            assert p_par_st.returncode == 3 and '"links"' in p_par_st.stdout and '"receipt"' in p_par_st.stdout and "=== [2] batch FAILED ===" in p_par_st.stdout and "SUBMIT_GUARD" in p_par_st.stdout and "parallel task" in p_par_st.stdout, (p_par_st.returncode, p_par_st.stdout, p_par_st.stderr)
 
             # 10. pipe-mode parallel with pooled WebSockets + scoped read & query snapshot
             pipe_p = subprocess.Popen(
@@ -8803,8 +8907,8 @@ def test_v019_spa_batch_scoping_and_guards():
             )
             try:
                 par_payload = json.dumps([
-                    {"op": "read", "target": "active", "main": True, "find": "Second Page", "compact": True},
-                    {"op": "snapshot", "target": "active", "main": True, "interactive": True, "compact": True},
+                    {"op": "read", "target": "/v019-page2?from=par", "main": True, "find": "Second Page", "compact": True},
+                    {"op": "snapshot", "target": "/v019-page2?from=par", "main": True, "interactive": True, "compact": True},
                 ])
                 # Warm up + run twice in pipe mode to exercise gPool reuse in parallelRunLoop!
                 for _ in range(2):
@@ -8857,7 +8961,7 @@ def test_v019_ax_batch_and_click_diff():
             cd_j = json.loads(p_cd.stdout)
             assert cd_j["ok"] is True and isinstance(cd_j.get("observation"), str), cd_j
 
-            # 2. Multi-step mac-ax-ctl batch in background (3x set + click + get + trailing compact diff)
+            # 2. Multi-step mac-ax-ctl batch in background (G11: --inspect --compact --diff preserves JSON envelope; standalone --compact emits 1-line receipt!)
             steps = json.dumps([
                 {"op": "set", "id": "subject", "value": "MacUse"},
                 {"op": "set", "id": "amount", "value": "12"},
@@ -8868,7 +8972,13 @@ def test_v019_ax_batch_and_click_diff():
             p_b = run_cmd([AX_BIN, "batch", f"pid:{pid}", steps, "--all-panes", "--no-activate", "--inspect", "--compact", "--diff"], timeout=15)
             assert p_b.returncode == 0, (p_b.returncode, p_b.stdout, p_b.stderr)
             bj = json.loads(p_b.stdout)
-            assert bj["ok"] is True and len(bj["steps"]) == 5 and bj["steps"][4]["value"] == "MacUse quote 84", bj
+            assert bj["ok"] is True and len(bj["steps"]) == 5 and bj["steps"][4]["value"] == "MacUse quote 84" and isinstance(bj.get("observation"), str), bj
+            # Standalone --compact 1-line receipt
+            p_bc = run_cmd([AX_BIN, "batch", f"pid:{pid}", json.dumps([{"op": "get", "id": "output", "field": "AXValue"}]), "--all-panes", "--no-activate", "--compact"], timeout=15)
+            assert p_bc.returncode == 0 and 'ok app=' in p_bc.stdout and 'MacUse quote 84' in p_bc.stdout, p_bc.stdout
+            # inspect --query filters before --limit (including with --enable-ax C10/G14/N3)
+            p_iq = run_cmd([AX_BIN, "inspect", f"pid:{pid}", "--all-panes", "--query", "Quote", "--limit", "1", "--enable-ax", "--compact"], timeout=15)
+            assert p_iq.returncode == 0 and "Quote" in p_iq.stdout and "Tax" not in p_iq.stdout, p_iq.stdout
 
             # 3. Verify @file AND daemon-mode stdin '-' batch loading (C11/G17)
             bf = os.path.join(td, "steps.json")

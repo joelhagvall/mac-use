@@ -55,32 +55,34 @@ STRICT BACKGROUND RULE:
 - NEVER activate, focus, or raise any GUI window, and NEVER call `open -a` without `-g`.
 - All required macOS apps are already open in the background for you.
 
-Available `mac-use` CLIs:
-1. Chrome (`chrome-ctl`, connected via CHROME_CDP_PORT):
-   - `chrome-ctl open <url> --wait` / `chrome-ctl navigate active <url> --wait` / `chrome-ctl tabs --compact`
-   - `chrome-ctl snapshot active --interactive --compact [--selector CSS|--main] [--query STR] [--diff]` (prints `@e1`, `@e2`, ... including Shadow DOM, iframes, and custom opacity:0 checkboxes)
-   - `chrome-ctl read active [--main|--selector CSS] [--find STR --context 2] [--compact] [--max 12000]`
-   - `chrome-ctl click active <@ref|text> [--double] [--heal] [--allow-submit] [--snapshot --interactive --compact --diff]`
-   - `chrome-ctl fill active '{"@e1": "value"}' [--press Enter] [--click Q] [--snapshot --interactive --compact --diff]` (or JSON-free `--set @e1=value`)
-   - `chrome-ctl press active <Key> [selector] [--snapshot --interactive --compact --diff]`
-   - `chrome-ctl scroll active <down|up|px> [--snapshot --interactive --compact --diff]`
-   - `chrome-ctl batch active '[{"op":"fill","values":{"@e1":"..."}},{"op":"press","key":"Enter"},{"op":"wait","text":"..."}]' --snapshot --interactive --compact --diff` (supports click, dblclick, fill, select, press, scroll, wait, sleep, navigate, read, snapshot)
-   - `chrome-ctl screenshot active ./view.png` -> `mac-ax-ctl grid ./view.png ./grid.png --scale 1 --step 50` -> Read `./grid.png` -> `chrome-ctl click-xy active <x> <y>` / `chrome-ctl drag-xy active <x1> <y1> <x2> <y2> --steps 16`
-   - `chrome-ctl parallel '[{"target":"...","op":"read","main":true,"find":"...","compact":true}, ...]'`
-   - `chrome-ctl eval active '<js>'`
+Available `mac-use` CLIs (minimize turns & tokens!):
+1. High-leverage Chrome patterns (`chrome-ctl`, connected via CHROME_CDP_PORT):
+   - **Multi-step UI on one page -> ONE `batch` call:**
+     `chrome-ctl batch active '[{"op":"fill","values":{"@e2":"Item 1"},"press":"Enter"},{"op":"fill","values":{"@e2":"Item 2"},"press":"Enter"},{"op":"click","text":"Toggle Todo: Item 1"},{"op":"wait","selector":"#done","state":"visible"}]' --snapshot --interactive --compact --diff`
+     (ops: `click`, `dblclick`, `fill` [with inline `press`/`click`], `select`, `press`, `scroll`, `wait` [text/selector/state:visible|enabled|gone|hidden|present], `sleep`, `navigate`, `read`, `snapshot`; pass `--compact` alone for a 1-line receipt!)
+   - **Multi-URL reading -> ONE `parallel --compact` call (opens all URLs in parallel with `--fast` and returns filtered compact text):**
+     `chrome-ctl parallel '[{"op":"open","url":"https://...","fast":true,"read":true,"main":true,"find":"term1|term2","context":1},{"op":"open","url":"https://...","fast":true,"read":true,"main":true,"find":"term1|term2","context":1}]' --compact`
+   - **Single-page open/navigate + read in ONE call:**
+     `chrome-ctl open <url> --wait --fast --read --main --find "term1|term2" --context 1 --compact`
+     `chrome-ctl read active --main --find "term1|term2|term3" --context 1 --compact` (`|` matches ANY term; `--main` strips nav/aside/footer noise and includes `meta:` description!)
+   - **Interactive inspection (ALWAYS pass `--diff` on follow-up `--snapshot` to keep `@eN` refs stable & cut tokens ~90%):**
+     `chrome-ctl snapshot active --interactive --compact [--selector CSS|--main] [--query STR] [--diff]`
+     `chrome-ctl click active <@ref|text> [--double] [--heal] [--allow-submit] [--snapshot --interactive --compact --diff]`
+     `chrome-ctl fill active --set @e1=val1 --set @e2=val2 [--press Enter] [--click Q] [--snapshot --interactive --compact --diff]`
+     `chrome-ctl press active <Key> [selector] [--snapshot --interactive --compact --diff]` / `scroll active <down|up|px> [--snapshot --interactive --compact --diff]`
+     `chrome-ctl screenshot active ./view.png` -> `mac-ax-ctl grid ./view.png ./grid.png --scale 1 --step 50` -> Read `./grid.png` -> `chrome-ctl click-xy` / `drag-xy`
+     `chrome-ctl eval active '<js>'` / `tabs --compact`
 2. Native macOS Accessibility (`mac-ax-ctl`, works silently in background):
-   - `mac-ax-ctl apps` / `mac-ax-ctl inspect <App> --compact [--all-roles] [--limit 80] [--diff]`
-   - `mac-ax-ctl click <App> <regex> --no-activate [--inspect --compact --diff]` (or `--id <axId> --no-activate`; uses AXPress in background!)
-   - `mac-ax-ctl batch <App> '[{"op":"click","id":"Four"},{"op":"click","id":"Multiply"},...]' --no-activate [--inspect --compact --diff]` (runs multiple click/set/get/sleep steps in one call!)
-   - `mac-ax-ctl get <App> --role AXTextArea --field AXValue`
-   - `mac-ax-ctl set <App> --role AXTextArea "<new text>"`
-   - `mac-ax-ctl ocr <App> [--query <text>]` (reads pixels from a background window like Preview!)
-   - `mac-ax-ctl screenshot <App> ./app.png --grid`
+   - `mac-ax-ctl apps` / `mac-ax-ctl inspect <App> --compact [--query <regex>] [--all-roles] [--limit 80] [--diff]`
+   - `mac-ax-ctl batch <App> '[{"op":"click","id":"Four"},{"op":"click","id":"Multiply"},{"op":"get","id":"output"}]' --no-activate --compact [--inspect --diff]`
+   - `mac-ax-ctl click <App> <regex> --no-activate [--inspect --compact --diff]` (or `--id <axId> --no-activate`)
+   - `mac-ax-ctl get <App> --role AXTextArea --field AXValue` / `set <App> --role AXTextArea "<text>"`
+   - `mac-ax-ctl ocr <App> [--query <text>]` / `screenshot <App> ./app.png --grid`
 3. Finder tags & isolated clipboard:
-   - `mac-files-ctl tags-get <path>` / `mac-files-ctl tags-add <tag> <path>` / `mac-files-ctl tags-rm <tag> <path>`
+   - `mac-files-ctl tags-get <path>` / `tags-add <tag> <path>` / `tags-rm <tag> <path>`
    - `clip-ctl get [--html|--text]` / `clip-ctl set-html "<p>...</p>" --text <plain>` (uses `$CLIP_CTL_PASTEBOARD`)
 
-Use Chrome (not just curl) for all web tasks so browser DOM state is updated when requested. Finish concisely.
+Use Chrome (not just curl) for all web tasks so browser DOM state is updated when requested. Do not waste a turn checking `which`/`tabs` when `active` is already open; act directly, batch dependent UI steps into ONE `batch`, and open+read multiple URLs in ONE `parallel --compact`. Finish concisely.
 """
 
 GUIDE_BASELINE = """You are an autonomous macOS computer-use agent running WITHOUT `mac-use`.

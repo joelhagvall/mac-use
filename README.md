@@ -38,8 +38,8 @@ Benchmarked against 8 competing tools and 2 raw CDP baselines on the same Mac. R
 ## What's included
 
 - **`safari-ctl`** (C + Objective-C): controls your existing logged-in Safari tabs in the background without stealing focus. Supports compact page snapshots, scoped/searchable `read` and `snapshot` (`--main`, `--selector`, `--find`, `--query`), delta diffs (`--diff`), `click --double`, multi-tab `parallel` runs, and explicit wait modes.
-- **`chrome-ctl`** (C): drives local or headless Chrome over direct CDP WebSockets. Supports compact and scoped/searchable snapshots and reads (`--main`, `--selector`, `--find`, `--query`), delta diffs on `click`/`fill`/`press`/`scroll`/`batch`, async multi-step `batch` (`wait`, `navigate`, `dblclick`, `select`), `fill --set`/`--press`, image/font/media blocking (`--fast`), multi-tab `parallel` runs, and a persistent `pipe` mode with warm WebSocket pooling.
-- **`mac-ax-ctl`** (C + Swift): reads and controls native macOS apps (and closed Shadow DOM) in the background through macOS Accessibility, with compact output, diffs (`inspect --diff`, `click --inspect --compact --diff`), multi-step `batch`, Vision OCR/coordinate grids, and `pipe` mode.
+- **`chrome-ctl`** (C): drives local or headless Chrome over direct CDP WebSockets. Supports compact and scoped/searchable snapshots and reads (`--main`, `--selector`, `--find "a|b"`, `--meta`, `--query`), `open`/`navigate --read`, delta diffs on `click`/`fill`/`press`/`scroll`/`batch`, async multi-step `batch` (`wait`, `navigate`, `dblclick`, `select`, inline `fill` `press`/`click`, `--compact`), `fill --set`/`--press`, image/font/media blocking (`--fast`), multi-tab `parallel --compact` (`open`/`navigate` + `read`), and a persistent `pipe` mode with warm WebSocket pooling.
+- **`mac-ax-ctl`** (C + Swift): reads and controls native macOS apps (and closed Shadow DOM) in the background through macOS Accessibility, with compact output, filtered `inspect --query`, diffs (`inspect --diff`, `click --inspect --compact --diff`), multi-step `batch --compact`, Vision OCR/coordinate grids, and `pipe` mode.
 - **`clip-ctl`**, **`mac-files-ctl`**, **`mac-notify`** (Objective-C): clipboard HTML/images/files, Finder tags + headless Numbers/Pages/Keynote export, and macOS notifications.
 
 ## Quick start
@@ -102,7 +102,7 @@ Measured on an Apple M4 Pro (macOS, AC power) against a local React 19.3.1 order
 
 Runners tested: `chrome-ctl` (`pipe` persistent mode and oneshot CLI), Raw CDP (`same JS` using our `src/safari-runtime.js` and `AXTree` using `Accessibility.getFullAXTree`), `browser-ai` (`ef5e27fb`, Go), Kitsuvo (`0.2.40`, native WebKit MCP), Puppeteer (`26.3.0`), Playwright (`1.66.1`), PinchTab (`0.15.2`, Go HTTP), FGP Browser (`0.1.0`, Rust daemon), `agent-browser` (`0.45.1`), and Chrome DevTools MCP (`1.17.0`).
 
-Upfront tool context: `chrome-ctl --help` is **152 tokens** and the optional [`skills/mac-use/SKILL.md`](skills/mac-use/SKILL.md) is **801 tokens**, compared to **9,998 tokens** for Chrome DevTools MCP `tools/list` (38 tools) and **25,537 tokens** for Kitsuvo `0.2.40` `tools/list` (42 tools).
+Upfront tool context: `chrome-ctl --help` is **152 tokens** in the benchmarked run (**277 tokens** on current `main`) and the optional [`skills/mac-use/SKILL.md`](skills/mac-use/SKILL.md) is **974 tokens**, compared to **9,998 tokens** for Chrome DevTools MCP `tools/list` (38 tools) and **25,537 tokens** for Kitsuvo `0.2.40` `tools/list` (42 tools).
 
 | Tool | `T1` List 5 tabs | `T2` React 19 snap | `T3` Wiki full* | `T4` Form + 40 ms stream† | `T5` Toggle + snap† | `T6` 4 tabs parallel |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

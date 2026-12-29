@@ -3219,8 +3219,8 @@ static BOOL validateBatchSteps(NSArray *steps, NSString **errOut, NSInteger *bad
         @"select", @"press", @"scroll", @"upload", @"wait", @"net", @"eval", @"read", @"snapshot"
     ]];
     NSSet *netActions = [NSSet setWithArray:@[@"start", @"read", @"stop", @"clear"]];
-    NSArray *boolKeys = @[@"allowSubmit", @"css", @"fallbackCss", @"literalText", @"strict", @"heal", @"double", @"doubleClick", @"skipIfVerified", @"interactiveOnly", @"interactive", @"diff", @"compact", @"links", @"forms", @"buttons", @"main", @"captureBodies", @"clear"];
-    NSArray *strKeys = @[@"url", @"js", @"expr", @"verify", @"ref", @"query", @"text", @"selector", @"scope", @"find", @"grep", @"fallback", @"target", @"dir", @"key", @"path", @"action", @"filter"];
+    NSArray *boolKeys = @[@"allowSubmit", @"css", @"fallbackCss", @"literalText", @"strict", @"heal", @"double", @"doubleClick", @"skipIfVerified", @"interactiveOnly", @"interactive", @"diff", @"compact", @"links", @"forms", @"buttons", @"main", @"meta", @"captureBodies", @"clear"];
+    NSArray *strKeys = @[@"url", @"js", @"expr", @"verify", @"ref", @"query", @"text", @"selector", @"scope", @"find", @"grep", @"fallback", @"target", @"dir", @"key", @"click", @"press", @"path", @"action", @"filter"];
     NSDictionary<NSString *, NSArray<NSNumber *> *> *numBounds = @{
         @"seconds":       @[@0.0, @300.0],
         @"timeout":       @[@0.01, @300.0],
@@ -3621,7 +3621,7 @@ static NSString *usageText(void) {
     @"  safari-ctl tabs [needle] [--tsv] [--urls] [--compact]             (alias: list)\n"
     @"  safari-ctl snapshot <target> [--max-text|--max 4000] [--max-refs 150] [--interactive-only|--interactive] [--selector|--scope CSS] [--main] [--query STR] [--compact] [--diff]\n"
     @"  safari-ctl snapshot-all [needle] [--max-text|--max 2000] [--max-refs 80] [--interactive-only|--interactive] [--compact]\n"
-    @"  safari-ctl read <target> [--max 12000] [--selector|--scope CSS] [--main] [--find|--grep STR] [--context 2] [--links] [--forms] [--buttons] [--compact]   (alias: text)\n"
+    @"  safari-ctl read <target> [--max 12000] [--selector|--scope CSS] [--main] [--meta] [--find|--grep STR] [--context 2] [--links] [--forms] [--buttons] [--compact]   (alias: text)\n"
     @"  safari-ctl read-all [needle] [--max 4000] [--compact]\n"
     @"  safari-ctl eval <target> <js|@file|-> [--activate] [--timeout SEC]       (alias: js)\n"
     @"  safari-ctl wait <target> [js-expr] [--text STR] [--selector CSS] [--timeout 15] [--interval SEC]\n"
@@ -3953,7 +3953,7 @@ static NSString *buildSnapCallJSFromDict(NSDictionary *t, BOOL forSnapshotOp) {
 
 static BOOL readDictNeedsRuntime(NSDictionary *s) {
     if (isStrictJsonTrue(s[@"links"]) || isStrictJsonTrue(s[@"forms"]) || isStrictJsonTrue(s[@"buttons"]) ||
-        isStrictJsonTrue(s[@"main"]) || isStrictJsonTrue(s[@"compact"])) return YES;
+        isStrictJsonTrue(s[@"main"]) || isStrictJsonTrue(s[@"compact"]) || isStrictJsonTrue(s[@"meta"])) return YES;
     id sel = s[@"selector"] ?: s[@"scope"];
     if ([sel isKindOfClass:[NSString class]] && ((NSString *)sel).length > 0) return YES;
     id find = s[@"find"] ?: s[@"grep"];
@@ -3971,6 +3971,7 @@ static NSString *buildReadCallJSFromDict(NSDictionary *s, NSInteger maxC) {
     id sel = s[@"selector"] ?: s[@"scope"];
     if ([sel isKindOfClass:[NSString class]] && ((NSString *)sel).length > 0) opts[@"selector"] = (NSString *)sel;
     if (isStrictJsonTrue(s[@"main"])) opts[@"main"] = @YES;
+    if (isStrictJsonTrue(s[@"meta"])) opts[@"meta"] = @YES;
     id find = s[@"find"] ?: s[@"grep"];
     if ([find isKindOfClass:[NSString class]] && ((NSString *)find).length > 0) {
         opts[@"find"] = (NSString *)find;
@@ -4805,11 +4806,11 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableSet *bools = [NSMutableSet set];
         NSMutableDictionary *vals = [NSMutableDictionary dictionary];
         NSString *argErr = nil;
-        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--links", @"--forms", @"--buttons", @"--compact", @"--main"]],
+        NSMutableArray *pos = parseCmdArgs(args, 1, [NSSet setWithArray:@[@"--links", @"--forms", @"--buttons", @"--compact", @"--main", @"--meta"]],
             [NSSet setWithArray:@[@"--max", @"--selector", @"--scope", @"--find", @"--grep", @"--context"]], YES, bools, vals, nil, &argErr);
         if (!pos) return [CmdResult fail:argErr code:1];
         if (!validateLimitFlags(vals, &argErr)) return [CmdResult fail:argErr code:1];
-        if (pos.count < 1) return [CmdResult fail:@"Usage: safari-ctl read <target> [--max 12000] [--selector|--scope CSS] [--main] [--find|--grep STR] [--context N] [--links] [--forms] [--buttons] [--compact]" code:1];
+        if (pos.count < 1) return [CmdResult fail:@"Usage: safari-ctl read <target> [--max 12000] [--selector|--scope CSS] [--main] [--meta] [--find|--grep STR] [--context N] [--links] [--forms] [--buttons] [--compact]" code:1];
         NSString *target = pos[0];
         NSInteger maxChars = vals[@"--max"] ? [vals[@"--max"] integerValue] : 12000;
         BOOL links = [bools containsObject:@"--links"];
@@ -4817,6 +4818,7 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         BOOL buttons = [bools containsObject:@"--buttons"];
         BOOL compact = [bools containsObject:@"--compact"];
         BOOL useMain = [bools containsObject:@"--main"];
+        BOOL wantMeta = [bools containsObject:@"--meta"];
         NSString *sel = vals[@"--selector"] ?: vals[@"--scope"];
         NSString *findStr = vals[@"--find"] ?: vals[@"--grep"];
         NSInteger ctxLines = 2;
@@ -4829,12 +4831,13 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
         NSMutableDictionary *rOpts = [@{@"max": @(maxChars), @"links": @(links), @"forms": @(forms), @"buttons": @(buttons), @"compact": @(compact)} mutableCopy];
         if (sel.length > 0) rOpts[@"selector"] = sel;
         if (useMain) rOpts[@"main"] = @YES;
+        if (wantMeta) rOpts[@"meta"] = @YES;
         if (findStr.length > 0) { rOpts[@"find"] = findStr; rOpts[@"context"] = @(ctxLines); }
         NSString *optsJson = jsonEncode(rOpts, NO);
         NSString *call = [NSString stringWithFormat:@"window.__sctl.read(%@)", optsJson];
         int w = 1, t = 0, code = 0; NSString *err = nil;
         NSString *raw = nil;
-        BOOL hasScopeOrFind = (sel.length > 0 || useMain || findStr.length > 0);
+        BOOL hasScopeOrFind = (sel.length > 0 || useMain || wantMeta || findStr.length > 0);
         if (!links && !forms && !buttons && !hasScopeOrFind) {
             NSString *needFullTok = uniqueSentinel(@"NEED_FULL_READ");
             NSString *fastReadJs = buildFastInlineReadJS(maxChars, needFullTok);
@@ -4859,6 +4862,10 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
             NSString *title = [parsed[@"title"] isKindOfClass:[NSString class]] ? parsed[@"title"] : @"";
             NSString *url = [parsed[@"url"] isKindOfClass:[NSString class]] ? parsed[@"url"] : @"";
             NSString *txt = [parsed[@"text"] isKindOfClass:[NSString class]] ? parsed[@"text"] : @"";
+            NSString *metaDesc = [parsed[@"metaDescription"] isKindOfClass:[NSString class]] ? parsed[@"metaDescription"] : @"";
+            if (!findStr.length && metaDesc.length > 0 && [txt rangeOfString:metaDesc].location == NSNotFound) {
+                txt = txt.length > 0 ? [NSString stringWithFormat:@"meta: %@\n%@", metaDesc, txt] : [NSString stringWithFormat:@"meta: %@", metaDesc];
+            }
             NSString *trunc = [parsed[@"truncated"] boolValue] ? @" [truncated]" : @"";
             NSMutableString *out = [NSMutableString stringWithFormat:@"# %@ | %@%@\n%@", title, url, trunc, txt];
             NSArray *lArr = [parsed[@"links"] isKindOfClass:[NSArray class]] ? parsed[@"links"] : nil;
@@ -6042,6 +6049,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 int rc = cr[@"exitCode"] ? [cr[@"exitCode"] intValue] : 3;
                 NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": cr[@"failedStep"] ?: @0, @"steps": subReceipt, @"receipt": subReceipt} mutableCopy];
                 if (cr[@"error"]) failObj[@"error"] = cr[@"error"];
+                if (cr[@"blocked"]) failObj[@"blocked"] = cr[@"blocked"];
+                if (cr[@"reason"]) failObj[@"reason"] = cr[@"reason"];
+                if (cr[@"hint"]) failObj[@"hint"] = cr[@"hint"];
                 return [CmdResult rawErr:jsonEncode(failObj, NO) code:rc];
             }
             NSString *obsUrl = nil;
@@ -6312,6 +6322,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     int rc = cr[@"exitCode"] ? [cr[@"exitCode"] intValue] : 3;
                     NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": cr[@"failedStep"] ?: @(i), @"steps": receipt, @"receipt": receipt} mutableCopy];
                     if (cr[@"error"]) failObj[@"error"] = cr[@"error"];
+                    if (cr[@"blocked"]) failObj[@"blocked"] = cr[@"blocked"];
+                    if (cr[@"reason"]) failObj[@"reason"] = cr[@"reason"];
+                    if (cr[@"hint"]) failObj[@"hint"] = cr[@"hint"];
                     return [CmdResult rawErr:jsonEncode(failObj, NO) code:rc];
                 }
                 if (j < steps.count && subReceipt.count > 0) {
@@ -6678,7 +6691,12 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
                     int rc = ([r[@"blocked"] boolValue] || [r[@"ambiguous"] boolValue]) ? 4 : (([r[@"error"] isEqualToString:@"VERIFY_TIMEOUT"] || [r[@"error"] isEqualToString:@"BATCH_TIMEOUT"] || [r[@"error"] isEqualToString:@"TAB_CHANGED"]) ? 2 : 3);
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": r[@"error"] ?: @"STEP_FAILED", @"steps": receipt, @"receipt": receipt}, NO) code:rc];
+                    NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": @(i), @"reason": r[@"reason"] ?: r[@"error"] ?: @"STEP_FAILED", @"steps": receipt, @"receipt": receipt} mutableCopy];
+                    if ([r[@"blocked"] boolValue]) failObj[@"blocked"] = @YES;
+                    if ([r[@"blocked"] boolValue] && [r[@"reason"] isEqualToString:@"SUBMIT_GUARD"]) {
+                        failObj[@"hint"] = @"Pass --allow-submit on CLI AND \"allowSubmit\": true on this step";
+                    }
+                    return [CmdResult rawErr:jsonEncode(failObj, NO) code:rc];
                 }
             } else if ([op isEqualToString:@"fill"]) {
                 NSMutableDictionary *files = [NSMutableDictionary dictionary];
@@ -6691,9 +6709,20 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                         files[k] = fi;
                     }
                 }
-                BOOL stepAllow = allowSubmit && isStrictJsonTrue(s[@"allowSubmit"]);
-                NSString *baseCall = [NSString stringWithFormat:@"window.__sctl.fill(%@, %@, %@, %@)",
-                    jsonEncode(s[@"values"] ?: @{}, NO), jsonEncode(files, NO), jsonEncode(s[@"checks"] ?: @[], NO), stepAllow ? @"true" : @"false"];
+                BOOL hasInlineFillAction = ([s[@"click"] isKindOfClass:[NSString class]] && ((NSString *)s[@"click"]).length > 0) ||
+                                           ([s[@"press"] isKindOfClass:[NSString class]] && ((NSString *)s[@"press"]).length > 0);
+                NSString *baseCall = nil;
+                if (hasInlineFillAction) {
+                    NSMutableDictionary *st = [s mutableCopy];
+                    st[@"_stepIdx"] = @(i);
+                    if (files.count > 0) st[@"_filesData"] = files;
+                    baseCall = [NSString stringWithFormat:@"window.__sctl.runDomBatch(%@, %@)",
+                        jsonEncode(@[st], NO), allowSubmit ? @"true" : @"false"];
+                } else {
+                    BOOL stepAllow = allowSubmit && isStrictJsonTrue(s[@"allowSubmit"]);
+                    baseCall = [NSString stringWithFormat:@"window.__sctl.fill(%@, %@, %@, %@)",
+                        jsonEncode(s[@"values"] ?: @{}, NO), jsonEncode(files, NO), jsonEncode(s[@"checks"] ?: @[], NO), stepAllow ? @"true" : @"false"];
+                }
                 NSString *call = needBatchSettle
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
@@ -6702,7 +6731,18 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if (!raw) return batchFailResult(i, err, code);
                 id parsedObj = jsonParse(raw);
                 if (![parsedObj isKindOfClass:[NSDictionary class]]) return [CmdResult fail:@"Invalid JSON from batch fill" code:3];
-                NSMutableDictionary *r = [parsedObj mutableCopy];
+                NSDictionary *batchWrap = hasInlineFillAction ? (NSDictionary *)parsedObj : nil;
+                NSMutableDictionary *r = nil;
+                if (hasInlineFillAction) {
+                    NSArray *subRec = [batchWrap[@"receipt"] isKindOfClass:[NSArray class]] ? batchWrap[@"receipt"] : nil;
+                    if (subRec.count > 0 && [subRec.firstObject isKindOfClass:[NSDictionary class]]) {
+                        r = [subRec.firstObject mutableCopy];
+                    } else {
+                        r = [batchWrap mutableCopy];
+                    }
+                } else {
+                    r = [parsedObj mutableCopy];
+                }
                 if ([r[@"ok"] boolValue]) allowNavRebind = YES;
                 if ([r[@"ok"] boolValue] && s[@"verify"]) {
                     double stepLim = s[@"verifyTimeout"] ? [s[@"verifyTimeout"] doubleValue] : 5.0;
@@ -6721,7 +6761,19 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 r[@"step"] = @(i); r[@"op"] = op;
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt}, NO) code:3];
+                    int rc = (batchWrap && batchWrap[@"exitCode"]) ? [batchWrap[@"exitCode"] intValue] : (([r[@"blocked"] boolValue] || [r[@"ambiguous"] boolValue]) ? 4 : 3);
+                    NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt} mutableCopy];
+                    id errVal = (batchWrap && batchWrap[@"error"]) ? batchWrap[@"error"] : r[@"error"];
+                    if (errVal) failObj[@"error"] = errVal;
+                    if ([r[@"blocked"] boolValue] || [batchWrap[@"blocked"] boolValue]) failObj[@"blocked"] = @YES;
+                    id reasonVal = (batchWrap && batchWrap[@"reason"]) ? batchWrap[@"reason"] : r[@"reason"];
+                    if (reasonVal) failObj[@"reason"] = reasonVal;
+                    id hintVal = (batchWrap && batchWrap[@"hint"]) ? batchWrap[@"hint"] : nil;
+                    if (hintVal) failObj[@"hint"] = hintVal;
+                    else if ([failObj[@"blocked"] boolValue] && [failObj[@"reason"] isEqualToString:@"SUBMIT_GUARD"]) {
+                        failObj[@"hint"] = @"Pass --allow-submit on CLI AND \"allowSubmit\": true on this step";
+                    }
+                    return [CmdResult rawErr:jsonEncode(failObj, NO) code:rc];
                 }
                 if (!s[@"verify"] && i + 1 < steps.count && fillResultHasUnverified(r)) {
                     NSString *nextOp = [steps[i + 1][@"op"] isKindOfClass:[NSString class]] ? steps[i + 1][@"op"] : @"";
@@ -6753,8 +6805,13 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
                     int rc = [r[@"blocked"] boolValue] ? 4 : ((nowMono() >= batchDeadline) ? 2 : 3);
-                    NSString *reason = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : (r[@"error"] ?: @"SELECT_FAILED");
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"reason": reason, @"steps": receipt, @"receipt": receipt}, NO) code:rc];
+                    NSString *reason = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : (r[@"reason"] ?: r[@"error"] ?: @"SELECT_FAILED");
+                    NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": @(i), @"reason": reason, @"steps": receipt, @"receipt": receipt} mutableCopy];
+                    if ([r[@"blocked"] boolValue]) failObj[@"blocked"] = @YES;
+                    if ([r[@"blocked"] boolValue] && [r[@"reason"] isEqualToString:@"SUBMIT_GUARD"]) {
+                        failObj[@"hint"] = @"Pass --allow-submit on CLI AND \"allowSubmit\": true on this step";
+                    }
+                    return [CmdResult rawErr:jsonEncode(failObj, NO) code:rc];
                 }
             } else if ([op isEqualToString:@"press"]) {
                 BOOL stepAllow = allowSubmit && isStrictJsonTrue(s[@"allowSubmit"]);
@@ -6778,7 +6835,14 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 r[@"step"] = @(i); r[@"op"] = op;
                 [receipt addObject:r];
                 if (![r[@"ok"] boolValue]) {
-                    return [CmdResult rawErr:jsonEncode(@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt}, NO) code:[r[@"blocked"] boolValue] ? 4 : 3];
+                    NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": @(i), @"steps": receipt, @"receipt": receipt} mutableCopy];
+                    if (r[@"error"]) failObj[@"error"] = r[@"error"];
+                    if ([r[@"blocked"] boolValue]) failObj[@"blocked"] = @YES;
+                    if (r[@"reason"]) failObj[@"reason"] = r[@"reason"];
+                    if ([r[@"blocked"] boolValue] && [r[@"reason"] isEqualToString:@"SUBMIT_GUARD"]) {
+                        failObj[@"hint"] = @"Pass --allow-submit on CLI AND \"allowSubmit\": true on this step";
+                    }
+                    return [CmdResult rawErr:jsonEncode(failObj, NO) code:[r[@"blocked"] boolValue] ? 4 : 3];
                 }
             } else if ([op isEqualToString:@"scroll"]) {
                 NSString *baseCall = [NSString stringWithFormat:@"window.__sctl.scroll(%@, %ld)",

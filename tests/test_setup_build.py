@@ -631,6 +631,67 @@ class TestBuildAndSetup(unittest.TestCase):
             self.assertIn(f"{st['speedup_x']:.2f}x", plain)
             self.assertIn(f"{st['cost_delta_pct']:+.1f}% cost", plain)
 
+    def test_mac_agent_bench_head_to_head_parity(self) -> None:
+        import statistics
+
+        h2h_path = REPO / "benchmarks" / "mac_agent_bench" / "head_to_head_2026-12-29.json"
+        h2h_txt = h2h_path.read_text(encoding="utf-8")
+        self.assertNotIn("/Users/", h2h_txt)
+        h2h = json.loads(h2h_txt)
+        trials = h2h["trials"]
+        self.assertEqual(len(trials), 90)
+        for tr in trials:
+            self.assertNotIn("transcript", tr)
+            self.assertNotIn("agent_says", tr)
+
+        def recompute(rs: list[dict]) -> dict:
+            walls = [r["wall_s"] for r in rs]
+            costs = [r["cost_usd"] for r in rs]
+            turns = [r["turns"] for r in rs]
+            tcs = [r["tool_calls"] for r in rs]
+            return {
+                "n": len(rs),
+                "passed": sum(1 for r in rs if r["success"]),
+                "wall_median_s": round(statistics.median(walls), 2),
+                "wall_mean_s": round(statistics.mean(walls), 2),
+                "wall_max_s": round(max(walls), 2),
+                "cost_total_usd": round(sum(costs), 4),
+                "cost_median_usd": round(statistics.median(costs), 4),
+                "turns_total": sum(turns),
+                "turns_median": round(statistics.median(turns), 1),
+                "tool_calls_total": sum(tcs),
+                "focus_switches": sum(r["focus_switches"] for r in rs),
+                "cursor_moves": sum(r["cursor_moves"] for r in rs),
+                "cursor_travel_px": round(sum(r["cursor_travel_px"] for r in rs), 1),
+            }
+
+        for scope, pred in (
+            ("round1", lambda r: r["round"] == "R1"),
+            ("round2", lambda r: r["round"] == "R2"),
+            ("overall", lambda r: True),
+        ):
+            for tool in ("mac-use", "hunch-mcp"):
+                self.assertEqual(
+                    h2h["summary"][scope][tool],
+                    recompute([r for r in trials if pred(r) and r["tool"] == tool]),
+                    f"summary mismatch for {scope}/{tool}",
+                )
+
+        ov_m = h2h["summary"]["overall"]["mac-use"]
+        ov_h = h2h["summary"]["overall"]["hunch-mcp"]
+        for doc_rel in ("README.md", "benchmarks/mac_agent_bench/README.md"):
+            doc = (REPO / doc_rel).read_text(encoding="utf-8").replace("**", "")
+            self.assertIn(f"{ov_m['passed']} / {ov_m['n']} (100.0%)", doc, doc_rel)
+            self.assertIn(f"{ov_m['wall_median_s']:.2f} s", doc, doc_rel)
+            self.assertIn(f"{ov_m['wall_mean_s']:.2f} s", doc, doc_rel)
+            self.assertIn(f"{ov_h['wall_median_s']:.2f} s", doc, doc_rel)
+            self.assertIn(f"{ov_h['wall_mean_s']:.2f} s", doc, doc_rel)
+            self.assertIn(f"${ov_m['cost_total_usd']:.4f}", doc, doc_rel)
+            self.assertIn(f"${ov_m['cost_median_usd']:.4f}", doc, doc_rel)
+            self.assertIn(f"${ov_h['cost_total_usd']:.4f}", doc, doc_rel)
+            self.assertIn(f"${ov_h['cost_median_usd']:.4f}", doc, doc_rel)
+            self.assertIn(f"{ov_h['focus_switches']} / {ov_h['cursor_moves']}", doc, doc_rel)
+
     def test_realworld_ab_50_helpers(self) -> None:
         import sys
         ab_dir = str(REPO / "benchmarks" / "realworld_ab_50")

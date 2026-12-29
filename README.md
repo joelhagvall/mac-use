@@ -288,6 +288,21 @@ Earlier Apple M4 Pro baseline (120 Hz Safari, not re-run in the AC sweep).
 | Clipboard (`clip-ctl`), Finder tags (`mac-files-ctl`) | 5-10 ms | 36-242 ms |
 | Notifications (`mac-notify` `--dry-run` / live `osascript`) | ~6 ms / ~32 ms | ~36-150 ms |
 
+## `mac-agent-bench` head-to-head (`mac-use` vs `hunch-mcp`, 90 trials)
+
+In the third-party [`PrithviSeran/mac-agent-bench`](https://github.com/PrithviSeran/mac-agent-bench) suite (`d5cda36`, unmodified `run.py` with active `Quartz` cursor tracking, same Apple M4 Pro, same `sonnet` model, ABBA order across 6 Round 1 tasks at `n=5` and all 5 Round 2 complex tasks at `n=3`; 45 trials per tool, 90 total; raw data in [`head_to_head_2026-12-29.json`](benchmarks/mac_agent_bench/head_to_head_2026-12-29.json) and per-task tables + caveats in [`benchmarks/mac_agent_bench/README.md`](benchmarks/mac_agent_bench/README.md)):
+
+| Metric (45 trials each, 11 tasks) | `mac-use 0.1.14` | `hunch-mcp 0.8.2` | Delta |
+| --- | ---: | ---: | ---: |
+| Passed | **45 / 45 (100.0%)** | **45 / 45 (100.0%)** | 0.0 pp |
+| Median / mean wall time | **10.40 s** / **14.62 s** | 14.00 s / 23.78 s | **-25.7%** / **-38.5%** |
+| Total / median provider-billed cost | **$2.4497** / **$0.0198** | $4.6151 / $0.0487 | **-46.9%** / **-59.3%** |
+| Total turns / tool calls | **261** / **216** | 288 / 243 | **-9.4%** / **-11.1%** |
+| Focus switches / cursor moves | **0 / 0** (0 px) | 5 / 36 (4,454 px) | Zero disturbance |
+| Upfront MCP `tools/list` / runtime deps | **713 tok (6 tools)** / **0** | 4,964 tok (32 tools) / 40 Python pkgs | **7.0x smaller** |
+
+Excluded identically from both arms: `03-calendar-event` (upstream `setup.sh` timeout), `05-mail-draft`, `06-settings-reduce-motion`, `09-windows-halves`, and `11-spotify-play`. Individual tasks where `hunch-mcp` had lower median wall time (`02`, `17`, `19`) or lower total cost (`01`, `02`, `13`) are detailed in [`benchmarks/mac_agent_bench/README.md`](benchmarks/mac_agent_bench/README.md).
+
 ## Reproduce the benchmarks
 
 Requires macOS with Xcode Command Line Tools, Python 3, Node.js 22.12+, and Google Chrome (`--all` and `--kitsuvo` download Apple Silicon ARM64 binaries).

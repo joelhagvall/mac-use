@@ -18,6 +18,7 @@ CORE_BINS = [
     "mac-ax-ctl",
     "clip-ctl",
     "mac-files-ctl",
+    "mac-apps-ctl",
     "mac-notify",
     "mac-use-mcp",
 ]

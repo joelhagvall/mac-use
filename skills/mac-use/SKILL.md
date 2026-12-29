@@ -1,6 +1,6 @@
 ---
 name: mac-use
-description: "Native macOS browser and desktop automation CLIs and stdio MCP server (safari-ctl, chrome-ctl, mac-ax-ctl, clip-ctl, mac-files-ctl, mac-notify, mac-use-mcp). Use for logged-in Safari tabs, Chrome via CDP, native macOS apps via Accessibility, clipboard, Finder tags, and notifications instead of screenshot Computer Use or raw osascript."
+description: "Native macOS browser and desktop automation CLIs and stdio MCP server (safari-ctl, chrome-ctl, mac-ax-ctl, mac-apps-ctl, clip-ctl, mac-files-ctl, mac-notify, mac-use-mcp). Use for logged-in Safari tabs, Chrome via CDP, native macOS apps via Accessibility or background Notes/Reminders/Calendar/Mail drafts, file ops, clipboard, Finder tags, and notifications instead of screenshot Computer Use or raw osascript."
 ---
 
 # mac-use
@@ -13,8 +13,9 @@ If missing from `$PATH`, ask the user to install via Homebrew (`brew tap joelhag
 
 - **Logged-in browser tabs (background):** `safari-ctl`
 - **Isolated or headless Chrome (CDP):** `chrome-ctl`
-- **Native macOS apps or closed Shadow DOM:** `mac-ax-ctl`
-- **Clipboard, Finder tags, iWork export, notifications:** `clip-ctl`, `mac-files-ctl`, `mac-notify`
+- **Native macOS app GUIs or closed Shadow DOM:** `mac-ax-ctl`
+- **Focus-free Apple Notes, Reminders, Calendar, Mail drafts:** `mac-apps-ctl` (never deletes or sends)
+- **Background file ops, clipboard, Finder tags, iWork export, notifications:** `mac-files-ctl`, `clip-ctl`, `mac-notify`
 - **Fallback:** Use screenshot Computer Use only when an app exposes neither a DOM nor an Accessibility tree.
 
 ## High-leverage patterns
@@ -28,7 +29,7 @@ If missing from `$PATH`, ask the user to install via Homebrew (`brew tap joelhag
   - Independent tabs/URLs (`chrome-ctl`): `chrome-ctl parallel '[{"op":"open","url":"https://a.example","fast":true,"read":true,"main":true,"find":"a|b"},{"op":"open","url":"https://b.example","fast":true,"read":true,"rows":".card","limit":20}]' --compact`
 - **Native apps & files (`mac-ax-ctl`, `clip-ctl`, `mac-files-ctl`):** Use `mac-ax-ctl apps [App] --compact`, `set --replace <old> --with <new> --append <text> --compact` (atomic read-modify-write-verify), `get --field auto --compact`, `ocr --compact` (includes window header), `batch --no-activate --compact` (`click` with `optional:true`, `edit`, `get` with `field:"auto"`), `clip-ctl set-text`, and `mac-files-ctl tags-edit --add ... --rm ... --compact`.
 - **Goal verification & resume (`chrome-ctl`, `mac-ax-ctl`):** Add `--done-when <json>` (`text`/`absent`/`selector`/`url` on Chrome; `id`/`title`/`value`/`text`/`absent` on AX) and `--checkpoint <id>` to `batch` so failed workflows can be inspected (`inspect-resume <id> --compact`) and resumed (`resume <id>`) without re-running completed steps.
-- **MCP hosts:** Run `mac-use-mcp` for zero-dependency stdio MCP (5 tools, 501 tokens).
+- **MCP hosts:** Run `mac-use-mcp` for zero-dependency stdio MCP (6 tools, 713 tokens).
 
 ## Safety
 

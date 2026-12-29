@@ -1,7 +1,7 @@
 // mac-use-mcp: zero-dependency native macOS stdio MCP server for mac-use.
-// Exposes 5 compact tools (~501 tokens total tools/list) dispatching directly via
+// Exposes 6 compact tools (~713 tokens total tools/list) dispatching directly via
 // fork+execv (never /bin/sh) to sibling mac-use binaries (chrome-ctl, safari-ctl,
-// mac-ax-ctl, clip-ctl, mac-files-ctl, mac-notify).
+// mac-ax-ctl, mac-apps-ctl, clip-ctl, mac-files-ctl, mac-notify).
 //
 // Supports newline-delimited JSON-RPC 2.0 (MCP stdio transport).
 
@@ -26,7 +26,7 @@
 #include <unistd.h>
 
 #ifndef MAC_USE_VERSION
-#define MAC_USE_VERSION "0.1.13"
+#define MAC_USE_VERSION "0.1.14"
 #endif
 
 #define MAX_MCP_MSG_BYTES (4 * 1024 * 1024)
@@ -470,7 +470,7 @@ static bool initBinDir(void) {
 
 static bool resolveAllowedBinary(const char *name, char *outPath, size_t outSize) {
     static const char *const kAllowed[] = {
-        "chrome-ctl", "safari-ctl", "mac-ax-ctl", "clip-ctl", "mac-files-ctl", "mac-notify", NULL
+        "chrome-ctl", "safari-ctl", "mac-ax-ctl", "mac-apps-ctl", "clip-ctl", "mac-files-ctl", "mac-notify", NULL
     };
     bool ok = false;
     for (int i = 0; kAllowed[i]; i++) {
@@ -764,14 +764,15 @@ static int readMcpMessage(FILE *fp, Buf *out, bool *oversizedOut) {
     }
 }
 
-// ------------------------------------------------------------------ MCP tools schema (~501 tokens)
+// ------------------------------------------------------------------ MCP tools schema (~713 tokens)
 
 static const char *kToolsListJson =
     "{\"tools\":["
-    "{\"name\":\"browser\",\"description\":\"Drive Chrome (default, CDP) or Safari (logged-in tabs) in background via chrome-ctl/safari-ctl. Prefer --compact and batch (--done-when/--checkpoint/resume on chrome).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"backend\":{\"type\":\"string\",\"enum\":[\"chrome\",\"safari\"]},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"CLI args, e.g. ['open','https://example.com','--read','--main','--compact']\"},\"stdin\":{\"type\":\"string\",\"description\":\"Optional stdin for '-'\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
-    "{\"name\":\"desktop\",\"description\":\"Drive native macOS apps in background via mac-ax-ctl (AX tree, batch, --done-when, --checkpoint/resume, OCR, tile).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"CLI args, e.g. ['inspect','Notes','--compact']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
-    "{\"name\":\"clipboard\",\"description\":\"Read/write macOS clipboard text, HTML, images, or Finder files via clip-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
-    "{\"name\":\"files\",\"description\":\"Manage Finder tags and export Numbers/Pages/Keynote via mac-files-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"browser\",\"description\":\"Drive Chrome (default, CDP; run ['launch','--headless'] first if not running) or Safari (backend:'safari', live tabs) in background via chrome-ctl/safari-ctl. Prefer --compact and batch (--done-when/--checkpoint/resume on chrome).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"backend\":{\"type\":\"string\",\"enum\":[\"chrome\",\"safari\"]},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"CLI args, e.g. ['launch','--headless'] then ['open','https://example.com','--read','--main','--compact']\"},\"stdin\":{\"type\":\"string\",\"description\":\"Optional stdin for '-'\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"desktop\",\"description\":\"Drive native macOS app GUIs in background via mac-ax-ctl (AX tree, batch, --done-when, --checkpoint/resume, OCR, tile).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"CLI args, e.g. ['inspect','Notes','--compact']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"apps\",\"description\":\"Focus-free Apple Notes (list/get/create/edit --remove-line/--append-to-line --suffix/--replace --with/--body), Reminders (lists/list/create/create-many), Calendar (lists/events/create), and Mail drafts (mail draft; no delete/send) via mac-apps-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"e.g. ['notes','create','Title','body'] or ['reminders','create-many','[\\\"a\\\",\\\"b\\\"]','--list','L','--create-list']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"clipboard\",\"description\":\"Read/write macOS clipboard text (get --text, set-text), HTML, images, or Finder files via clip-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"files\",\"description\":\"Background file ops (ls, read, mkdir dir1 dir2..., mv [--rename-on-conflict -new] src... dst, cp; no delete), Finder tags, and iWork export via mac-files-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
     "{\"name\":\"notify\",\"description\":\"Send a macOS notification via mac-notify.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}}"
     "]}";
 
@@ -814,6 +815,8 @@ static void handleToolCall(const J *id, const J *params, double defaultTimeout) 
         }
     } else if (jStrEq(nameNode, "desktop")) {
         binName = "mac-ax-ctl";
+    } else if (jStrEq(nameNode, "apps")) {
+        binName = "mac-apps-ctl";
     } else if (jStrEq(nameNode, "clipboard")) {
         binName = "clip-ctl";
     } else if (jStrEq(nameNode, "files")) {
@@ -901,8 +904,12 @@ static void handleToolCall(const J *id, const J *params, double defaultTimeout) 
             bufAdd(&text, pr.err.p, pr.err.n);
         }
         if (text.n == 0) {
-            if (pr.exitCode == 0) bufStr(&text, "ok");
-            else {
+            if (pr.exitCode == 0) {
+                // G13: Preserve empty content for raw read commands (empty file / empty clipboard) instead of fabricating "ok".
+                bool rawReadCmd = (strcmp(binName, "mac-files-ctl") == 0 && ai >= 2 && strcmp(argv[1], "read") == 0) ||
+                                  (strcmp(binName, "clip-ctl") == 0 && ai >= 2 && strcmp(argv[1], "get") == 0);
+                if (!rawReadCmd) bufStr(&text, "ok");
+            } else {
                 char eb[48];
                 snprintf(eb, sizeof(eb), "%s exited with code %d", binName, pr.exitCode);
                 bufStr(&text, eb);
@@ -975,7 +982,7 @@ static void handleMessage(const char *raw, size_t rawLen, double defaultTimeout)
         bufJsonStr(&resp, proto, strlen(proto));
         bufStr(&resp, ",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"mac-use-mcp\",\"version\":");
         bufJsonStr(&resp, MAC_USE_VERSION, strlen(MAC_USE_VERSION));
-        bufStr(&resp, "},\"instructions\":\"Native background macOS automation (Chrome/Safari/AX/OCR/Clipboard/Files). Prefer --compact and batch (--done-when and --checkpoint/resume on chrome/desktop).\"}}");
+        bufStr(&resp, "},\"instructions\":\"Native focus-free macOS automation (Chrome/Safari, Apple Notes/Reminders/Calendar/Mail drafts via apps, file ops via files, AX GUI via desktop, clipboard). Prefer apps & files over desktop GUI for zero disturbance, and pass --compact.\"}}");
         (void)sendMcpMessage(resp.p, resp.n);
         bufFree(&resp);
     } else if (jStrEq(method, "ping")) {
@@ -1011,7 +1018,7 @@ static void printHelp(void) {
         "  mac-use-mcp --version         Print version JSON\n"
         "  mac-use-mcp --help            Show this help\n"
         "\n"
-        "Tools exposed (~501 tokens total): browser, desktop, clipboard, files, notify.\n"
+        "Tools exposed: browser, desktop, apps, clipboard, files, notify.\n"
         "Set MAC_USE_BIN_DIR to override sibling binary directory."
     );
 }

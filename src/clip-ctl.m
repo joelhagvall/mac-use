@@ -40,6 +40,13 @@ static NSString *resolvePayload(NSString *spec) {
     return spec ?: @"";
 }
 
+static BOOL isFlagToken(const char *s) {
+    if (!s || s[0] != '-' || s[1] == '\0') return NO;
+    if (strchr(s, ' ') != NULL || strchr(s, '\n') != NULL || strchr(s, '\r') != NULL) return NO;
+    if (s[1] == '-') return isalpha((unsigned char)s[2]);
+    return isalpha((unsigned char)s[1]);
+}
+
 static NSString *utf8Arg(const char *raw, NSString *label) {
     NSString *s = [NSString stringWithUTF8String:raw];
     if (!s) fail([NSString stringWithFormat:@"%@ is not valid UTF-8", label], 1);
@@ -149,7 +156,7 @@ int main(int argc, char **argv) {
             BOOL stopFlags = NO;
             for (int i = 2; i < argc; i++) {
                 if (!stopFlags && strcmp(argv[i], "--") == 0) { stopFlags = YES; continue; }
-                if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') {
+                if (!stopFlags && isFlagToken(argv[i])) {
                     fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
                 } else if (!spec) {
                     spec = utf8Arg(argv[i], @"Text");
@@ -157,8 +164,16 @@ int main(int argc, char **argv) {
                     fail([NSString stringWithFormat:@"Unexpected argument: %s", argv[i]], 1);
                 }
             }
-            if (!spec) fail(@"Usage: clip-ctl set-text <text|@file|->", 1);
+            BOOL implicitStdin = NO;
+            if (!spec) {
+                if (!isatty(STDIN_FILENO)) { spec = @"-"; implicitStdin = YES; }
+                else fail(@"Usage: clip-ctl set-text <text|@file|->", 1);
+            }
             NSString *plain = resolvePayload(spec);
+            // C4/G5: Reject empty implicit stdin (e.g. MCP call without stdin or /dev/null) before wiping clipboard.
+            if (implicitStdin && plain.length == 0) {
+                fail(@"Usage: clip-ctl set-text <text|@file|->", 1);
+            }
             [board clearContents];
             [board declareTypes:@[NSPasteboardTypeString] owner:nil];
             BOOL okPlain = [board setString:plain forType:NSPasteboardTypeString];
@@ -177,7 +192,7 @@ int main(int argc, char **argv) {
                     if (i + 1 >= argc) fail(@"--text requires a value", 1);
                     fallback = [NSString stringWithUTF8String:argv[++i]];
                     if (!fallback) fail(@"--text value is not valid UTF-8", 1);
-                } else if (!stopFlags && argv[i][0] == '-' && argv[i][1] != '\0') {
+                } else if (!stopFlags && isFlagToken(argv[i])) {
                     fail([NSString stringWithFormat:@"Unknown flag: %s", argv[i]], 1);
                 } else if (!spec) {
                     spec = [NSString stringWithUTF8String:argv[i]];

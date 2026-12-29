@@ -29,7 +29,7 @@ class MacUse < Formula
   test do
     ENV["SAFARI_CTL_NO_DAEMON"] = "1"
     ENV["MAC_AX_CTL_NO_DAEMON"] = "1"
-    %w[safari-ctl chrome-ctl mac-ax-ctl clip-ctl mac-files-ctl mac-notify mac-use-mcp].each do |tool|
+    %w[safari-ctl chrome-ctl mac-ax-ctl clip-ctl mac-files-ctl mac-apps-ctl mac-notify mac-use-mcp].each do |tool|
       assert_match(/#{Regexp.escape(tool)}/i, shell_output("#{bin}/#{tool} --help 2>&1"))
       ver = JSON.parse(shell_output("#{bin}/#{tool} --version"))
       assert_equal true, ver["ok"]

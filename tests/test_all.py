@@ -31,6 +31,7 @@ SAFARI_BIN = os.environ.get("SAFARI_BIN", str(BUILD_DIR / "safari-ctl"))
 RUNTIME_JS = os.environ.get("SAFARI_CTL_RUNTIME", str(REPO_ROOT / "src" / "safari-runtime.js"))
 CLIP_BIN = os.environ.get("CLIP_BIN", str(BUILD_DIR / "clip-ctl"))
 FILES_BIN = os.environ.get("FILES_BIN", str(BUILD_DIR / "mac-files-ctl"))
+APPS_BIN = os.environ.get("APPS_BIN", str(BUILD_DIR / "mac-apps-ctl"))
 NOTIFY_BIN = os.environ.get("NOTIFY_BIN", str(BUILD_DIR / "mac-notify"))
 MCP_BIN = os.environ.get("MAC_USE_MCP_BIN", str(BUILD_DIR / "mac-use-mcp"))
 CHROME_CTL_BIN = os.environ.get("CHROME_CTL_BIN", str(BUILD_DIR / "chrome-ctl"))
@@ -5348,6 +5349,7 @@ def test_cli_hygiene_and_version_contract():
         ("mac-ax-ctl", AX_BIN),
         ("clip-ctl", CLIP_BIN),
         ("mac-files-ctl", FILES_BIN),
+        ("mac-apps-ctl", APPS_BIN),
         ("mac-notify", NOTIFY_BIN),
         ("mac-use-mcp", MCP_BIN),
     ]
@@ -5449,6 +5451,8 @@ def test_cli_hygiene_and_version_contract():
         [CLIP_BIN, "set-html", "--bogus"],
         [CLIP_BIN, "unknown-cmd"],
         [FILES_BIN, "tags-add", "--bogus", "/tmp"],
+        [APPS_BIN, "--bogus"],
+        [APPS_BIN, "--version", "--bogus"],
         [MCP_BIN, "--bogus"],
         [MCP_BIN, "--version", "--bogus"],
         [MCP_BIN, "--timeout", "0"],
@@ -9610,9 +9614,9 @@ window._buyHits = 0;
             assert resps[1]["id"] == 2 and resps[1]["result"] == {}, resps[1]
             tools_res = resps[2]["result"]
             tool_names = [t["name"] for t in tools_res["tools"]]
-            assert tool_names == ["browser", "desktop", "clipboard", "files", "notify"], tool_names
+            assert tool_names == ["browser", "desktop", "apps", "clipboard", "files", "notify"], tool_names
             mcp_toks = math.ceil(len(json.dumps(tools_res).encode("utf-8")) / 4)
-            assert mcp_toks <= 514, f"mac-use-mcp tools/list bloated: {mcp_toks} tokens"
+            assert mcp_toks <= 740, f"mac-use-mcp tools/list bloated: {mcp_toks} tokens"
             assert resps[3]["result"]["isError"] is False and "Workflow Lab" in resps[3]["result"]["content"][0]["text"], resps[3]
             assert resps[4]["result"]["isError"] is True and "SUBMIT_GUARD" in resps[4]["result"]["content"][0]["text"], resps[4]
             assert resps[5]["result"]["isError"] is False, resps[5]
@@ -9889,6 +9893,129 @@ window._buyHits = 0;
             os.chmod(ax_done_path, 0o600)
             p_ax_done = run([AX_BIN, "resume", "done-cp"], env=ax_env, timeout=10)[0]
             assert p_ax_done.returncode == 0 and json.loads(p_ax_done.stdout).get("alreadyCompleted") is True, p_ax_done.stdout
+
+            # 8. v0.1.14: mac-files-ctl background file ops (ls/read/mkdir/mv/cp + conflict rename + no-clobber + no delete)
+            # and mac-apps-ctl safety/validation (no send/delete, date validation, MCP apps dispatch)
+            froot = os.path.join(td, "fops")
+            fsrc = os.path.join(froot, "inbox")
+            fdst = os.path.join(froot, "images")
+            assert run([FILES_BIN, "mkdir", fsrc, fdst, "--compact"], timeout=10)[0].returncode == 0
+            Path(os.path.join(fsrc, "a.png")).write_text("INBOX-A", encoding="utf-8")
+            Path(os.path.join(fsrc, "b.png")).write_text("INBOX-B", encoding="utf-8")
+            Path(os.path.join(fsrc, "note.txt")).write_text("hello åäö\nline2\n", encoding="utf-8")
+            Path(os.path.join(fdst, "a.png")).write_text("ORIG-A", encoding="utf-8")
+
+            p_ls = run([FILES_BIN, "ls", fsrc, "--ext", ".png"], timeout=10)[0]
+            ls_j = json.loads(p_ls.stdout)
+            assert p_ls.returncode == 0 and [e["name"] for e in ls_j["entries"]] == ["a.png", "b.png"], ls_j
+            p_rd = run([FILES_BIN, "read", os.path.join(fsrc, "note.txt"), "--compact"], timeout=10)[0]
+            assert p_rd.returncode == 0 and p_rd.stdout == "hello åäö\nline2\n", p_rd.stdout
+            # C8/G9: read --compact emits stderr truncation notice and preserves bytes past embedded NUL
+            p_rd_tr = run([FILES_BIN, "read", os.path.join(fsrc, "note.txt"), "--max-bytes", "5", "--compact"], timeout=10)[0]
+            assert p_rd_tr.returncode == 0 and p_rd_tr.stdout.strip() == "hello" and "truncated" in p_rd_tr.stderr, (p_rd_tr.stdout, p_rd_tr.stderr)
+            nul_file = os.path.join(fsrc, "nul.txt")
+            Path(nul_file).write_bytes(b"ab\x00cd\n")
+            p_rd_nul = subprocess.run([FILES_BIN, "read", nul_file, "--compact"], capture_output=True, timeout=10)
+            assert p_rd_nul.returncode == 0 and b"cd" in p_rd_nul.stdout, p_rd_nul.stdout
+            # C9/G8: ls --recursive --compact prints relative subdirectory paths
+            sub_a = os.path.join(froot, "sub1")
+            sub_b = os.path.join(froot, "sub2")
+            assert run([FILES_BIN, "mkdir", sub_a, sub_b], timeout=10)[0].returncode == 0
+            Path(os.path.join(sub_a, "dup.txt")).write_text("1", encoding="utf-8")
+            Path(os.path.join(sub_b, "dup.txt")).write_text("2", encoding="utf-8")
+            p_ls_rec = run([FILES_BIN, "ls", froot, "--recursive", "--compact"], timeout=10)[0]
+            assert p_ls_rec.returncode == 0 and "sub1/dup.txt\t" in p_ls_rec.stdout and "sub2/dup.txt\t" in p_ls_rec.stdout, p_ls_rec.stdout
+            # C10: Multi-source mv pre-validates ALL conflicts before moving ANY file (zero partial move!)
+            p_mv_part = run([FILES_BIN, "mv", os.path.join(fsrc, "b.png"), os.path.join(fsrc, "a.png"), fdst], timeout=10)[0]
+            assert p_mv_part.returncode == 3 and "FILE_EXISTS" in p_mv_part.stderr, (p_mv_part.returncode, p_mv_part.stderr)
+            assert Path(os.path.join(fsrc, "b.png")).exists() and not Path(os.path.join(fdst, "b.png")).exists()
+            # C10: Duplicate basenames across two source dirs with --rename-on-conflict both succeed without clobbering
+            dup_dst = os.path.join(froot, "dupdst")
+            assert run([FILES_BIN, "mkdir", dup_dst], timeout=10)[0].returncode == 0
+            p_mv_dup = run([FILES_BIN, "mv", "--rename-on-conflict", "-new", os.path.join(sub_a, "dup.txt"), os.path.join(sub_b, "dup.txt"), dup_dst], timeout=10)[0]
+            assert p_mv_dup.returncode == 0 and Path(os.path.join(dup_dst, "dup.txt")).read_text() == "1" and Path(os.path.join(dup_dst, "dup-new.txt")).read_text() == "2", (p_mv_dup.stdout, p_mv_dup.stderr)
+
+            # G13: 0-byte file read via MCP --compact preserves empty string "" (never fabricates "ok"!)
+            empty_file = os.path.join(fsrc, "empty.txt")
+            Path(empty_file).write_bytes(b"")
+            p_mcp_empty_rd = subprocess.run(
+                [mcp_bin],
+                input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "files", "arguments": {"args": ["read", empty_file, "--compact"]}}}) + "\n",
+                capture_output=True, text=True, env=env_base, timeout=10,
+            )
+            mcp_er = json.loads(p_mcp_empty_rd.stdout.strip())["result"]
+            assert p_mcp_empty_rd.returncode == 0 and mcp_er["isError"] is False and mcp_er["content"][0]["text"] == "", mcp_er
+
+            # G12: Case-insensitive APFS collision check (sub1/Case.txt + sub2/case.txt)
+            Path(os.path.join(sub_a, "Case.txt")).write_text("U", encoding="utf-8")
+            Path(os.path.join(sub_b, "case.txt")).write_text("L", encoding="utf-8")
+            ci_dst = os.path.join(froot, "cidst")
+            assert run([FILES_BIN, "mkdir", ci_dst], timeout=10)[0].returncode == 0
+            p_ci_mv = run([FILES_BIN, "mv", "--rename-on-conflict", "-new", os.path.join(sub_a, "Case.txt"), os.path.join(sub_b, "case.txt"), ci_dst], timeout=10)[0]
+            assert p_ci_mv.returncode == 0 and len(os.listdir(ci_dst)) == 2, (p_ci_mv.stdout, p_ci_mv.stderr, os.listdir(ci_dst))
+
+            # Regular-file guard rejects directories
+            assert run([FILES_BIN, "read", fsrc], timeout=10)[0].returncode == 1
+            # Refuses overwrite with exit 3 (FILE_EXISTS)
+            p_nc = run([FILES_BIN, "mv", os.path.join(fsrc, "a.png"), fdst], timeout=10)[0]
+            assert p_nc.returncode == 3 and "FILE_EXISTS" in p_nc.stderr, (p_nc.returncode, p_nc.stderr)
+            assert Path(os.path.join(fdst, "a.png")).read_text(encoding="utf-8") == "ORIG-A"
+            # --rename-on-conflict -new moves a.png -> a-new.png and b.png -> b.png without clobbering ORIG-A
+            p_mv = run([FILES_BIN, "mv", "--rename-on-conflict", "-new", os.path.join(fsrc, "a.png"), os.path.join(fsrc, "b.png"), fdst], timeout=10)[0]
+            assert p_mv.returncode == 0, (p_mv.returncode, p_mv.stdout, p_mv.stderr)
+            assert Path(os.path.join(fdst, "a.png")).read_text(encoding="utf-8") == "ORIG-A"
+            assert Path(os.path.join(fdst, "a-new.png")).read_text(encoding="utf-8") == "INBOX-A"
+            assert Path(os.path.join(fdst, "b.png")).read_text(encoding="utf-8") == "INBOX-B"
+            assert Path(os.path.join(fsrc, "note.txt")).exists()
+            # cp + no delete/rm command
+            p_cp = run([FILES_BIN, "cp", os.path.join(fsrc, "note.txt"), os.path.join(fdst, "note-copy.txt")], timeout=10)[0]
+            assert p_cp.returncode == 0 and Path(os.path.join(fdst, "note-copy.txt")).read_text(encoding="utf-8") == "hello åäö\nline2\n"
+            assert run([FILES_BIN, "rm", os.path.join(fsrc, "note.txt")], timeout=10)[0].returncode == 1
+            assert Path(os.path.join(fsrc, "note.txt")).exists()
+
+            # mac-apps-ctl safety guarantees: mail send blocked, notes/reminders/calendar delete blocked, G6 --body+line flags blocked, bad date rejected
+            assert run([APPS_BIN, "mail", "send", "--to", "a@b.com"], timeout=10)[0].returncode == 1
+            assert run([APPS_BIN, "notes", "delete", "Any"], timeout=10)[0].returncode == 1
+            assert run([APPS_BIN, "reminders", "delete", "Any"], timeout=10)[0].returncode == 1
+            assert run([APPS_BIN, "calendar", "delete", "Any"], timeout=10)[0].returncode == 1
+            assert run([APPS_BIN, "notes", "edit", "T", "--body", "hi", "--append-line", "x"], timeout=10)[0].returncode == 1
+            assert run([APPS_BIN, "calendar", "create", "T", "--calendar", "C", "--start", "not-a-date"], timeout=10)[0].returncode == 1
+            assert run([APPS_BIN, "calendar", "create", "T", "--calendar", "C", "--start", "2026-12-30T15:00", "--end", "2026-12-30T14:00"], timeout=10)[0].returncode == 1
+            # C4/G5: clip-ctl set-text with empty implicit stdin MUST NOT wipe clipboard, while non-empty implicit stdin and explicit '-' work!
+            p_clip_auto = subprocess.run([CLIP_BIN, "set-text"], input="auto-stdin-ok", capture_output=True, text=True, env=env_base, timeout=10)
+            assert p_clip_auto.returncode == 0 and run([CLIP_BIN, "get", "--text"], env=env_base, timeout=10)[0].stdout == "auto-stdin-ok", (p_clip_auto.returncode, p_clip_auto.stderr)
+            p_clip_empty = subprocess.run([CLIP_BIN, "set-text"], input="", capture_output=True, text=True, env=env_base, timeout=10)
+            assert p_clip_empty.returncode == 1 and run([CLIP_BIN, "get", "--text"], env=env_base, timeout=10)[0].stdout == "auto-stdin-ok", (p_clip_empty.returncode, p_clip_empty.stderr)
+            p_clip_exp_empty = subprocess.run([CLIP_BIN, "set-text", "-"], input="", capture_output=True, text=True, env=env_base, timeout=10)
+            assert p_clip_exp_empty.returncode == 0 and run([CLIP_BIN, "get", "--text"], env=env_base, timeout=10)[0].stdout == "", p_clip_exp_empty.stderr
+            # C12/G7: Horizontal rule '---' and markdown bullets are NOT rejected as flags in either clip-ctl or mac-apps-ctl!
+            p_clip_hr = run([CLIP_BIN, "set-text", "---\nhello"], env=env_base, timeout=10)[0]
+            assert p_clip_hr.returncode == 0 and run([CLIP_BIN, "get", "--text"], env=env_base, timeout=10)[0].stdout == "---\nhello", p_clip_hr.stderr
+            p_md_flag = run([APPS_BIN, "notes", "create", "T", "- milk\n- eggs", "--bogus-flag"], timeout=10)[0]
+            assert p_md_flag.returncode == 1 and "--bogus-flag" in p_md_flag.stderr, p_md_flag.stderr
+            p_hr_flag = run([APPS_BIN, "notes", "create", "T", "---\nbody", "--bogus-flag"], timeout=10)[0]
+            assert p_hr_flag.returncode == 1 and "--bogus-flag" in p_hr_flag.stderr, p_hr_flag.stderr
+            # C5/G2: Auto-stdin on mac-apps-ctl reminders create-many via MCP (invalid JSON proves implicit stdin was read, empty stdin gives usage error!)
+            p_mcp_cm_auto = subprocess.run(
+                [mcp_bin],
+                input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "apps", "arguments": {"args": ["reminders", "create-many"], "stdin": "not-json"}}}) + "\n",
+                capture_output=True, text=True, env=env_base, timeout=10,
+            )
+            assert "JSON array" in p_mcp_cm_auto.stdout, p_mcp_cm_auto.stdout
+            p_mcp_cm_empty = subprocess.run(
+                [mcp_bin],
+                input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "apps", "arguments": {"args": ["reminders", "create-many"]}}}) + "\n",
+                capture_output=True, text=True, env=env_base, timeout=10,
+            )
+            assert "Usage:" in p_mcp_cm_empty.stdout, p_mcp_cm_empty.stdout
+
+            p_mcp_apps = subprocess.run(
+                [mcp_bin],
+                input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "apps", "arguments": {"args": ["--version"]}}}) + "\n",
+                capture_output=True, text=True, env=env_base, timeout=10,
+            )
+            mcp_apps_r = json.loads(p_mcp_apps.stdout.strip())["result"]
+            assert p_mcp_apps.returncode == 0 and mcp_apps_r["isError"] is False and json.loads(mcp_apps_r["content"][0]["text"])["tool"] == "mac-apps-ctl", mcp_apps_r
         finally:
             ch.terminate()
             try: ch.wait(timeout=5)

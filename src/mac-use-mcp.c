@@ -784,6 +784,42 @@ static bool jStrEq(const J *v, const char *lit) {
 
 // ------------------------------------------------------------------ request dispatch
 
+static bool validateAllowedArgs(const J *id, const char *toolName, const J *argsObj, const char *const *allowed) {
+    for (const J *ch = argsObj->first; ch; ch = ch->next) {
+        if (!ch->key) continue;
+        bool ok = false;
+        for (size_t i = 0; allowed[i]; i++) {
+            if (strcmp(ch->key, allowed[i]) == 0) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) {
+            Buf msg = {0};
+            bufStr(&msg, "Unknown argument '");
+            size_t klen = strlen(ch->key);
+            if (klen > 64) {
+                bufAdd(&msg, ch->key, 64);
+                bufStr(&msg, "...");
+            } else {
+                bufAdd(&msg, ch->key, klen);
+            }
+            bufStr(&msg, "' for tool '");
+            bufStr(&msg, toolName);
+            bufStr(&msg, "' (allowed: ");
+            for (size_t i = 0; allowed[i]; i++) {
+                if (i > 0) bufStr(&msg, ", ");
+                bufStr(&msg, allowed[i]);
+            }
+            bufStr(&msg, ")");
+            sendJsonRpcError(id, -32602, msg.p ? msg.p : "Unknown tool argument");
+            bufFree(&msg);
+            return false;
+        }
+    }
+    return true;
+}
+
 static void handleToolCall(const J *id, const J *params, double defaultTimeout) {
     if (!params || params->type != J_OBJ) {
         sendJsonRpcError(id, -32602, "params must be an object");
@@ -800,8 +836,16 @@ static void handleToolCall(const J *id, const J *params, double defaultTimeout) 
         return;
     }
 
+    static const char *const kBrowserArgs[] = {"backend", "args", "stdin", "timeoutSec", NULL};
+    static const char *const kStdinToolArgs[] = {"args", "stdin", "timeoutSec", NULL};
+    static const char *const kBasicToolArgs[] = {"args", "timeoutSec", NULL};
+    const char *const *allowedArgs = NULL;
+    const char *toolLabel = NULL;
+
     const char *binName = NULL;
     if (jStrEq(nameNode, "browser")) {
+        toolLabel = "browser";
+        allowedArgs = kBrowserArgs;
         const J *bn = jGet(argsObj, "backend");
         if (!bn) {
             binName = "chrome-ctl";
@@ -814,17 +858,31 @@ static void handleToolCall(const J *id, const J *params, double defaultTimeout) 
             return;
         }
     } else if (jStrEq(nameNode, "desktop")) {
+        toolLabel = "desktop";
+        allowedArgs = kStdinToolArgs;
         binName = "mac-ax-ctl";
     } else if (jStrEq(nameNode, "apps")) {
+        toolLabel = "apps";
+        allowedArgs = kStdinToolArgs;
         binName = "mac-apps-ctl";
     } else if (jStrEq(nameNode, "clipboard")) {
+        toolLabel = "clipboard";
+        allowedArgs = kStdinToolArgs;
         binName = "clip-ctl";
     } else if (jStrEq(nameNode, "files")) {
+        toolLabel = "files";
+        allowedArgs = kBasicToolArgs;
         binName = "mac-files-ctl";
     } else if (jStrEq(nameNode, "notify")) {
+        toolLabel = "notify";
+        allowedArgs = kBasicToolArgs;
         binName = "mac-notify";
     } else {
         sendJsonRpcError(id, -32602, "Unknown tool name");
+        return;
+    }
+
+    if (!validateAllowedArgs(id, toolLabel, argsObj, allowedArgs)) {
         return;
     }
 

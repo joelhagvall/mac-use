@@ -3469,7 +3469,7 @@ static void printUsage(void) {
         "Commands: launch [--headless] [--profile DIR] [url], status, stop, pipe,\n"
         "          tabs [--compact], read [--selector CSS] [--rows CSS] [--limit N] [--main] [--meta] [--find STR] [--context N] [--compact], read-all [--compact],\n"
         "          snapshot [--selector CSS] [--main] [--query STR] [--compact] [--diff], snapshot-all [--compact],\n"
-        "          click [--double] [--heal] [--snapshot], select <t> <q> <opt> [--snapshot], check/uncheck <t> <q> [--snapshot],\n"
+        "          click [--css] [--double] [--heal] [--compact] [--snapshot], select <t> <q> <opt> [--snapshot], check/uncheck <t> <q> [--snapshot],\n"
         "          fill [<json>|--set K=V] [--press KEY] [--click Q] [--snapshot],\n"
         "          press [--meta|--ctrl|--alt|--shift] [--snapshot], scroll [--snapshot], batch [--done-when JSON] [--checkpoint ID] [--compact] [--snapshot], inspect-resume <id>, resume <id>, parallel [--compact], eval, wait,\n"
         "          screenshot [--selector CSS] [--full-page], click-xy, drag-xy (activates hidden tabs), obstacles, dismiss [--allow-submit],\n"
@@ -3587,6 +3587,17 @@ static void appendActionWarnings(Buf *pfx, const J *out, bool includeUnverified)
         if (dm && *dm) { bufStr(pfx, " "); jsonString(pfx, dm, strlen(dm)); }
         bufStr(pfx, "]");
     }
+}
+
+static int showCompactActionLine(const J *out, const char *lead) {
+    Buf pfx = {0};
+    if (lead && *lead) bufStr(&pfx, lead);
+    appendActionWarnings(&pfx, out, pfx.n > 0);
+    if (pfx.n > 0) outWrite(pfx.p, pfx.n);
+    else outStr("ok");
+    outChar('\n');
+    free(pfx.p);
+    return 0;
 }
 
 static int showCompactActionSnap(const J *out, const char *lead) {
@@ -6033,6 +6044,13 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (!wantSnap && !waitUntilStr) {
             J *out = runtimeCallDl(cl, target, &clickJs, NULL, true, timeoutStr ? (now() + cmdTimeout) : 0);
             free(clickJs.p);
+            if (!out) return fail();
+            if (compact && jTruthy(jGet(out, "ok"))) {
+                Buf lead = {0}; bufStr(&lead, "clicked:"); bufStr(&lead, jText(jGet(out, "clicked")));
+                int rc = showCompactActionLine(out, lead.p);
+                free(lead.p);
+                return rc;
+            }
             return showOk(out);
         }
         Buf snapJs = {0};
@@ -6045,6 +6063,12 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
             Buf lead = {0}; bufStr(&lead, "clicked:"); bufStr(&lead, jText(jGet(out, "clicked")));
             int rc = showCompactActionSnap(out, lead.p);
+            free(lead.p);
+            return rc;
+        }
+        if (compact) {
+            Buf lead = {0}; bufStr(&lead, "clicked:"); bufStr(&lead, jText(jGet(out, "clicked")));
+            int rc = showCompactActionLine(out, lead.p);
             free(lead.p);
             return rc;
         }
@@ -6081,6 +6105,12 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
             return showCompactActionSnap(out, NULL);
         }
+        if (compact) {
+            Buf lead = {0}; bufStr(&lead, "selected:"); bufStr(&lead, jText(jGet(out, "value")));
+            int rc = showCompactActionLine(out, lead.p);
+            free(lead.p);
+            return rc;
+        }
         return showOk(out);
     }
     if (!strcmp(cmd, "check") || !strcmp(cmd, "uncheck")) {
@@ -6115,6 +6145,12 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
         if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
             return showCompactActionSnap(out, NULL);
+        }
+        if (compact) {
+            Buf lead = {0}; bufStr(&lead, !strcmp(cmd, "check") ? "checked:" : "unchecked:"); bufStr(&lead, jText(jGet(out, "label")));
+            int rc = showCompactActionLine(out, lead.p);
+            free(lead.p);
+            return rc;
         }
         return showOk(out);
     }

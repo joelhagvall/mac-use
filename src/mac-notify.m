@@ -147,9 +147,21 @@ int main(int argc, char **argv) {
                     NSString *cwd = ([cwdObj isKindOfClass:[NSString class]] && [(NSString *)cwdObj length] > 0) ? [(NSString *)cwdObj lastPathComponent] : @"";
                     if (cwd.length > 0 && subtitle.length == 0) subtitle = cwd;
                     id msgObj = p[@"message"];
+                    id lastMsgObj = p[@"last_assistant_message"];
                     id titleObj = p[@"title"];
+                    NSString *lastMsgClean = @"";
+                    if ([lastMsgObj isKindOfClass:[NSString class]]) {
+                        NSArray<NSString *> *parts = [(NSString *)lastMsgObj componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                        NSMutableArray<NSString *> *nonEmpty = [NSMutableArray array];
+                        for (NSString *part in parts) {
+                            if (part.length > 0) [nonEmpty addObject:part];
+                        }
+                        lastMsgClean = [nonEmpty componentsJoinedByString:@" "];
+                    }
                     if ([msgObj isKindOfClass:[NSString class]] && [(NSString *)msgObj length] > 0) {
                         [message setString:truncateUnicodeSafe((NSString *)msgObj, 140)];
+                    } else if (message.length == 0 && lastMsgClean.length > 0) {
+                        [message setString:truncateUnicodeSafe(lastMsgClean, 140)];
                     } else if (message.length == 0 && [ev isEqualToString:@"Notification"]) {
                         NSString *nt = ([titleObj isKindOfClass:[NSString class]] && [(NSString *)titleObj length] > 0) ? (NSString *)titleObj : @"Needs your attention";
                         [message setString:truncateUnicodeSafe(nt, 140)];

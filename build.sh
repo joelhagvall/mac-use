@@ -62,7 +62,7 @@ clang -O3 -fobjc-arc -Wall -Wextra -framework Foundation \
   "$DIR/src/mac-files-ctl.m" -o "$BUILD_DIR/mac-files-ctl" &
 pids+=($!)
 
-clang -O3 -fobjc-arc -Wall -Wextra -framework Foundation \
+clang -O3 -fobjc-arc -Wall -Wextra -framework Foundation -framework EventKit -lsqlite3 \
   "-DMAC_USE_VERSION=\"$MAC_USE_VERSION\"" \
   "$DIR/src/mac-apps-ctl.m" -o "$BUILD_DIR/mac-apps-ctl" &
 pids+=($!)

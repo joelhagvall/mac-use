@@ -3397,8 +3397,8 @@
         }
         return { matches: inScope(r.el) ? [r.el] : [] };
       }
-      if (css) {
-        const all = queryAllDeep(q).filter(inScope);
+      const findByCss = (sel) => {
+        const all = queryAllDeep(sel).filter(inScope);
         const visActive = [];
         const active = [];
         for (let i = 0; i < all.length; i++) {
@@ -3408,6 +3408,10 @@
           }
         }
         return { matches: visActive.length > 0 ? visActive : (active.length > 0 ? active : all) };
+      };
+      if (css) return findByCss(q);
+      if (!literalText && typeof q === 'string' && q.startsWith('css:')) {
+        return findByCss(q.slice(4));
       }
       const re = compileMatcher(q, literalText);
       const qLower = String(q).trim().toLowerCase();
@@ -3514,6 +3518,10 @@
           '[role~="row" i], [role~="gridcell" i], [role~="listitem" i], [tabindex]:not([tabindex="-1"]), [onclick], [jsaction], th',
           true
         );
+      }
+      if (hits.length === 0 && !literalText && typeof q === 'string' &&
+          /^(?:#[A-Za-z_-]|[.][A-Za-z_-]|\[|[A-Za-z][A-Za-z0-9_-]*(?:#[A-Za-z_-]|[.][A-Za-z_-]|\[|\s*>\s*))/.test(q.trim())) {
+        return findByCss(q.trim());
       }
       return { matches: hits };
     };

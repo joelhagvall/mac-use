@@ -2,8 +2,10 @@
 // Focus-free (0 focus switches, 0 cursor moves): never calls activate(), never deletes user data, never sends mail.
 // All user data is passed via stdin-pipe JSON to static JXA scripts (immune to ARG_MAX and injection).
 
+#import <EventKit/EventKit.h>
 #import <Foundation/Foundation.h>
 #include <ctype.h>
+#include <sqlite3.h>
 #include <unistd.h>
 
 #ifndef MAC_USE_VERSION
@@ -220,7 +222,7 @@ static void printUsage(void) {
          "  mac-apps-ctl reminders create <title> [--list <name>] [--create-list] [--notes <text>] [--compact]\n"
          "  mac-apps-ctl reminders create-many [<json-array|->] [--list <name>] [--create-list] [--compact]\n"
          "  mac-apps-ctl calendar lists [--compact]\n"
-         "  mac-apps-ctl calendar events [--calendar <name>] [--days N] [--compact]  (base events; recurring series not expanded)\n"
+         "  mac-apps-ctl calendar events [--calendar <name>] [--days N] [--compact]  (EventKit/SQLite fast path, JXA fallback)\n"
          "  mac-apps-ctl calendar create <title> --calendar <name> --start <ISO|tomorrow 15:00>\n"
          "                                       [--end <ISO|tomorrow 15:30> | --duration <min>] [--create-calendar] [--notes <text>] [--compact]\n"
          "  mac-apps-ctl mail draft --to <addr> --subject <subj> [--body <text|->] [--cc <addr>] [--compact]\n"
@@ -558,6 +560,226 @@ static NSString *const kJxaMailDraft = @
 "  msg.save();"
 "  return JSON.stringify({ok: true, saved: true, sent: false, subject: String(p.subject), to: p.to});"
 "}";
+
+static NSString *iso8601UtcFromMs(double epochMs) {
+    static NSDateFormatter *df = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        df = [NSDateFormatter new];
+        df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        df.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        df.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss.SSS'Z'";
+    });
+    return [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:epochMs / 1000.0]] ?: @"";
+}
+
+static double cfSecToEpochMs(double cfSec, BOOL isFloating) {
+    static const double kCfEpoch = 978307200.0;
+    if (!isFloating) return (cfSec + kCfEpoch) * 1000.0;
+    NSDate *utcWall = [NSDate dateWithTimeIntervalSince1970:cfSec + kCfEpoch];
+    NSCalendar *utcCal = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    utcCal.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+    NSDateComponents *dc = [utcCal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay |
+                                               NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond)
+                                     fromDate:utcWall];
+    NSCalendar *locCal = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    locCal.timeZone = [NSTimeZone localTimeZone];
+    NSDate *localDate = [locCal dateFromComponents:dc];
+    return localDate ? ([localDate timeIntervalSince1970] * 1000.0) : ((cfSec + kCfEpoch) * 1000.0);
+}
+
+static NSDictionary *tryCalendarEventsEventKit(NSString *calName, double fromMs, double toMs, BOOL *notFoundOut) {
+    if (notFoundOut) *notFoundOut = NO;
+    const char *dbOverride = getenv("MAC_APPS_CALENDAR_DB");
+    if (dbOverride && *dbOverride) return nil;
+    if ([EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent] != EKAuthorizationStatusFullAccess) {
+        return nil;
+    }
+    EKEventStore *store = [[EKEventStore alloc] init];
+    NSArray<EKCalendar *> *targetCals = nil;
+    if (calName.length > 0) {
+        NSMutableArray<EKCalendar *> *matched = [NSMutableArray array];
+        for (EKCalendar *c in [store calendarsForEntityType:EKEntityTypeEvent]) {
+            if ([c.title isEqualToString:calName]) [matched addObject:c];
+        }
+        if (matched.count == 0) {
+            if (notFoundOut) *notFoundOut = YES;
+            return nil;
+        }
+        targetCals = matched;
+    }
+    NSDate *fromDate = [NSDate dateWithTimeIntervalSince1970:fromMs / 1000.0];
+    NSDate *toDate = [NSDate dateWithTimeIntervalSince1970:toMs / 1000.0];
+    NSPredicate *pred = [store predicateForEventsWithStartDate:fromDate endDate:toDate calendars:targetCals];
+    NSArray<EKEvent *> *ekEvents = [store eventsMatchingPredicate:pred] ?: @[];
+    NSArray<EKEvent *> *sorted = [ekEvents sortedArrayUsingComparator:^NSComparisonResult(EKEvent *a, EKEvent *b) {
+        NSComparisonResult r = [a.startDate compare:b.startDate];
+        if (r != NSOrderedSame) return r;
+        return [(a.title ?: @"") compare:(b.title ?: @"")];
+    }];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:sorted.count];
+    for (EKEvent *e in sorted) {
+        double sms = floor([e.startDate timeIntervalSince1970] * 1000.0);
+        double ems = e.endDate ? floor([e.endDate timeIntervalSince1970] * 1000.0) : sms;
+        if (ems > fromMs && sms <= toMs) {
+            [out addObject:@{
+                @"calendar": e.calendar.title ?: @"",
+                @"title": e.title ?: @"",
+                @"start": iso8601UtcFromMs(sms),
+                @"end": e.endDate ? iso8601UtcFromMs(ems) : @"",
+            }];
+        }
+    }
+    return @{@"ok": @YES, @"count": @(out.count), @"recurringExpanded": @YES, @"backend": @"eventkit", @"events": out};
+}
+
+static NSDictionary *tryCalendarEventsSqlite(NSString *calName, double fromMs, double toMs, BOOL *notFoundOut) {
+    if (notFoundOut) *notFoundOut = NO;
+    const char *envPath = getenv("MAC_APPS_CALENDAR_DB");
+    BOOL isOverride = (envPath && *envPath);
+    NSString *dbPath = isOverride
+        ? utf8Arg(envPath, @"MAC_APPS_CALENDAR_DB")
+        : [@"~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb" stringByExpandingTildeInPath];
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(dbPath.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return nil;
+    }
+    sqlite3_busy_timeout(db, 1000);
+
+    if (calName.length > 0) {
+        sqlite3_stmt *cst = NULL;
+        const char *csql = "SELECT 1 FROM Calendar c JOIN Store st ON st.ROWID = c.store_id "
+                           "WHERE COALESCE(st.disabled, 0) = 0 AND c.title = ? LIMIT 1";
+        if (sqlite3_prepare_v2(db, csql, -1, &cst, NULL) != SQLITE_OK) {
+            sqlite3_close(db);
+            return nil;
+        }
+        sqlite3_bind_text(cst, 1, calName.UTF8String, -1, SQLITE_TRANSIENT);
+        BOOL exists = (sqlite3_step(cst) == SQLITE_ROW);
+        sqlite3_finalize(cst);
+        if (!exists) {
+            sqlite3_close(db);
+            if (isOverride && notFoundOut) *notFoundOut = YES;
+            return nil;
+        }
+    }
+
+    static const double kCfEpoch = 978307200.0;
+    double padSec = 50400.0; // +/- 14h for timezone / floating-date boundary safety
+    double fromCf = (fromMs / 1000.0) - kCfEpoch - padSec;
+    double toCf = (toMs / 1000.0) - kCfEpoch + padSec;
+
+    NSMutableDictionary<NSString *, NSDictionary *> *dedup = [NSMutableDictionary dictionary];
+
+    // 1. Base events from CalendarItem (covers newly created events and non-cached future events).
+    NSString *itemSql = calName.length > 0
+        ? @"SELECT i.ROWID, COALESCE(c.title, ''), COALESCE(i.summary, ''), i.start_date, i.end_date, COALESCE(i.start_tz, ''), COALESCE(i.all_day, 0) "
+           "FROM CalendarItem i JOIN Calendar c ON c.ROWID = i.calendar_id JOIN Store st ON st.ROWID = c.store_id "
+           "WHERE i.entity_type = 2 AND COALESCE(st.disabled, 0) = 0 AND c.title = ? "
+           "AND i.start_date IS NOT NULL AND COALESCE(i.end_date, i.start_date) > ? AND i.start_date <= ?"
+        : @"SELECT i.ROWID, COALESCE(c.title, ''), COALESCE(i.summary, ''), i.start_date, i.end_date, COALESCE(i.start_tz, ''), COALESCE(i.all_day, 0) "
+           "FROM CalendarItem i JOIN Calendar c ON c.ROWID = i.calendar_id JOIN Store st ON st.ROWID = c.store_id "
+           "WHERE i.entity_type = 2 AND COALESCE(st.disabled, 0) = 0 AND COALESCE(st.type, 0) != 6 "
+           "AND i.start_date IS NOT NULL AND COALESCE(i.end_date, i.start_date) > ? AND i.start_date <= ?";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, itemSql.UTF8String, -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return nil;
+    }
+    int bi = 1;
+    if (calName.length > 0) sqlite3_bind_text(st, bi++, calName.UTF8String, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(st, bi++, fromCf);
+    sqlite3_bind_double(st, bi++, toCf);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        long long evId = sqlite3_column_int64(st, 0);
+        const char *cRaw = (const char *)sqlite3_column_text(st, 1);
+        const char *tRaw = (const char *)sqlite3_column_text(st, 2);
+        double sd = sqlite3_column_double(st, 3);
+        BOOL hasEnd = (sqlite3_column_type(st, 4) != SQLITE_NULL);
+        double ed = hasEnd ? sqlite3_column_double(st, 4) : sd;
+        const char *tzRaw = (const char *)sqlite3_column_text(st, 5);
+        int allDay = sqlite3_column_int(st, 6);
+        BOOL isFloating = (allDay != 0) || (tzRaw && strcmp(tzRaw, "_float") == 0);
+        double sms = floor(cfSecToEpochMs(sd, isFloating));
+        double ems = floor(cfSecToEpochMs(ed, isFloating));
+        if (ems > fromMs && sms <= toMs) {
+            NSString *k = [NSString stringWithFormat:@"%lld:%.0f", evId, sms];
+            dedup[k] = @{
+                @"_sms": @(sms),
+                @"calendar": cRaw ? [NSString stringWithUTF8String:cRaw] : @"",
+                @"title": tRaw ? [NSString stringWithUTF8String:tRaw] : @"",
+                @"start": iso8601UtcFromMs(sms),
+                @"end": hasEnd ? iso8601UtcFromMs(ems) : @"",
+            };
+        }
+    }
+    sqlite3_finalize(st);
+
+    // 2. Best-effort merge from OccurrenceCache (captures expanded recurring occurrences cached by Calendar.app).
+    // OccurrenceCache stores real UTC epoch instants already adjusted for local all-day boundaries.
+    NSString *occSql = calName.length > 0
+        ? @"SELECT DISTINCT oc.event_id, COALESCE(c.title, ''), COALESCE(i.summary, ''), oc.occurrence_start_date, oc.occurrence_end_date "
+           "FROM OccurrenceCache oc JOIN CalendarItem i ON i.ROWID = oc.event_id "
+           "JOIN Calendar c ON c.ROWID = oc.calendar_id JOIN Store st ON st.ROWID = c.store_id "
+           "WHERE i.entity_type = 2 AND COALESCE(st.disabled, 0) = 0 AND c.title = ? "
+           "AND oc.occurrence_start_date IS NOT NULL AND COALESCE(oc.occurrence_end_date, oc.occurrence_start_date) > ? AND oc.occurrence_start_date <= ?"
+        : @"SELECT DISTINCT oc.event_id, COALESCE(c.title, ''), COALESCE(i.summary, ''), oc.occurrence_start_date, oc.occurrence_end_date "
+           "FROM OccurrenceCache oc JOIN CalendarItem i ON i.ROWID = oc.event_id "
+           "JOIN Calendar c ON c.ROWID = oc.calendar_id JOIN Store st ON st.ROWID = c.store_id "
+           "WHERE i.entity_type = 2 AND COALESCE(st.disabled, 0) = 0 AND COALESCE(st.type, 0) != 6 "
+           "AND oc.occurrence_start_date IS NOT NULL AND COALESCE(oc.occurrence_end_date, oc.occurrence_start_date) > ? AND oc.occurrence_start_date <= ?";
+    sqlite3_stmt *ost = NULL;
+    if (sqlite3_prepare_v2(db, occSql.UTF8String, -1, &ost, NULL) == SQLITE_OK) {
+        int obi = 1;
+        if (calName.length > 0) sqlite3_bind_text(ost, obi++, calName.UTF8String, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_double(ost, obi++, fromCf);
+        sqlite3_bind_double(ost, obi++, toCf);
+        while (sqlite3_step(ost) == SQLITE_ROW) {
+            long long evId = sqlite3_column_int64(ost, 0);
+            const char *cRaw = (const char *)sqlite3_column_text(ost, 1);
+            const char *tRaw = (const char *)sqlite3_column_text(ost, 2);
+            double sd = sqlite3_column_double(ost, 3);
+            BOOL hasEnd = (sqlite3_column_type(ost, 4) != SQLITE_NULL);
+            double ed = hasEnd ? sqlite3_column_double(ost, 4) : sd;
+            double sms = floor(cfSecToEpochMs(sd, NO));
+            double ems = floor(cfSecToEpochMs(ed, NO));
+            if (ems > fromMs && sms <= toMs) {
+                NSString *k = [NSString stringWithFormat:@"%lld:%.0f", evId, sms];
+                if (!dedup[k]) {
+                    dedup[k] = @{
+                        @"_sms": @(sms),
+                        @"calendar": cRaw ? [NSString stringWithUTF8String:cRaw] : @"",
+                        @"title": tRaw ? [NSString stringWithUTF8String:tRaw] : @"",
+                        @"start": iso8601UtcFromMs(sms),
+                        @"end": hasEnd ? iso8601UtcFromMs(ems) : @"",
+                    };
+                }
+            }
+        }
+        sqlite3_finalize(ost);
+    }
+
+    sqlite3_close(db);
+
+    NSArray<NSDictionary *> *sorted = [dedup.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSComparisonResult r = [(NSNumber *)a[@"_sms"] compare:(NSNumber *)b[@"_sms"]];
+        if (r != NSOrderedSame) return r;
+        r = [(NSString *)a[@"calendar"] compare:(NSString *)b[@"calendar"]];
+        if (r != NSOrderedSame) return r;
+        return [(NSString *)a[@"title"] compare:(NSString *)b[@"title"]];
+    }];
+    NSMutableArray *events = [NSMutableArray arrayWithCapacity:sorted.count];
+    for (NSDictionary *row in sorted) {
+        [events addObject:@{
+            @"calendar": row[@"calendar"],
+            @"title": row[@"title"],
+            @"start": row[@"start"],
+            @"end": row[@"end"],
+        }];
+    }
+    return @{@"ok": @YES, @"count": @(events.count), @"recurringExpanded": @NO, @"backend": @"sqlite", @"events": events};
+}
 
 // ------------------------------------------------------------------ CLI entry
 
@@ -915,9 +1137,22 @@ int main(int argc, char **argv) {
                 NSDate *now = [NSDate date];
                 double fromMs = floor([now timeIntervalSince1970] * 1000.0);
                 double toMs = fromMs + (double)days * 86400000.0;
-                NSMutableDictionary *p = [@{@"fromMs": @(fromMs), @"toMs": @(toMs)} mutableCopy];
-                if (calName.length > 0) p[@"calendar"] = calName;
-                NSDictionary *res = runJxaJson(kJxaCalendarEvents, p);
+                BOOL notFound = NO;
+                NSDictionary *res = tryCalendarEventsEventKit(calName, fromMs, toMs, &notFound);
+                if (!res && notFound) {
+                    fail([NSString stringWithFormat:@"Calendar not found: %@", calName], 3);
+                }
+                if (!res) {
+                    res = tryCalendarEventsSqlite(calName, fromMs, toMs, &notFound);
+                    if (!res && notFound) {
+                        fail([NSString stringWithFormat:@"Calendar not found: %@", calName], 3);
+                    }
+                }
+                if (!res) {
+                    NSMutableDictionary *p = [@{@"fromMs": @(fromMs), @"toMs": @(toMs)} mutableCopy];
+                    if (calName.length > 0) p[@"calendar"] = calName;
+                    res = runJxaJson(kJxaCalendarEvents, p);
+                }
                 if (compact) {
                     NSArray *evs = res[@"events"];
                     for (NSDictionary *e in evs) {

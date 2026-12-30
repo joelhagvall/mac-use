@@ -57,4 +57,5 @@ jobs:
             test_v017_visual_healing_and_reliability \
             test_v019_spa_batch_scoping_and_guards \
             test_v0111_floor_upgrades_and_silent_bug_fixes \
-            test_v0112_mcp_done_when_and_resumable_checkpoints
+            test_v0112_mcp_done_when_and_resumable_checkpoints \
+            test_v0116_ergonomics_and_calendar_fast_path

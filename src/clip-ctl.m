@@ -140,6 +140,7 @@ int main(int argc, char **argv) {
                 }
             }
             puts(jsonStr(@{
+                @"ok": @YES,
                 @"types": types,
                 @"hasText": txt ? @YES : @NO,
                 @"textLength": @(txt.length),

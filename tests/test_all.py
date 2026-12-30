@@ -10074,6 +10074,231 @@ window._buyHits = 0;
     return f"v0.1.12 mac-use-mcp ({mcp_toks} tok, NDJSON+JSON-RPC-strict+fuzz+timeout+guard) + chrome/ax done-when & resumable checkpoints ok"
 
 
+def test_v0116_ergonomics_and_calendar_fast_path():
+    """Verify v0.1.16 fixes: click auto-CSS + compact output, MCP strict arg keys, SQLite calendar fast path, clip-ctl ok:true, mac-notify last_assistant_message."""
+    import sqlite3, urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    chrome_bin = os.environ.get("CHROME_CTL_BIN") or str(BUILD_DIR / "chrome-ctl")
+    mcp_bin = os.environ.get("MAC_USE_MCP_BIN") or str(BUILD_DIR / "mac-use-mcp")
+    chrome_app = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+    # 1. chrome-ctl --help advertises --css and --compact on click
+    h_ch = run([chrome_bin, "--help"])[0]
+    assert h_ch.returncode == 0 and "click [--css]" in h_ch.stdout and "[--compact]" in h_ch.stdout, h_ch.stdout
+
+    # 2. clip-ctl info returns ok: true
+    clip_env = dict(os.environ, CLIP_CTL_PASTEBOARD=f"mac-use-v0116-{os.getpid()}")
+    p_ci = subprocess.run([CLIP_BIN, "info"], capture_output=True, text=True, env=clip_env, timeout=10)
+    assert p_ci.returncode == 0, p_ci.stderr
+    ci_data = json.loads(p_ci.stdout)
+    assert ci_data.get("ok") is True, ci_data
+
+    # 3. mac-notify --hook reads last_assistant_message, collapses whitespace, preserves precedence & fallbacks
+    p_hk_last = run([NOTIFY_BIN, "--hook", "--dry-run"], input_text=json.dumps({
+        "hook_event_name": "Stop",
+        "cwd": "/tmp/mac-use",
+        "last_assistant_message": "  Line one\n\n\tLine two  ",
+    }))[0]
+    assert p_hk_last.returncode == 0 and json.loads(p_hk_last.stdout)["message"] == "Line one Line two", p_hk_last.stdout
+
+    p_hk_prec = run([NOTIFY_BIN, "--hook", "--dry-run"], input_text=json.dumps({
+        "hook_event_name": "Stop",
+        "message": "Explicit message",
+        "last_assistant_message": "Should be ignored",
+    }))[0]
+    assert p_hk_prec.returncode == 0 and json.loads(p_hk_prec.stdout)["message"] == "Explicit message", p_hk_prec.stdout
+
+    p_hk_cli = run([NOTIFY_BIN, "--hook", "--dry-run", "CLI override"], input_text=json.dumps({
+        "hook_event_name": "Stop",
+        "last_assistant_message": "Should be ignored",
+    }))[0]
+    assert p_hk_cli.returncode == 0 and json.loads(p_hk_cli.stdout)["message"] == "CLI override", p_hk_cli.stdout
+
+    p_hk_blank = run([NOTIFY_BIN, "--hook", "--dry-run"], input_text=json.dumps({
+        "hook_event_name": "Stop",
+        "last_assistant_message": "   \n\t  ",
+    }))[0]
+    assert p_hk_blank.returncode == 0 and json.loads(p_hk_blank.stdout)["message"] == "Done, waiting for you", p_hk_blank.stdout
+
+    p_hk_non_str = run([NOTIFY_BIN, "--hook", "--dry-run"], input_text=json.dumps({
+        "hook_event_name": "Stop",
+        "last_assistant_message": 12345,
+    }))[0]
+    assert p_hk_non_str.returncode == 0 and json.loads(p_hk_non_str.stdout)["message"] == "Done, waiting for you", p_hk_non_str.stdout
+
+    # 4. mac-use-mcp rejects unknown argument keys cleanly (-32602) without falling back to default backend
+    mcp_reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "browser", "arguments": {"engine": "firefox", "args": ["--version"]}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "files", "arguments": {"stdin": "nope", "args": ["--version"]}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "notify", "arguments": {"backend": "safari", "args": ["--version"]}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "desktop", "arguments": {"k" * 90: 1, "args": ["--version"]}}},
+    ]
+    mcp_env = dict(os.environ, MAC_USE_BIN_DIR=str(BUILD_DIR))
+    p_mcp = subprocess.run(
+        [mcp_bin],
+        input="\n".join(json.dumps(r) for r in mcp_reqs) + "\n",
+        capture_output=True, text=True, env=mcp_env, timeout=10,
+    )
+    assert p_mcp.returncode == 0, p_mcp.stderr
+    mcp_resps = [json.loads(ln) for ln in p_mcp.stdout.strip().splitlines()]
+    assert len(mcp_resps) == 4, mcp_resps
+    assert mcp_resps[0]["error"]["code"] == -32602 and "'engine'" in mcp_resps[0]["error"]["message"] and "backend" in mcp_resps[0]["error"]["message"], mcp_resps[0]
+    assert mcp_resps[1]["error"]["code"] == -32602 and "'stdin'" in mcp_resps[1]["error"]["message"], mcp_resps[1]
+    assert mcp_resps[2]["error"]["code"] == -32602 and "'backend'" in mcp_resps[2]["error"]["message"], mcp_resps[2]
+    assert mcp_resps[3]["error"]["code"] == -32602 and "..." in mcp_resps[3]["error"]["message"], mcp_resps[3]
+
+    # 5. mac-apps-ctl calendar events SQLite fast path (timed, floating, OccurrenceCache dedup, disabled/reminders filtering, missing calendar)
+    with tempfile.TemporaryDirectory(prefix="mac-use-caldb-") as td:
+        db_path = Path(td) / "Calendar.sqlitedb"
+        con = sqlite3.connect(str(db_path))
+        con.executescript("""
+            CREATE TABLE Store (ROWID INTEGER PRIMARY KEY, name TEXT, type INTEGER, disabled INTEGER);
+            CREATE TABLE Calendar (ROWID INTEGER PRIMARY KEY, store_id INTEGER, title TEXT, flags INTEGER, supported_entity_types INTEGER);
+            CREATE TABLE CalendarItem (
+                ROWID INTEGER PRIMARY KEY, calendar_id INTEGER, summary TEXT,
+                start_date REAL, end_date REAL, start_tz TEXT, all_day INTEGER, entity_type INTEGER
+            );
+            CREATE TABLE OccurrenceCache (
+                event_id INTEGER, calendar_id INTEGER, occurrence_start_date REAL, occurrence_end_date REAL
+            );
+        """)
+        cf_epoch = 978307200.0
+        now_cf = time.time() - cf_epoch
+        con.executemany("INSERT INTO Store VALUES (?, ?, ?, ?)", [
+            (1, "iCloud", 2, 0),
+            (2, "DisabledAcct", 2, 1),
+            (3, "Reminders", 6, 0),
+        ])
+        con.executemany("INSERT INTO Calendar VALUES (?, ?, ?, ?, ?)", [
+            (10, 1, "Work", 0, 4),
+            (11, 1, "Personal", 0, 4),
+            (12, 2, "Hidden", 0, 4),
+            (13, 3, "Scheduled Reminders", 4, 4),
+        ])
+        t1_s, t1_e = now_cf + 3600.0, now_cf + 7200.0
+        t2_s, t2_e = now_cf + 10800.0, now_cf + 14400.0
+        old_s, old_e = now_cf - 86400.0 * 30, now_cf - 86400.0 * 30 + 3600.0
+        rec_s, rec_e = now_cf + 1800.0, now_cf + 5400.0
+        con.executemany("INSERT INTO CalendarItem VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+            (100, 10, "Standup", t1_s, t1_e, "UTC", 0, 2),
+            (101, 11, "Dentist", t2_s, t2_e, "UTC", 0, 2),
+            (102, 12, "DisabledEvent", t1_s, t1_e, "UTC", 0, 2),
+            (103, 13, "ReminderEvent", t1_s, t1_e, "UTC", 0, 2),
+            (104, 10, "WeeklySync", old_s, old_e, "UTC", 0, 2),
+            (105, 10, "NotAnEvent", t1_s, t1_e, "UTC", 0, 3),
+        ])
+        # Duplicate row for 100 (must dedup with CalendarItem) + recurring occurrence for 104 (must merge!)
+        con.executemany("INSERT INTO OccurrenceCache VALUES (?, ?, ?, ?)", [
+            (100, 10, t1_s, t1_e),
+            (100, 10, t1_s, t1_e),
+            (104, 10, rec_s, rec_e),
+        ])
+        con.commit()
+        con.close()
+
+        cal_env = dict(os.environ, MAC_APPS_CALENDAR_DB=str(db_path))
+        p_all = subprocess.run([APPS_BIN, "calendar", "events", "--days", "3"], capture_output=True, text=True, env=cal_env, timeout=10)
+        assert p_all.returncode == 0, p_all.stderr
+        d_all = json.loads(p_all.stdout)
+        assert d_all["ok"] is True and d_all["backend"] == "sqlite", d_all
+        titles = [e["title"] for e in d_all["events"]]
+        assert titles == ["WeeklySync", "Standup", "Dentist"], d_all
+
+        p_work = subprocess.run([APPS_BIN, "calendar", "events", "--calendar", "Work", "--days", "3", "--compact"], capture_output=True, text=True, env=cal_env, timeout=10)
+        assert p_work.returncode == 0 and "WeeklySync" in p_work.stdout and "Standup" in p_work.stdout and "Dentist" not in p_work.stdout, p_work.stdout
+
+        p_miss = subprocess.run([APPS_BIN, "calendar", "events", "--calendar", "NoSuchCal", "--days", "3"], capture_output=True, text=True, env=cal_env, timeout=10)
+        assert p_miss.returncode == 3 and "Calendar not found" in p_miss.stderr, (p_miss.returncode, p_miss.stderr)
+
+    # 6. chrome-ctl click auto-CSS (#id, .cls, [data-t], css:), SUBMIT_GUARD on auto-CSS, --text guard, and standalone --compact
+    html = """<!doctype html><html><head><title>v0116</title></head><body>
+      <button id="go" class="go-cls" data-t="go-attr" onclick="document.getElementById('out').textContent='GO'">Run Action</button>
+      <button id="lit-hash" onclick="document.getElementById('out').textContent='HASH1'">#1</button>
+      <button id="pay" onclick="document.getElementById('out').textContent='PAID'">Pay $49</button>
+      <button id="al" onclick="alert('Hi!'); document.getElementById('out').textContent='AL'">AlertBtn</button>
+      <select id="sel"><option value="a">A</option><option value="b">B</option></select>
+      <label><input id="cb" type="checkbox"> Archive</label>
+      <div id="out">Init</div>
+    </body></html>"""
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a): pass
+
+    if not os.path.exists(chrome_app):
+        return "v0.1.16 non-Chrome checks ok (Chrome not installed)"
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cdp_port = free_port()
+    with _temp_chrome_dir("macuse-v0116-") as td:
+        ch = subprocess.Popen(
+            [chrome_app, f"--remote-debugging-port={cdp_port}", f"--user-data-dir={os.path.join(td, 'prof')}",
+             "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            dl = time.monotonic() + 15.0
+            while time.monotonic() < dl:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/version", timeout=0.5) as resp:
+                        if resp.status == 200: break
+                except Exception:
+                    time.sleep(0.05)
+
+            def cc(*args):
+                return run([chrome_bin, "--port", str(cdp_port), *args], timeout=20)[0]
+
+            p_open = cc("open", f"http://127.0.0.1:{srv_port}/", "--wait")
+            assert p_open.returncode == 0, p_open.stderr
+
+            # Auto-CSS without --css: #id, .class, [attr], css:#id
+            for q in ("#go", ".go-cls", "[data-t='go-attr']", "css:#go"):
+                p_ck = cc("click", "active", q, "--settle", "immediate", "--compact")
+                assert p_ck.returncode == 0 and p_ck.stdout.strip() == "clicked:Run Action", (q, p_ck.returncode, p_ck.stdout, p_ck.stderr)
+
+            # Literal text button "#1" still matches by text
+            p_h1 = cc("click", "active", "#1", "--settle", "immediate", "--compact")
+            assert p_h1.returncode == 0 and p_h1.stdout.strip() == "clicked:#1", (p_h1.stdout, p_h1.stderr)
+
+            # --text disables auto-CSS fallback so "#go" does NOT match button with text "Run Action"
+            p_lit = cc("click", "active", "#go", "--text", "--settle", "immediate")
+            assert p_lit.returncode == 3 and json.loads(p_lit.stdout).get("error") == "NOT_FOUND", (p_lit.returncode, p_lit.stdout)
+
+            # SUBMIT_GUARD still blocks auto-CSS "#pay" without --allow-submit!
+            p_pay = cc("click", "active", "#pay", "--settle", "immediate")
+            assert p_pay.returncode == 3 and json.loads(p_pay.stdout).get("reason") == "SUBMIT_GUARD", (p_pay.returncode, p_pay.stdout)
+
+            # Standalone --compact on click with alert auto-dismiss, select, check, uncheck
+            p_al = cc("click", "active", "#al", "--compact")
+            assert p_al.returncode == 0 and "clicked:AlertBtn" in p_al.stdout and "[dialog-dismissed:alert" in p_al.stdout, p_al.stdout
+
+            p_sel = cc("select", "active", "#sel", "b", "--compact")
+            assert p_sel.returncode == 0 and p_sel.stdout.strip() == "selected:b", p_sel.stdout
+
+            p_ch = cc("check", "active", "#cb", "--compact")
+            assert p_ch.returncode == 0 and p_ch.stdout.strip().startswith("checked:"), p_ch.stdout
+
+            p_unch = cc("uncheck", "active", "#cb", "--compact")
+            assert p_unch.returncode == 0 and p_unch.stdout.strip().startswith("unchecked:"), p_unch.stdout
+        finally:
+            ch.terminate()
+            try: ch.wait(timeout=5)
+            except subprocess.TimeoutExpired: ch.kill()
+            srv.shutdown()
+            srv.server_close()
+
+    return "v0.1.16 auto-CSS click + standalone --compact + MCP strict keys + SQLite calendar + clip ok + notify last_assistant_message ok"
+
+
 if __name__ == "__main__":
     print(f"Testing AX_BIN={AX_BIN}")
     print(f"Testing SAFARI_BIN={SAFARI_BIN}")
@@ -10119,6 +10344,7 @@ if __name__ == "__main__":
     test("v0.1.9 mac-ax-ctl batch & click --inspect --compact --diff", test_v019_ax_batch_and_click_diff)
     test("v0.1.11 floor upgrades & silent SPA bug fixes", test_v0111_floor_upgrades_and_silent_bug_fixes, ci=True)
     test("v0.1.12 mac-use-mcp + done-when + resumable checkpoints", test_v0112_mcp_done_when_and_resumable_checkpoints, ci=True)
+    test("v0.1.16 ergonomics, strict MCP args & SQLite calendar fast path", test_v0116_ergonomics_and_calendar_fast_path, ci=True)
     test("harness-retro regressions (flags/fill-css/js/wait/TSV-parity/H1-py)", test_harness_retro_regressions)
 
     test("native CLIs + custom SHARE_DIR isolated install", test_standalone_native_clis_and_custom_install)

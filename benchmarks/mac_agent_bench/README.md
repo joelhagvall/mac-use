@@ -1,36 +1,30 @@
-# Running `mac-use` in `mac-agent-bench`
+# mac-use in mac-agent-bench
 
-[`PrithviSeran/mac-agent-bench`](https://github.com/PrithviSeran/mac-agent-bench) evaluates macOS computer-use MCP servers on a real Mac for task success, latency, provider-billed cost, and focus/cursor disturbance (`0·0` = zero focus switches and zero cursor moves).
+The [adapter](adapter.json) runs the six-tool C server, `mac-use-mcp`. The trials below measure whole agent tasks. For Blood's `parallel` and `workflow`, see [MCP request timings](../../BENCHMARKS.md#blood-mcp).
 
-## Setup
+## Run the 11 tasks
 
-1. Install `mac-use` (including `mac-use-mcp`, `mac-files-ctl`, and `mac-apps-ctl`):
+Use a [test account](SETUP_TEST_ACCOUNT.md). The tasks change notes, reminders, files and clipboard contents. The benchmark makes billable model calls. Install [mac-agent-bench](https://github.com/PrithviSeran/mac-agent-bench) and run these commands from the mac-use checkout. Replace the benchmark path with your checkout.
 
-   ```sh
-   INSTALL=1 ./build.sh
-   ```
+```bash
+WITH_BLOOD=0 INSTALL=1 ./build.sh
+export PATH="$HOME/.local/bin:$PATH"
+bench_dir=/path/to/mac-agent-bench
+cp benchmarks/mac_agent_bench/adapter.json "$bench_dir/adapters/mac-use.json"
+cd "$bench_dir"
+caffeinate -i python3 run.py --tool mac-use --model sonnet --tasks 01,02,04,12,13,14 --runs 5
+caffeinate -i python3 run.py --tool mac-use --model sonnet --tasks 15,16,17,18,19 --runs 3
+```
 
-   Ensure `~/.local/bin` is on your `PATH` (or edit `command` in `adapter.json` to `~/.local/bin/mac-use-mcp`).
+For the second comparison, use three runs for both task sets. Enable Quartz in the Python environment to track focus switches and cursor movement. In the tables, `0·0` means neither occurred.
 
-2. Copy [`adapter.json`](adapter.json) into your `mac-agent-bench` checkout:
+## Test conditions
 
-   ```sh
-   cp benchmarks/mac_agent_bench/adapter.json /path/to/mac-agent-bench/adapters/mac-use.json
-   ```
+Both comparisons used an Apple M4 Pro on AC power, macOS 27.3.1, Sonnet in Claude Code 2.1.358 and the unmodified benchmark at `d5cda36`. Quartz tracked the cursor. Calendar setup timed out on task 03. We excluded Mail drafts (05), Reduce Motion (06), closing TextEdit windows (09) and Spotify playback (11) on the shared machine.
 
-3. Run the benchmark:
+## mac-use 0.1.14 and hunch-mcp 0.8.2
 
-   ```sh
-   cd /path/to/mac-agent-bench
-   PATH="$HOME/.local/bin:$PATH" caffeinate -i python3 run.py --tool mac-use --model sonnet --tasks 01,02,04,12,13,14 --runs 5
-   PATH="$HOME/.local/bin:$PATH" caffeinate -i python3 run.py --tool mac-use --model sonnet --tasks 15,16,17,18,19 --runs 3
-   ```
-
-## Head-to-head: `mac-use 0.1.14` vs `hunch-mcp 0.8.2` (90 trials, ABBA)
-
-Measured on the same Apple M4 Pro (macOS 27.3.1, AC power, `caffeinate -i`), same model (`sonnet` via Claude Code `2.1.358`), same unmodified `PrithviSeran/mac-agent-bench` (`d5cda36`) `run.py` with active `Quartz` (`pyobjc-framework-quartz`) focus and cursor tracking, in ABBA order (`R1 mac-use -> R1 hunch-mcp -> R2 hunch-mcp -> R2 mac-use`). Raw sanitized per-trial data: [`head_to_head_2026-12-29.json`](head_to_head_2026-12-29.json).
-
-### Overall summary (45 trials each, 90 total)
+The [90 trials](head_to_head_2026-12-29.json) used ABBA order. mac-use ran first in round one and last in round two.
 
 | Metric | `mac-use 0.1.14` | `hunch-mcp 0.8.2` | Delta |
 | --- | ---: | ---: | ---: |
@@ -69,17 +63,15 @@ Measured on the same Apple M4 Pro (macOS 27.3.1, AC power, `caffeinate -i`), sam
 | `19-dedup-clipboard` | 3/3 / 10.20 s / 9.50 s / **$0.0610** / **12t** / `0·0` | 3/3 / **8.20 s** / **8.27 s** / $0.0920 / 13t / `0·0` |
 | **Round 2 total (15 trials)** | **15/15 / 10.40 s / 19.88 s / $1.1863 / 96t / `0·0`** | **15/15 / 14.40 s / 32.63 s / $2.6746 / 84t / `2·9`** |
 
-### Caveats and where `hunch-mcp` wins
+### Where hunch-mcp led
 
-- **Individual task wins for `hunch-mcp 0.8.2`:** lower median wall time on `02-notes-list` (`6.80 s` vs `8.30 s`), `17-grocery-edit` (`49.20 s` vs `51.50 s`, also fewer turns: `17` vs `36` due to one 17-turn `mac-use` trial), and `19-dedup-clipboard` (`8.20 s` vs `10.20 s`); lower total cost on `01-files-sort` (`$0.3326` vs `$0.6126`, where 2 of 5 `mac-use` trials hit cold prompt-cache writes at `~$0.26` while median cost was `$0.031` vs `$0.075`), `02-notes-list` (`$0.0870` vs `$0.0996`), and `13-clipboard-to-reminder` (`$0.1208` vs `$0.1213`).
-- **Prompt-cache spikes:** upstream `mac-agent-bench/run.py` runs `claude -p` with default settings, so occasional 5-minute prompt-cache expirations add `~$0.25` to single trials in both arms (4 trials for `mac-use`, 10 trials for `hunch-mcp`). Median per-trial cost (`$0.0198` vs `$0.0487`, `-59.3%`) is unaffected by those spikes.
-- **Excluded tasks (identical for both arms):** `03-calendar-event` hit `setup-failed` in upstream `setup.sh` (Calendar cold-start timed out before the agent ran); `05-mail-draft` (requires configured Mail.app), `06-settings-reduce-motion` (mutates live accessibility pref), `09-windows-halves` (quits open TextEdit windows with `saving no`), and `11-spotify-play` (plays live audio) were excluded to avoid altering live workstation state.
+Hunch had a lower median time for listing notes, editing groceries and deduplicating the clipboard. It also cost less in total for sorting files, listing notes and copying the clipboard to a reminder.
 
-## Head-to-head: `mac-use 0.1.15` vs `Godspeed 2.2.3` vs `Faster Mac Use 1.1.0` (99 trials, `n=3`)
+A cold prompt cache added about $0.25 to four mac-use trials and ten Hunch trials. Two of five mac-use file sorts hit that cost. On that task mac-use had the lower median cost ($0.031 versus $0.075) and the higher total ($0.6126 versus $0.3326).
 
-Measured on the same Apple M4 Pro (macOS 27.3.1, AC power, `caffeinate -i`), same model (`sonnet` via Claude Code `2.1.358`), same unmodified `PrithviSeran/mac-agent-bench` (`d5cda36`) `run.py` with active `Quartz` focus and cursor tracking across the same 11 tasks (`01,02,04,12,13,14,15,16,17,18,19`) at `n=3` (33 trials per tool, 99 valid trials total). Raw sanitized per-trial data: [`head_to_head_fmu_godspeed_2026-12-29.json`](head_to_head_fmu_godspeed_2026-12-29.json).
+## mac-use 0.1.15, Godspeed 2.2.3 and Faster Mac Use 1.1.0
 
-### Overall summary (33 trials each, 99 total)
+The [99 trials](head_to_head_fmu_godspeed_2026-12-29.json) cover three runs per task and server.
 
 | Metric | `mac-use 0.1.15` | `godspeed 2.2.3` | `faster-mac-use 1.1.0` |
 | --- | ---: | ---: | ---: |
@@ -95,9 +87,11 @@ Measured on the same Apple M4 Pro (macOS 27.3.1, AC power, `caffeinate -i`), sam
 | Upfront MCP `tools/list` schema | **6 tools / 738 tokens** | 17 tools / 5,662 tokens | 4 tools / 2,966 tokens |
 | Runtime dependencies / license | **0 (native) / MIT** | 0 (10 MB Swift) / MIT | 12 Python pkgs / AGPL-3.0 |
 
-*`faster-mac-use` total cost (`$17.2093`) is a floor because 1 timed-out trial (`01-files-sort` pass 1) reported `cost_usd: null` (that timeout also recorded 58 turns / 25 tool calls; excluding it, FMU logged 596 turns / 564 tool calls across its 32 completed trials).
+\* One Faster Mac Use file sort timed out without reporting cost. The total is a lower bound. Counts include the timed-out trial's 58 turns and 25 calls.
 
-### Per-task breakdown (11 tasks x `n=3`)
+### Per-task breakdown
+
+Each cell gives passes, median time, total cost, focus switches and cursor moves.
 
 | Task | Round | `mac-use 0.1.15` | `godspeed 2.2.3` | `faster-mac-use 1.1.0` |
 | --- | --- | --- | --- | --- |
@@ -113,17 +107,14 @@ Measured on the same Apple M4 Pro (macOS 27.3.1, AC power, `caffeinate -i`), sam
 | `18-reminders-per-file` | R2 | **3/3 · 18.0s · $0.34 · 0·0** | 3/3 · 33.8s · $1.08 · 0·0 | 3/3 · 256.1s · $4.72 · 5·0 |
 | `19-dedup-clipboard` | R2 | **3/3 · 7.8s · $0.07 · 0·0** | 0/3 · 35.9s · $0.71 · 0·0 | 1/3 · 95.0s · $1.21 · 0·0 |
 
-### Caveats and competitor wins (3-way sweep)
+### Results and limitations
 
-- **Individual task wins:** `godspeed 2.2.3` beat `mac-use` on `17-grocery-edit` (`26.8 s` / `$0.29` vs `53.7 s` / `$0.58`, both `3/3` and `0·0`). On `14-web-heading`, `faster-mac-use` had a lower all-trial median (`27.1 s` vs `35.4 s`), driven by two failed trials (`25.6 s` and `27.1 s`; its single passing trial took `89.6 s`, `1/3` pass vs `3/3`).
-- **Godspeed browser setup:** `godspeed` (`98f53e6`) was built from source (`swift build -c release --product OpenComputerUse`) and launched with the exact background flags from `scripts/godspeed-mcp` (`OPEN_COMPUTER_USE_BACKGROUND_ONLY=1`, `OPEN_COMPUTER_USE_FOCUS_BORROW=0`, `OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=0`). Its optional third-party Chrome extension (`open-browser-use`) was not installed, which directly affects `14-web-heading` (`0/3`); excluding `14-web-heading`, Godspeed passed `25/30` (`83.3%`, `$7.43`).
-- **Execution order and FMU clean re-run of passes 2 and 3:** Run across 3 passes with varied tool order (not fully counterbalanced: pass 1 `mac-use -> fmu -> godspeed`, pass 2 `godspeed -> fmu -> mac-use`, pass 3 `fmu -> godspeed -> mac-use`). FMU's menu-bar `[USER_STOPPED]` kill-switch tripped by the end of pass 1 and blocked all 22 FMU calls in passes 2-3; those blocked runs were discarded, `fmu --resume` was executed, and FMU passes 2 and 3 were cleanly re-run sequentially last (`8/11` and `7/11`, matching pass 1's `7/11`). Note: pass 1 trial 1 of `19-dedup-clipboard` (`10.4 s`, 3 turns, 2 tool calls) occurred right before the blocked passes and its raw stream was deleted during temp cleanup before review, so an early `[USER_STOPPED]` on that single trial cannot be ruled out (if excluded, FMU is `22/32 = 68.8%` with `1/2` on `19-dedup-clipboard`, leaving all conclusions unchanged).
-- **Same 5 excluded tasks:** `03`, `05`, `06`, `09`, and `11` were excluded identically from all tools on this personal workstation.
+Godspeed completed all three grocery edits in a median of 26.8 s against 53.7 s for mac-use. Faster Mac Use recorded a lower median on the web heading task, but two of its three runs failed. Its successful run took 89.6 s.
 
-## Running all 16 tasks x 5 in a dedicated macOS test account and submitting upstream
+Godspeed used build `98f53e6` with `OPEN_COMPUTER_USE_BACKGROUND_ONLY=1`, `OPEN_COMPUTER_USE_FOCUS_BORROW=0` and `OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=0`. The optional Chrome extension was absent. Godspeed failed all three web heading runs and passed 25 of the other 30 trials.
 
-To run all 16 tasks (`01`-`06`, `09`, `11`-`19`) five times against current competitor versions (`hunch-mcp`, `@steipete/peekaboo`, `cua-driver`) without touching personal workstation state:
+The run order varied across passes. Faster Mac Use stopped accepting calls after pass one. We discarded those 22 blocked attempts, ran `fmu --resume` and repeated passes two and three last. The final clipboard trial in pass one may also have been affected. Its raw stream was unavailable for review. Excluding that trial gives 22 passes in 32 trials.
 
-1. Follow [`SETUP_TEST_ACCOUNT.md`](SETUP_TEST_ACCOUNT.md) to create a clean `benchuser` account with Mail, Calendar, Spotify, Claude Code, and macOS Accessibility/Automation/Screen Recording permissions.
-2. Execute [`run_full_16x5.sh`](run_full_16x5.sh) (supports `--dry-run`; runs alternating ABBA rounds for the 15 automated tasks unattended under `caffeinate -i` and guides the manual TCC reset for `06-settings-reduce-motion` in the same alternating order), which calls [`summarize_results.py`](summarize_results.py) to emit a sanitized JSON summary and Markdown scorecard.
-3. Paste the resulting scorecard into [`PR_DRAFT.md`](PR_DRAFT.md) and open a PR adding `adapters/mac-use.json` to `PrithviSeran/mac-agent-bench`.
+## Run all 16 tasks
+
+Follow [test account setup](SETUP_TEST_ACCOUNT.md). Preview the schedule with [run_full_16x5.sh](run_full_16x5.sh) and `--dry-run`. After the run, [summarize_results.py](summarize_results.py) produces a scorecard for the [adapter PR template](PR_DRAFT.md).

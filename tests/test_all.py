@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures
+import gc
 import json
 import os
 import shutil
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 import zlib
 from pathlib import Path
 
@@ -94,6 +96,26 @@ def _resolve_chrome_bin() -> str | None:
     return None
 
 
+def _stop_fixture(proc, *, timeout):
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=timeout)
+
+
+def _finish_pipe(proc, *, timeout):
+    # Send EOF and drain both streams before waiting, even for verbose errors.
+    try:
+        _, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate(timeout=timeout)
+        raise
+    assert proc.returncode == 0, (proc.returncode, err)
+
+
 def test(name, fn, *, ci: bool = False):
     """Runs fn; --ci selects headless-safe tests, and test names on the command line filter further."""
     global passed, failed
@@ -103,7 +125,20 @@ def test(name, fn, *, ci: bool = False):
     if SELECTED_TESTS and fn.__name__ not in SELECTED_TESTS:
         return
     try:
-        detail = fn()
+        # A warning raised by a file or socket finalizer is normally ignored
+        # even with -W error. Collect cycles while we can still name the test.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            detail = fn()
+            gc.collect()
+        leaks = []
+        for warning in caught:
+            if issubclass(warning.category, ResourceWarning):
+                leaks.append(str(warning.message))
+            else:
+                warnings.showwarning(warning.message, warning.category, warning.filename, warning.lineno)
+        if leaks:
+            raise AssertionError(f"{len(leaks)} ResourceWarning(s): {leaks[0]}")
         passed += 1
         suffix = f" ({detail})" if detail else ""
         print(f"PASS  {name}{suffix}")
@@ -134,7 +169,7 @@ def write_band_png(path: str, width: int, rows_rgb: list[tuple[int, int, int]]) 
 
 
 def read_png_rgba_rows(path: str) -> tuple[int, int, list[bytes]]:
-    data = open(path, "rb").read()
+    data = Path(path).read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     off = 8
     w = h = 0
@@ -301,7 +336,7 @@ def test_ax_live_fixture():
             while not os.path.exists(pid_file) and time.time() < deadline:
                 time.sleep(0.05)
             assert os.path.exists(pid_file), "AX fixture did not start"
-            pid = open(pid_file).read().strip()
+            pid = Path(pid_file).read_text().strip()
             time.sleep(0.2)
 
             p, ms_insp = run([AX_BIN, "inspect", f"pid:{pid}", "--all-panes"])
@@ -334,7 +369,7 @@ def test_ax_live_fixture():
             got = json.loads(p_get.stdout)
             assert got["value"] == "Nordic åäö quote 300", got
 
-            j = json.loads(open(journal).read())
+            j = json.loads(Path(journal).read_text())
             assert j["result"] == "Nordic åäö quote 300" and j["events"] == "1", j
 
             p_miss, _ = run([AX_BIN, "click", f"pid:{pid}", "NonExistentBtn999", "--no-activate", "--all-panes"])
@@ -342,11 +377,7 @@ def test_ax_live_fixture():
 
             return f"inspect {ms_insp:.0f}ms, click {ms_clk:.0f}ms, get {ms_get:.0f}ms, --no-verify=false, events=1"
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            _stop_fixture(proc, timeout=3)
 
 
 def test_ax_onscreen_rows_and_click_inspect():
@@ -434,27 +465,35 @@ def test_ax_onscreen_rows_and_click_inspect():
             # Exact upper-edge coordinates x == w and y == h MUST fail bounds check with exit 1
             assert run([AX_BIN, "click-xy", str(sh["w"]), "10", "--app", app, "--window", "AX Test Fixture", "--dry-run"])[0].returncode == 1
             assert run([AX_BIN, "click-xy", "10", str(sh["h"]), "--app", app, "--window", "AX Test Fixture", "--dry-run"])[0].returncode == 1
-            # Dry-run click-xy & drag-xy --app translate window-relative (20, 20) to screen coords (x+20, y+20)
-            p_cxy, _ = run([AX_BIN, "click-xy", "20", "20", "--app", app, "--window", "AX Test Fixture", "--dry-run"])
+            # Test coordinate translation independently of the OCR fallback
+            # for unlabeled pixels. The blind canvas below exercises that guard.
+            layout = json.loads(Path(journal).read_text())
+            start, end = layout["subjectPoint"], layout["amountPoint"]
+            assert start[0] != end[0] and start[1] != end[1], (start, end)
+            xy = [str(v) for v in start]
+            target = ["--app", app, "--window", "AX Test Fixture", "--dry-run"]
+            p_cxy, _ = run([AX_BIN, "click-xy", *xy, *target])
             assert p_cxy.returncode == 0, (p_cxy.stdout, p_cxy.stderr)
             cxy = json.loads(p_cxy.stdout)
-            assert abs(cxy["screenX"] - (sh["x"] + 20.0)) < 2.0 and abs(cxy["screenY"] - (sh["y"] + 20.0)) < 2.0, (cxy, sh)
-            p_dxy, _ = run([AX_BIN, "drag-xy", "20", "20", "80", "40", "--app", app, "--window", "AX Test Fixture", "--dry-run"])
+            p_dxy, _ = run([AX_BIN, "drag-xy", *xy, *map(str, end), *target])
             assert p_dxy.returncode == 0, (p_dxy.stdout, p_dxy.stderr)
             dxy = json.loads(p_dxy.stdout)
-            assert abs(dxy["screenFrom"][0] - (sh["x"] + 20.0)) < 2.0 and abs(dxy["screenTo"][0] - (sh["x"] + 80.0)) < 2.0, (dxy, sh)
+            for actual, point in (((cxy["screenX"], cxy["screenY"]), start),
+                                  (dxy["screenFrom"], start), (dxy["screenTo"], end)):
+                assert abs(actual[0] - sh["x"] - point[0]) < 2.0, (actual, point, sh)
+                assert abs(actual[1] - sh["y"] - point[1]) < 2.0, (actual, point, sh)
             # C11/G1/G11/N3: Fresh stateIds (same-window succeeds, cross-window fails with state_target_mismatch)
             # both with --window, shared substring --window "AX", AND without --window!
             fresh_tbl_st = json.loads(run([AX_BIN, "inspect", app, "--window", "AX Table"])[0].stdout)["stateId"]
             fresh_fix_st = json.loads(run([AX_BIN, "inspect", app, "--window", "AX Test Fixture"])[0].stdout)["stateId"]
-            p_same_st, _ = run([AX_BIN, "click-xy", "20", "20", "--app", app, "--window", "AX Test Fixture", "--state-id", fresh_fix_st, "--dry-run"])
+            p_same_st, _ = run([AX_BIN, "click-xy", *xy, "--app", app, "--window", "AX Test Fixture", "--state-id", fresh_fix_st, "--dry-run"])
             assert p_same_st.returncode == 0, (p_same_st.returncode, p_same_st.stdout, p_same_st.stderr)
             for bad_args in (
                 ["--window", "AX Test Fixture", "--state-id", fresh_tbl_st],
                 ["--window", "AX", "--state-id", fresh_fix_st],
                 ["--state-id", fresh_fix_st],
             ):
-                p_wrong_st, _ = run([AX_BIN, "click-xy", "20", "20", "--app", app, *bad_args, "--dry-run"])
+                p_wrong_st, _ = run([AX_BIN, "click-xy", *xy, "--app", app, *bad_args, "--dry-run"])
                 err_obj = json.loads(p_wrong_st.stderr or "{}")
                 assert p_wrong_st.returncode == 5 and err_obj.get("errorCode") == "state_target_mismatch", (bad_args, p_wrong_st.returncode, p_wrong_st.stderr)
 
@@ -465,7 +504,7 @@ def test_ax_onscreen_rows_and_click_inspect():
                 blind_bin = Path(td) / "ax-blind-fixture"
                 subprocess.run(["swiftc", "-O", "-framework", "AppKit", "-framework", "CoreGraphics", str(blind_src), "-o", str(blind_bin)], check=True)
                 bj = os.path.join(td, "blind_state.json")
-                bproc = subprocess.Popen([str(blind_bin), bj], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                bproc = subprocess.Popen([str(blind_bin), bj, "--float-canvas"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:
                     wait_for(bj + ".pid")
                     bapp = "pid:" + Path(bj + ".pid").read_text().strip()
@@ -483,7 +522,13 @@ def test_ax_onscreen_rows_and_click_inspect():
                         for dx in (0.0, -70.0, 70.0):
                             px_rel = max(2.0, min(dwf["w"] - 2.0, cx_rel + dx))
                             r_blk = run([AX_BIN, "click-xy", f"{px_rel:.1f}", f"{cy_rel:.1f}", "--app", bapp, "--window", "Blind Canvas Studio"], timeout=30)[0]
-                            assert r_blk.returncode == 4 and "SUBMIT_GUARD" in (r_blk.stdout + r_blk.stderr), (q_destr, dx, r_blk.returncode, r_blk.stdout, r_blk.stderr)
+                            assert r_blk.returncode == 4, (
+                                q_destr, dx, r_blk.returncode, r_blk.stdout, r_blk.stderr,
+                                f"{shutil.disk_usage(Path.home()).free / 2**30:.1f} GiB free",
+                            )
+                            block = json.loads(r_blk.stderr)
+                            assert block.get("errorCode") == "SUBMIT_GUARD" and block.get("blocked") is True, block
+                            assert q_destr in " ".join(block["label"].upper().split()), (q_destr, dx, block)
                     assert json.loads(Path(bj).read_text()).get("destructiveHits", 0) == 0, Path(bj).read_text()
 
                     r_l_ocr = run([AX_BIN, "ocr", bapp, "--window", "Blind Canvas Studio", "--query", "LAUNCH"], timeout=30)[0]
@@ -524,9 +569,7 @@ def test_ax_onscreen_rows_and_click_inspect():
                     bst = json.loads(Path(bj).read_text())
                     assert bst.get("canvasHits", {}).get("launch", 0) >= 3 and bst.get("canvasHits", {}).get("preview", 0) >= 1 and bst.get("destructiveHits", 0) == 0, bst
                 finally:
-                    bproc.terminate()
-                    try: bproc.wait(timeout=3)
-                    except Exception: bproc.kill()
+                    _stop_fixture(bproc, timeout=3)
             p_dup, _ = run([AX_BIN, "click", app, "row-", "--role", "AXStaticText", "--strict", "--visible", "--no-activate", *win])
             assert p_dup.returncode == 4 and "Ambiguous" in p_dup.stderr, p_dup
             # Short lists too, which inspect walks whole
@@ -545,11 +588,7 @@ def test_ax_onscreen_rows_and_click_inspect():
             assert get("--id", "row-1", "--visible")[0] == 3
             return f"{fast['scannedNodes']} vs {full['scannedNodes']} nodes, {fast_ms:.0f} vs {full_ms:.0f} ms, click+inspect {clk_ms:.0f} ms"
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            _stop_fixture(proc, timeout=3)
 
 
 def _get_cursor_pos():
@@ -590,7 +629,7 @@ def test_ax_state_bound_mutations():
             while not os.path.exists(pf) and time.time() < dl:
                 time.sleep(0.03)
             assert os.path.exists(pf), f"AX fixture {tag} did not start"
-            pid_s = open(pf).read().strip()
+            pid_s = Path(pf).read_text().strip()
             time.sleep(0.12)
             return p, pid_s, j, cf, af
 
@@ -640,7 +679,7 @@ def test_ax_state_bound_mutations():
             assert p_clk.returncode == 0, p_clk.stderr
             clk_r = json.loads(p_clk.stdout)
             assert clk_r["stateId"].startswith("st_") and clk_r["stateId"] != s4, clk_r
-            assert json.loads(open(journal1).read())["result"] == "Bound quote 42"
+            assert json.loads(Path(journal1).read_text())["result"] == "Bound quote 42"
 
             # 1b. Failed/partial AXSet (verification mismatch or AXError on read-only output) STILL invalidates stateId!
             s_part = json.loads(run([AX_BIN, "inspect", f"pid:{pid1}", "--all-panes"])[0].stdout)["stateId"]
@@ -863,11 +902,7 @@ def test_ax_state_bound_mutations():
         finally:
             for p in (proc1, proc2):
                 if p is not None and p.poll() is None:
-                    p.terminate()
-                    try:
-                        p.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        p.kill()
+                    _stop_fixture(p, timeout=3)
             if RUN_FOCUS_TESTS:
                 if prev_cursor is not None:
                     run([AX_BIN, "move-xy", f"{prev_cursor[0]:.1f}", f"{prev_cursor[1]:.1f}"])
@@ -942,7 +977,7 @@ def test_ax_input_cleanup_and_hotkeys():
     )
     time.sleep(0.08)
     os.kill(proc_cli.pid, signal.SIGKILL)
-    proc_cli.wait(timeout=3)
+    proc_cli.communicate(timeout=3)
     dl = time.time() + 2.0
     st_after = None
     while time.time() < dl:
@@ -1275,6 +1310,23 @@ def test_safari_snapshot_read_and_read_all():
     return f"snapshot({snap['refCount']} refs) {ms_s:.1f}ms, read {ms:.1f}ms, read-all({d2['count']} tabs) {ms2:.1f}ms"
 
 
+def verified_safari_web_tab(tabs):
+    """Choose an existing, readable web document without activating a tab."""
+    for tab in tabs:
+        url = tab.get("url", "")
+        if not url.startswith(("https://", "http://")):
+            continue
+        target = f"{tab['window']}:{tab['tab']}"
+        p, _ = run([SAFARI_BIN, "read", target, "--max", "300", "--meta"])
+        if p.returncode:
+            continue
+        info = json.loads(p.stdout)
+        if (info.get("ok") and info.get("readyState") == "complete" and
+                info.get("url") == url and info.get("text", "").strip()):
+            return target, url
+    raise AssertionError("Need an open Safari web tab with matching AppleEvent and document URLs")
+
+
 def test_safari_readonly_batch_guards_and_validation():
     p_ok, ms_ok = run([SAFARI_BIN, "wait", "active", "document.readyState === 'complete'", "--timeout", "2"])
     assert p_ok.returncode == 0, p_ok.stderr
@@ -1321,7 +1373,8 @@ def test_safari_readonly_batch_guards_and_validation():
 
     p_cls_empty, _ = run([SAFARI_BIN, "close", ""])
     assert p_cls_empty.returncode == 1, (p_cls_empty.returncode, p_cls_empty.stderr)
-    assert len(json.loads(run([SAFARI_BIN, "tabs", "--urls"])[0].stdout)) == tabs_before
+    tabs_after = json.loads(run([SAFARI_BIN, "tabs", "--urls"])[0].stdout)
+    assert len(tabs_after) == tabs_before
 
     # G8-R3: Two overlapping multi-step `batch active` calls must both succeed without overwriting each other's document token
     ov_res = [None, None]
@@ -1337,6 +1390,15 @@ def test_safari_readonly_batch_guards_and_validation():
 
     # G23-R4: Safari parallel op:read with maxText:0 respects maxText across both fast path and needFullTok full-runtime retry
     p_pm0, _ = run([SAFARI_BIN, "parallel", json.dumps([{"op": "read", "target": "active", "maxText": 0}])])
+    if p_pm0.returncode == 3:
+        # Safari keeps the requested URL in AppleEvents on an internal error
+        # page. Require the exact mismatch guard before checking maxText elsewhere.
+        error = json.loads(p_pm0.stdout)["results"][0]["error"]
+        assert error == "TAB_SHIFTED: target tab changed before execution", error
+        internal, _ = run([SAFARI_BIN, "eval", "active", "location.protocol === 'safari-resource:'"])
+        assert internal.returncode == 0 and internal.stdout.strip() == "true", error
+        target, _ = verified_safari_web_tab(tabs_after)
+        p_pm0, _ = run([SAFARI_BIN, "parallel", json.dumps([{"op": "read", "target": target, "maxText": 0}])])
     assert p_pm0.returncode == 0, (p_pm0.returncode, p_pm0.stdout, p_pm0.stderr)
     pm0_res = json.loads(p_pm0.stdout)["results"][0]
     assert pm0_res.get("ok") is True and pm0_res.get("text") == "", pm0_res
@@ -1565,7 +1627,7 @@ def test_safari_background_defaults_and_focus_invariant():
             while not os.path.exists(pid_file) and time.time() < dl:
                 time.sleep(0.03)
             assert os.path.exists(pid_file), f"AX fixture {tag} did not start"
-            pid = int(open(pid_file).read().strip())
+            pid = int(Path(pid_file).read_text().strip())
             touched_focus = True
             with open(cmd_file, "w", encoding="utf-8") as f:
                 f.write("activate")
@@ -1678,11 +1740,7 @@ def test_safari_background_defaults_and_focus_invariant():
         finally:
             for p in procs:
                 if p.poll() is None:
-                    p.terminate()
-                    try:
-                        p.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        p.kill()
+                    _stop_fixture(p, timeout=3)
             if touched_focus:
                 if prev_cursor is not None:
                     run([AX_BIN, "move-xy", f"{prev_cursor[0]:.1f}", f"{prev_cursor[1]:.1f}"])
@@ -2965,12 +3023,9 @@ def test_chrome_cdp_live():
             closed = cdp("close", non_active_q)
             assert closed["url"].endswith(non_active_q) and len(cdp.tabs()) == 3, closed
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            _stop_fixture(proc, timeout=5)
             srv.shutdown()
+            srv.server_close()
 
     # launch --headless with READ-ONLY shareDir (simulates Homebrew Cellar pkgshare) and separate stateDir
     with tempfile.TemporaryDirectory(prefix="chrome-ro-share-") as ro_share, \
@@ -3239,12 +3294,9 @@ def test_harness_retro_regressions():
             cdp("snapshot", "active")
 
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            _stop_fixture(proc, timeout=5)
             srv.shutdown()
+            srv.server_close()
 
     return "snapshot/fill/js/wait/TSV-parity/H1-py-nonreplay ok"
 
@@ -3310,8 +3362,7 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
         ax_pipe_med = statistics.median(ax_pipe_ts[1:])
         assert ax_pipe_med < 5.0, f"mac-ax-ctl pipe doctor too slow: {ax_pipe_med:.2f}ms"
     finally:
-        p_ax.stdin.close()
-        assert p_ax.wait(timeout=10) == 0
+        _finish_pipe(p_ax, timeout=10)
 
     # 2. mac-ax-ctl inspect --compact & --diff deterministic tests on ax-fixture (size, mutation diff, rename, twin same-title window, option change)
     ensure_ax_fixture()
@@ -3406,11 +3457,7 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
                 p_tile_conf, _ = run([AX_BIN, "tile", app, app2, "--activate", "--no-activate"])
                 assert p_tile_conf.returncode == 1, (p_tile_conf.returncode, p_tile_conf.stderr)
             finally:
-                proc_ax2.terminate()
-                try:
-                    proc_ax2.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc_ax2.kill()
+                _stop_fixture(proc_ax2, timeout=3)
             cap_nodes = max(1, int(insp_full["scannedNodes"]) - 1)
             p_cmn, _ = run([AX_BIN, "click", app, "^Tax$", "--all-panes", "--no-activate", "--inspect", "--max-nodes", str(cap_nodes)])
             assert p_cmn.returncode == 0, p_cmn.stderr
@@ -3446,9 +3493,7 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
             p_opt, _ = run([AX_BIN, "inspect", app, "--all-panes", "--limit", "1", "--compact", "--diff"])
             assert p_opt.returncode == 0 and "# DIFF " not in p_opt.stdout, p_opt.stdout
         finally:
-            proc_ax.terminate()
-            try: proc_ax.wait(timeout=3)
-            except subprocess.TimeoutExpired: proc_ax.kill()
+            _stop_fixture(proc_ax, timeout=3)
 
     # 3. safari-ctl simple read-only checks (content-agnostic per G11: no fragile size ratios or unchanged asserts on live Safari)
     p_sc, _ = run([SAFARI_BIN, "snapshot", "active", "--compact"])
@@ -3566,8 +3611,7 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
         sp_pipe_med = statistics.median(sp_ts[1:])
         assert sp_pipe_med < 5.0, f"safari-ctl pipe daemon status too slow: {sp_pipe_med:.2f}ms"
     finally:
-        p_sp.stdin.close()
-        assert p_sp.wait(timeout=10) == 0
+        _finish_pipe(p_sp, timeout=10)
 
     # 4. chrome-ctl deterministic tests: C1/G1 ref preservation, G8 diff fields, C2/G3 async settle & link nav,
     #    C4/C5/G5 --fast scoping, C6/G2 active tab mutation freshness, G4 multi-tab pipe arena, G12 build upgrade, G13 read --compact sections, G14 pipe fuzz
@@ -4368,8 +4412,7 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
                 if "asan" not in os.path.basename(cbin).lower():
                     assert cp_med < 2.0, f"chrome-ctl pipe eval too slow: {cp_med:.2f}ms"
             finally:
-                p_cp.stdin.close()
-                assert p_cp.wait(timeout=10) == 0
+                _finish_pipe(p_cp, timeout=10)
 
             # snapshot-all --compact CLI check
             p_csa = subprocess.run(cbase + ["snapshot-all", "--compact", "--interactive"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
@@ -4596,15 +4639,70 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
                 assert len(slow_new_hits) < 22, f"G19: queued opens after deadline still hit /json/new: {len(slow_new_hits)}"
             finally:
                 slow_srv.shutdown()
+                slow_srv.server_close()
 
             return f"ax-pipe {ax_pipe_med:.2f}ms, safari-pipe {sp_pipe_med:.2f}ms, chrome-pipe {cp_med:.2f}ms, adaptive+parallel+C1-C12+G1-G14+17x-fuzz ok"
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            _stop_fixture(proc, timeout=3)
             srv.shutdown()
+            srv.server_close()
+
+
+def test_chrome_pipe_tab_list_connections() -> str:
+    """Keep the HTTP transport warm while requesting a new tab list for every operation."""
+    import http.server
+    connections = []
+    paths = []
+
+    class Lists(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            connections.append(len(paths) + 1)
+
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            paths.append(self.path)
+            n = len(paths)
+            if n == 65:
+                # The peer disappears after receiving this request. Do not replay it.
+                self.close_connection = True
+                return
+            body = json.dumps([dict(id=f"T{n}", title="fixture", url="about:blank", type="page",
+                                    webSocketDebuggerUrl=f"ws://127.0.0.1:{self.server.server_port}/devtools/page/T{n}")]).encode()
+            self.send_response(200)
+            if n == 33:
+                self.send_header("Connection", "close")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Lists) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            commands = [["tabs"], ["tabs", "--resolve", "--", "fixture"]] * 48
+            p, _ = run([CHROME_CTL_BIN, "--port", str(server.server_port), "pipe"],
+                       input_text="".join(json.dumps(c) + "\n" for c in commands))
+        finally:
+            server.shutdown()
+            thread.join()
+    assert p.returncode == 0, p.stderr
+    replies = [json.loads(line) for line in p.stdout.splitlines()]
+    assert len(replies) == len(commands) and paths == ["/json/list"] * len(commands), (len(replies), len(paths))
+    for n, reply in enumerate(replies, 1):
+        if n == 65:
+            assert reply["exit"] != 0, reply
+            continue
+        assert reply["exit"] == 0, (n, reply)
+        value = json.loads(reply["stdout"])
+        ids = [t["id"] for t in value["tabs"]] if n % 2 else value
+        assert ids == [f"T{n}"], (n, ids)
+    assert connections == [1, 34, 66], f"Expected exactly 3 TCP connections, got {len(connections)}"
+    return "96 fresh lists, 3 connections, no replay after disconnect"
 
 
 def test_chrome_pipe_push_cache_and_pool() -> str:
@@ -4790,6 +4888,33 @@ def test_chrome_pipe_push_cache_and_pool() -> str:
         assert rc_fast["exit"] == 0 and "body:T_PUSH" in rc_fast["stdout"], rc_fast
         assert f_stats["list_hits"] == hits_after_seed, f"read --compact should not call /json/list: {f_stats}"
 
+        # A group resolves against one authoritative list, even with aliases.
+        pinned = fcall(["tabs", "--resolve", "tab-a", "push=alpha"])
+        assert pinned["exit"] == 0 and json.loads(pinned["stdout"]) == ["T_A", "T_PUSH"], pinned
+        assert f_stats["list_hits"] == hits_after_seed + 1 and f_stats["ws_opens"] == ws_after_seed + 1
+        assert fcall(["tabs", "--resolve", "tab-a", "id:T_A"])["exit"] != 0
+        assert fcall(["tabs", "--resolve", "fake.local"])["exit"] != 0
+        assert fcall(["eval", "id:T_A", "1"])["stdout"].strip() == "tab:T_A"
+        with f_lock:
+            f_tabs[0]["title"] = "id:gone " + "A" * 32
+        assert fcall(["eval", "id:gone", "1"])["exit"] != 0
+        assert fcall(["tabs", "--resolve", "A" * 32])["exit"] != 0
+        assert fcall(["tabs", "--resolve"] + ["active"] * 17)["exit"] != 0
+        with f_lock:
+            f_tabs[0]["title"] = "Push"
+
+        # A filtered list exposes the ID from the same CDP response. The
+        # short formats keep their old fields and never leak a socket URL.
+        before = f_stats["list_hits"]
+        rows = json.loads(fcall(["tabs", "push=alpha"])["stdout"])["tabs"]
+        assert len(rows) == 1 and rows[0]["id"] == "T_PUSH" and "wsUrl" not in rows[0], rows
+        assert f_stats["list_hits"] == before + 1, f_stats
+        brief = json.loads(fcall(["tabs", "push=alpha", "--urls"])["stdout"])["tabs"]
+        assert set(brief[0]) == {"window", "tab", "url"}, brief
+        for flag in ("--compact", "--tsv"):
+            listing = fcall(["tabs", "push=alpha", flag])
+            assert listing["exit"] == 0 and "push=alpha" in listing["stdout"] and "T_PUSH" not in listing["stdout"], listing
+
         # 2b. C9/G1/C13: BEFORE read-all resyncs order, non-compact read and snapshot MUST report authoritative tab=1!
         rj_ord = fcall(["read", "push=alpha"])
         assert rj_ord["exit"] == 0, rj_ord
@@ -4873,8 +4998,7 @@ def test_chrome_pipe_push_cache_and_pool() -> str:
                 assert f_stats["list_hits"] - lh_before == 1, f"pass 2 expected 1 /json/list, got {f_stats['list_hits'] - lh_before}"
                 assert f_stats["ws_opens"] - ws_before == 3, f"pass 2 expected 3 overflow WS opens (32 pooled reused), got {f_stats['ws_opens'] - ws_before}"
     finally:
-        p_fake.stdin.close()
-        assert p_fake.wait(timeout=10) == 0
+        _finish_pipe(p_fake, timeout=10)
         f_stop.set()
         try:
             f_sock.close()
@@ -4950,15 +5074,11 @@ def test_chrome_pipe_push_cache_and_pool() -> str:
                 r_gone = live_call(["eval", "push=beta", "1"])
                 assert r_gone["exit"] != 0, f"stale tab matched after real Chrome close: {r_gone}"
             finally:
-                p_live.stdin.close()
-                assert p_live.wait(timeout=10) == 0
+                _finish_pipe(p_live, timeout=10)
         finally:
-            ch.terminate()
-            try:
-                ch.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ch.kill()
+            _stop_fixture(ch, timeout=5)
             hsrv.shutdown()
+            hsrv.server_close()
     return "fake-CDP (0-list, 32-pool reuse / 3 overflow on 35 tabs, tab=1 parity) + live Chrome open/nav/close ok"
 
 
@@ -5168,8 +5288,7 @@ def test_chrome_settle_modes_and_wait_until() -> str:
             assert r_nows["exit"] != 0 and "NEW1" in r_nows["stderr"], r_nows
             cdp_stats["no_ws_new"] = False
         finally:
-            fp.stdin.close()
-            fp.wait(timeout=5)
+            _finish_pipe(fp, timeout=5)
         # G3 + C15: oneshot click --wait-until must bound slow /json/list within --timeout (generous margin for loaded hosts)
         cdp_stats["slow_list"] = 0.70
         t0 = time.monotonic()
@@ -5376,15 +5495,11 @@ def test_chrome_settle_modes_and_wait_until() -> str:
                 assert obj_par["ok"] is True and obj_par["succeeded"] == 2, obj_par
                 assert obj_par["results"][0]["verified"] is True and obj_par["results"][1]["settleMs"] == 0, obj_par
             finally:
-                p_pipe.stdin.close()
-                assert p_pipe.wait(timeout=10) == 0
+                _finish_pipe(p_pipe, timeout=10)
         finally:
-            ch.terminate()
-            try:
-                ch.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ch.kill()
+            _stop_fixture(ch, timeout=5)
             srv.shutdown()
+            srv.server_close()
     return "1-RTT count + strict deadlines + SUBMIT_GUARD + queueMicrotask + fill/batch + iframe/ShadowRoot + open/nav/parallel + safari guards ok"
 
 
@@ -6073,12 +6188,9 @@ def test_v011_adversarial_regressions():
             assert isinstance(proto_imm_obj.get("receipt"), list) and isinstance(proto_imm_obj.get("snapshot", {}).get("refs"), list), proto_imm_obj
             assert cc("eval", want_path, "typeof Array.prototype.toJSON").stdout.strip() == "function"
         finally:
-            ch.terminate()
-            try:
-                ch.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ch.kill()
+            _stop_fixture(ch, timeout=5)
             srv.shutdown()
+            srv.server_close()
     return "v0.1.1 adversarial regressions (URL/surrogates/guard/redaction/false-ok/alert/clip/notify/files/client/Prototype/cloexec) ok"
 
 
@@ -6694,12 +6806,9 @@ def test_messy_realworld_sites_and_compact_tokens():
                 assert len(fz_lines) == 5, (hostile_title, fz_lines)
                 assert all(not any(bad in ln for bad in ("\r", "\t", "\x00", "\u0085", "\u009b", "\u2028", "\u2029")) for ln in fz_lines), fz_lines
         finally:
-            ch.terminate()
-            try:
-                ch.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ch.kill()
+            _stop_fixture(ch, timeout=5)
             srv.shutdown()
+            srv.server_close()
     return f"messy sites + compact tokens ok (tabs {tok_json}->{tok_cmp} tok, cold-read/inert/slotted-dialog/maxRefs/ARIA/Shadow+iframe/press/ce/wait-sel/fuzz)"
 
 
@@ -6728,8 +6837,6 @@ def test_v016_deep_hunt_regressions():
 
     # --- 1. SafariCtlClient regressions (N-F1..N-F5, G11, C13, G21, G22, Neon R2 #2/#4) ---
     import fcntl
-    import gc
-    import warnings
 
     assert scc._is_readonly(("wait", "active", "sideEffect()")) is False
     assert scc._is_readonly(("screenshot", "active", "/tmp/x.png")) is False
@@ -7049,10 +7156,7 @@ def test_v016_deep_hunt_regressions():
                     time.sleep(0.05)
                 assert gone, f"Recorded daemon PIDs {daemon_pids} still present (or zombie) in ps table"
             finally:
-                p_d01.stdin.close()
-                p_d01.stdout.close()
-                p_d01.stderr.close()
-                p_d01.wait(timeout=10)
+                _finish_pipe(p_d01, timeout=10)
 
     # --- 3. ctl-client.c regressions: D02 (drop mid-request on daemon status/stop), D03 (17MiB quotes), D04 (10000 args), D05 (needs_stdin) ---
     with tempfile.TemporaryDirectory(prefix="macuse-v016-ctl-") as ctd:
@@ -7717,20 +7821,27 @@ PreB</div>
                         time.sleep(0.05)
                     assert c12_gone, f"Chrome PID {c12_pid} still present (or zombie) after chrome-ctl pipe stop"
                 finally:
-                    p_c12.stdin.close()
-                    p_c12.stdout.close()
-                    p_c12.stderr.close()
-                    p_c12.wait(timeout=10)
+                    _finish_pipe(p_c12, timeout=10)
         finally:
-            ch.terminate()
-            try:
-                ch.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ch.kill()
+            _stop_fixture(ch, timeout=5)
             srv.shutdown()
             srv.server_close()
 
     return "v0.1.6 deep-hunt regressions ok (py-client/OS-CLIs/ctl-client-D02..D05/chrome-proto-C09..C11/runtime-B01..B07+S01..S08+C01..C08)"
+
+
+def _assert_grid_orientation(image: str) -> None:
+    # Vision's fast path can insert a space after the comma. Inspect the
+    # full label in each mode so literal --query filtering cannot hide it.
+    for flags in ([], ["--fast"]):
+        result, _ = run([AX_BIN, "ocr", "--image", image, "--scale", "2", *flags], timeout=35)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        hits = json.loads(result.stdout)["matches"]
+        assert any(
+            [part.strip() for part in hit["text"].split(",")] == ["200", "200"]
+            and 195 <= hit["x"] <= 220 and 195 <= hit["y"] <= 220
+            for hit in hits
+        ), ("grid orientation, expected 200,200 near the upper-left of its cell", flags, hits)
 
 
 def test_v017_visual_healing_and_reliability():
@@ -8227,20 +8338,12 @@ window.spawnShadowDlg = () => {
             assert g_obj.get("ok") is True and g_obj["width"] > 0 and g_obj["height"] > 0 and os.path.getsize(grid_png) > 200, g_obj
             # Verify coordinate grid actually modified pixels (differs from raw PNG) and supports safe in-place overwrite
             assert Path(grid_png).read_bytes() != Path(cv_png).read_bytes(), "grid output identical to input PNG"
-            # Verify top-left orientation: 400x300 dark PNG with step=100 must place upright "200,200" at x~202..220, y~202..220
-            import zlib
+            # Render the 400x300 logical canvas at 2x for legible 22 px labels.
             ori_in = os.path.join(td, "ori_in.png")
             ori_out = os.path.join(td, "ori_out.png")
-            raw_rows = b"".join(b"\x00" + b"\x18\x20\x2c" * 400 for _ in range(300))
-            def _png_chunk(tag, payload):
-                return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
-            with open(ori_in, "wb") as f:
-                f.write(b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 8, 2, 0, 0, 0)) + _png_chunk(b"IDAT", zlib.compress(raw_rows)) + _png_chunk(b"IEND", b""))
-            assert run_cmd([AX_BIN, "grid", ori_in, ori_out, "--scale", "1", "--step", "100"], timeout=15).returncode == 0
-            r_ori_ocr = run_cmd([AX_BIN, "ocr", "--image", ori_out, "--query", "200,200"], timeout=35)
-            assert r_ori_ocr.returncode == 0, (r_ori_ocr.stdout, r_ori_ocr.stderr)
-            ori_hits = json.loads(r_ori_ocr.stdout)["matches"]
-            assert len(ori_hits) >= 1 and 195 <= ori_hits[0]["x"] <= 220 and 195 <= ori_hits[0]["y"] <= 220, ori_hits
+            write_band_png(ori_in, 800, [(24, 32, 44)] * 600)
+            assert run_cmd([AX_BIN, "grid", ori_in, ori_out, "--scale", "2", "--step", "100"], timeout=15).returncode == 0
+            _assert_grid_orientation(ori_out)
             r_grid_ip = run_cmd([AX_BIN, "grid", grid_png, grid_png, "--scale", str(dpr), "--step", "50"], timeout=15)
             assert r_grid_ip.returncode == 0 and json.loads(r_grid_ip.stdout).get("ok") is True, r_grid_ip.stderr
             # Invalid flags / scale DoS / missing --app rejected cleanly with exit 1
@@ -8464,11 +8567,7 @@ window.spawnShadowDlg = () => {
             assert st["cvClick"] >= 2 and st["cvDbl"] == 1 and st["cvRight"] == 1 and st["slider"] >= 70, st
             assert st["obsDestr"] == 1 and st["obsClosed"] == 4 and st["stackOrder"] == ["B", "A"], st
         finally:
-            ch.terminate()
-            try:
-                ch.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ch.kill()
+            _stop_fixture(ch, timeout=5)
             srv.shutdown()
             srv.server_close()
 
@@ -8980,14 +9079,9 @@ def test_v019_spa_batch_scoping_and_guards():
                     out_j = json.loads(msg["stdout"])
                     assert out_j["ok"] is True and out_j["results"][0]["findMatches"] >= 1, out_j
             finally:
-                pipe_p.stdin.close()
-                pipe_p.wait(timeout=5)
+                _finish_pipe(pipe_p, timeout=5)
         finally:
-            ch.terminate()
-            try:
-                ch.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ch.kill()
+            _stop_fixture(ch, timeout=5)
             srv.shutdown()
             srv.server_close()
 
@@ -9208,11 +9302,7 @@ def test_v019_ax_batch_and_click_diff():
             p_after_to = run_cmd([AX_BIN, "get", f"pid:{pid}", "--id", "subject", "--all-panes", "--compact"], timeout=10)
             assert p_after_to.stdout.strip() == "ReadyVal", p_after_to.stdout
         finally:
-            fx.terminate()
-            try:
-                fx.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                fx.kill()
+            _stop_fixture(fx, timeout=5)
 
     return "v0.1.9 mac-ax-ctl batch + click --inspect --compact --diff + v0.1.11 edit/optional/auto ok"
 
@@ -9541,9 +9631,7 @@ customElements.define('my-para', class extends HTMLElement {
             p_te2 = run([str(BUILD_DIR / "mac-files-ctl"), "tags-edit", "--add", "Green", "--rm", "Old", "--compact", tf], timeout=10)[0]
             assert p_te2.returncode == 0 and "Blue" in p_te2.stdout and "Green" in p_te2.stdout and "Old" not in p_te2.stdout, (p_te2.returncode, p_te2.stdout, p_te2.stderr)
         finally:
-            ch.terminate()
-            try: ch.wait(timeout=5)
-            except subprocess.TimeoutExpired: ch.kill()
+            _stop_fixture(ch, timeout=5)
             srv.shutdown()
             srv.server_close()
 
@@ -9573,6 +9661,8 @@ def test_v0112_mcp_done_when_and_resumable_checkpoints():
   <button id="cancel-enabled">Cancel</button>
   <button id="save-disabled" disabled>Save</button>
   <button id="aria-cp-cb" role="checkbox" aria-checked="false">Async CP</button>
+  <button id="partial-down" onmousedown="window._downs++; this.replaceWith(this.cloneNode(true))">Count down</button>
+  <button id="partial-up" onmouseup="window._ups++; this.replaceWith(this.cloneNode(true))">Count up</button>
   <button id="dbl-dis-btn" onclick="this.disabled=true; window._dblHits=(window._dblHits||0)+1;">DblDisable</button>
   <iframe id="abs-ifr" srcdoc="<p>IFRAME_PENDING_TXT</p>"></iframe>
   <button id="confirm-btn" onclick="setTimeout(()=>{document.getElementById('status-box').textContent='ORDER_CONFIRMED'; document.getElementById('spinner').remove();}, 60)">Apply Filter</button>
@@ -9589,6 +9679,7 @@ def test_v0112_mcp_done_when_and_resumable_checkpoints():
 <script>
 window._onceCount = 0;
 window._midCount = 0;
+window._downs = window._ups = 0;
 window._buyHits = 0;
 </script></body></html>"""
 
@@ -9630,7 +9721,7 @@ window._buyHits = 0;
 
             assert cc("navigate", "active", f"http://127.0.0.1:{hport}/lab?token=SecretQueryTok#SecretFrag", "--wait").returncode == 0
 
-            # 1. mac-use-mcp NDJSON session: initialize, notification (no reply), ping, tools/list (<= 600 tokens), live browser + clipboard stdin + SUBMIT_GUARD + timeout + G17 JSON-RPC validation + fuzz!
+            # 1. mac-use-mcp NDJSON session: initialize, notification (no reply), ping, tools/list (<= 671 estimated tokens), live browser + clipboard stdin + SUBMIT_GUARD + timeout + G17 JSON-RPC validation + fuzz!
             ndjson_reqs = [
                 json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
                 json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -9664,7 +9755,7 @@ window._buyHits = 0;
             tool_names = [t["name"] for t in tools_res["tools"]]
             assert tool_names == ["browser", "desktop", "apps", "clipboard", "files", "notify"], tool_names
             mcp_toks = math.ceil(len(json.dumps(tools_res).encode("utf-8")) / 4)
-            assert mcp_toks <= 740, f"mac-use-mcp tools/list bloated: {mcp_toks} tokens"
+            assert mcp_toks <= 671, f"mac-use-mcp tools/list bloated: {mcp_toks} tokens"
             assert resps[3]["result"]["isError"] is False and "Workflow Lab" in resps[3]["result"]["content"][0]["text"], resps[3]
             assert resps[4]["result"]["isError"] is True and "SUBMIT_GUARD" in resps[4]["result"]["content"][0]["text"], resps[4]
             assert resps[5]["result"]["isError"] is False, resps[5]
@@ -9708,6 +9799,20 @@ window._buyHits = 0;
             assert p_g1_dbl.returncode == 3 and json.loads(p_g1_dbl.stdout).get("indeterminate") is True, p_g1_dbl.stdout
             assert json.loads(cc("inspect-resume", "cp-dbldis").stdout)["status"] == "indeterminate"
             assert cc("resume", "cp-dbldis").returncode == 3 and json.loads(cc("resume", "cp-dbldis").stdout).get("error") == "CHECKPOINT_INDETERMINATE"
+
+            # A handler can act and replace its button before click. The same
+            # selector now matches a fresh button, so a replay would act twice.
+            for phase in ("down", "up"):
+                cp = f"cp-partial-{phase}"
+                steps = [{"op": "click", "selector": f"#partial-{phase}"}]
+                attempt = cc("batch", "active", json.dumps(steps), "--checkpoint", cp)
+                retry = cc("resume", cp)
+                effects = cc("eval", "active", f"window._{phase}s")
+                assert effects.returncode == 0 and effects.stdout.strip() == "1", (phase, effects.stdout)
+                first = json.loads(attempt.stdout)
+                assert attempt.returncode == 3 and first["error"] == "DETACHED", first
+                assert first["indeterminate"] is True and first["clicksDelivered"] == 0, first
+                assert retry.returncode == 3 and json.loads(retry.stdout)["error"] == "CHECKPOINT_INDETERMINATE", retry.stdout
 
             # G5 (signoff): --wait-until runs BEFORE --done-when so absent sees the post-wait state AND verified:true proves wait-until completed first!
             p_g5_ord = cc("batch", "active", json.dumps([
@@ -10065,9 +10170,7 @@ window._buyHits = 0;
             mcp_apps_r = json.loads(p_mcp_apps.stdout.strip())["result"]
             assert p_mcp_apps.returncode == 0 and mcp_apps_r["isError"] is False and json.loads(mcp_apps_r["content"][0]["text"])["tool"] == "mac-apps-ctl", mcp_apps_r
         finally:
-            ch.terminate()
-            try: ch.wait(timeout=5)
-            except subprocess.TimeoutExpired: ch.kill()
+            _stop_fixture(ch, timeout=5)
             srv.shutdown()
             srv.server_close()
 
@@ -10290,9 +10393,7 @@ def test_v0116_ergonomics_and_calendar_fast_path():
             p_unch = cc("uncheck", "active", "#cb", "--compact")
             assert p_unch.returncode == 0 and p_unch.stdout.strip().startswith("unchecked:"), p_unch.stdout
         finally:
-            ch.terminate()
-            try: ch.wait(timeout=5)
-            except subprocess.TimeoutExpired: ch.kill()
+            _stop_fixture(ch, timeout=5)
             srv.shutdown()
             srv.server_close()
 
@@ -10300,6 +10401,8 @@ def test_v0116_ergonomics_and_calendar_fast_path():
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run with assertions enabled")
     print(f"Testing AX_BIN={AX_BIN}")
     print(f"Testing SAFARI_BIN={SAFARI_BIN}")
     print(f"Testing RUNTIME_JS={RUNTIME_JS}")
@@ -10333,6 +10436,7 @@ if __name__ == "__main__":
     test("chrome-ctl hostile replies + stop spares reused pid", test_chrome_hostile_replies, ci=True)
     test("chrome-ctl live CDP, whole CLI calls", test_chrome_cdp_live, ci=True)
     test("speed primitives: pipe + --compact/--diff + --fast + compound + 15x NDJSON fuzz", test_speed_primitives_pipe_compact_diff_and_fuzz)
+    test("chrome-ctl pipe tab list reuse and disconnects", test_chrome_pipe_tab_list_connections, ci=True)
     test("chrome-ctl pipe Target.setDiscoverTargets push cache + 35-tab pool", test_chrome_pipe_push_cache_and_pool, ci=True)
     test("chrome-ctl --settle immediate|adaptive + --wait-until + safari guards", test_chrome_settle_modes_and_wait_until, ci=True)
     test("CLI hygiene: 6x --version, side-effect-free --help, unknown flags, English notify", test_cli_hygiene_and_version_contract, ci=True)

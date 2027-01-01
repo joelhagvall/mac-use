@@ -1,0 +1,176 @@
+namespace lab
+
+// Two server processes, one resource, two independent prerequisite reads
+// per job. Explore both retries of one key and independent keys. Exclusive
+// create and the OS advisory lock are atomic. A dispatched CLI may still
+// have an effect after cancellation or server death. Power loss and writers
+// outside the cooperating servers are outside this model.
+@derive(Eq, Hash, Copy)
+priv enum JobPhase { Open, Checking, Ready, Locked, Sent, Applied, Done, Denied, Cancelled, Timeout, Crashed }
+
+@derive(Eq, Hash, Copy)
+priv struct Jobs {
+    phase: [JobPhase; 2] = [.Open, .Open]
+    claimed: [bool; 2] = [false, false]
+    checks: [u8; 2] = [0, 0]
+    sent: [u8; 2] = [0, 0]
+    effects: [u8; 2] = [0, 0]
+    pending: [bool; 2] = [false, false]
+    stopped_before_dispatch: [bool; 2] = [false, false]
+}
+
+@derive(Copy, Show)
+priv enum Defect { None, LoseKey, IgnoreLock, EarlyWrite, IgnoreStop }
+
+@derive(Copy, Show)
+priv struct Servers { fault: Defect, same_key: bool }
+
+@derive(Copy, Show)
+priv enum Transition { Reserve, Left, Right, Lock, Send, Effect, Complete, Cancel, Expire, Crash, Late, Rest }
+
+@derive(Copy, Show)
+priv struct Change { actor: u64, event: Transition }
+
+priv fn owns(p: JobPhase) -> bool { p is .Locked | .Sent | .Applied }
+priv fn final_phase(p: JobPhase) -> bool { p is .Done | .Denied | .Cancelled | .Timeout | .Crashed }
+priv fn settled(s: Jobs) -> bool {
+    final_phase(s.phase[0]) && final_phase(s.phase[1]) && !s.pending[0] && !s.pending[1]
+}
+
+priv fn job_step(m: Servers, s: Jobs, a: Change) -> Option<Jobs> {
+    let n = s
+    let i = a.actor
+    let k = if m.same_key { 0u64 } else { i }
+    let p = s.phase[i]
+    if settled(s) {
+        return if i == 0 && a.event is .Rest { .Some(n) } else { .None }
+    }
+    if a.event is .Late && s.pending[i] {
+        n.pending[i] = false
+        n.effects[k] += 1
+        return .Some(n)
+    }
+    if final_phase(p) { return .None }
+    match (p, a.event) {
+        (.Open, .Reserve) => {
+            n.phase[i] = if s.claimed[k] { .Denied } else { .Checking }
+            n.claimed[k] = true
+        },
+        (.Checking, .Left) | (.Checking, .Right) => {
+            let bit = if a.event is .Left { 1u8 } else { 2u8 }
+            if (s.checks[i] & bit) != 0 { return .None }
+            n.checks[i] = s.checks[i] | bit
+            if n.checks[i] == 3 || m.fault is .EarlyWrite { n.phase[i] = .Ready }
+        },
+        (.Ready, .Lock) => {
+            if owns(s.phase[1 - i]) && !(m.fault is .IgnoreLock) { return .None }
+            n.phase[i] = .Locked
+        },
+        (.Locked, .Send) => {
+            n.sent[k] += 1
+            n.phase[i] = .Sent
+        },
+        (.Sent, .Effect) => {
+            n.effects[k] += 1
+            n.phase[i] = .Applied
+        },
+        (.Applied, .Complete) => n.phase[i] = .Done,
+        (_, .Crash) | (_, .Cancel) | (_, .Expire) => {
+            if p is .Open { return .None }
+            if a.event is .Crash && m.fault is .LoseKey { n.claimed[k] = false }
+            if p is .Sent { n.pending[i] = true }
+            if p is .Locked { n.stopped_before_dispatch[i] = true }
+            if p is .Locked && m.fault is .IgnoreStop { n.sent[k] += 1; n.pending[i] = true }
+            n.phase[i] = match a.event {
+                .Crash => .Crashed,
+                .Cancel => .Cancelled,
+                _ => .Timeout,
+            }
+        },
+        _ => return .None,
+    }
+    .Some(n)
+}
+
+impl verify.Model<Jobs, Change> for Servers {
+    fn init(_m: Self, mut out: Vec<Jobs>) { out.push(Jobs {}) }
+    fn actions(m: Self, s: Jobs, mut out: Vec<Change>) {
+        let events: [Transition; 12] = [.Reserve, .Left, .Right, .Lock, .Send, .Effect, .Complete,
+            .Cancel, .Expire, .Crash, .Late, .Rest]
+        for actor in 0..2 {
+            for j in 0..events.len() {
+                let a = Change { actor, event: events[j] }
+                if job_step(m, s, a) is .Some(_) { out.push(a) }
+            }
+        }
+    }
+    fn step(m: Self, s: Jobs, a: Change) -> Option<Jobs> { job_step(m, s, a) }
+    fn check(_m: Self, s: Jobs, mut broken: Vec<verify.FailureId>) {
+        if owns(s.phase[0]) && owns(s.phase[1]) {
+            broken.push(verify.FailureId.invariant("workflow", .Custom("conflicting owners")))
+        }
+        for i in 0..2 {
+            if s.stopped_before_dispatch[i] && s.pending[i] {
+                broken.push(verify.FailureId.invariant("workflow", .Custom("started after stop")))
+            }
+            if s.sent[i] > 1 || s.effects[i] > 1 || s.effects[i] > s.sent[i] {
+                broken.push(verify.FailureId.invariant("workflow", .Custom("duplicate")))
+            }
+            if owns(s.phase[i]) && s.checks[i] != 3 {
+                broken.push(verify.FailureId.invariant("workflow", .Custom("missing prerequisite")))
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum JobsGoal { Finished }
+
+impl verify.Temporal<Jobs, Change, JobsGoal, JobsGoal> for Servers {
+    fn holds(_m: Self, _p: JobsGoal, s: Jobs) -> bool { settled(s) }
+    fn properties(_m: Self, mut props: Vec<verify.Property<JobsGoal>>, mut _fair: Vec<verify.Fairness<JobsGoal>>) {
+        props.push(.Eventually { pred: .Finished })
+    }
+}
+
+test "two MCP servers enforce one claim per key and a workflow barrier across failures" {
+    for case in 0..2 {
+        let same_key = case == 0
+        let spec = verify.spec<Servers, Jobs, Change>(Servers { fault: .None, same_key })
+        let run = spec.try_explore(.{ name: "workflow", deadlock: true })
+        run.verdict.assert_proved()
+        assert run.space.is_exhausted()
+        spec.try_liveness(run.space, .{ name: "both finish" }).assert_proved()
+        let success = false
+        let crash = false
+        let timeout = false
+        let cancel = false
+        for i in 0..run.space.states_len() {
+            let .Some(s) = run.space.get_cloned(i) else { assert false; return }
+            if !settled(s) { continue }
+            let peer = if same_key { s.phase[1] == .Denied } else { s.phase[1] == .Done }
+            if peer && s.effects[0] == 1 {
+                success = success || s.phase[0] == .Done
+                crash = crash || s.phase[0] == .Crashed
+                timeout = timeout || s.phase[0] == .Timeout
+                cancel = cancel || s.phase[0] == .Cancelled
+            }
+        }
+        assert success && crash && timeout && cancel
+        dbg("same key: $same_key states: ${run.space.states_len()}")
+        let _ = dbg("edges: ${run.space.generated_edges()}")
+    }
+}
+
+test "workflow detects lost claim, missing lock, early dispatch and ignored stop" {
+    let bugs: [Defect; 4] = [.LoseKey, .IgnoreLock, .EarlyWrite, .IgnoreStop]
+    for i in 0..bugs.len() {
+        let spec = verify.spec<Servers, Jobs, Change>(Servers { fault: bugs[i], same_key: i == 0 })
+        let run = spec.try_explore(.{ name: "broken workflow", deadlock: true })
+        let .Violated { id, witness: .Trace { steps, .. }, .. } = run.verdict else { assert false; return }
+        assert steps.len() > 0
+        let reason: str = match i { 0 => "duplicate", 1 => "conflicting owners", 2 => "missing prerequisite", _ => "started after stop" }
+        assert id.kind == verify.FailureKind.Custom(reason)
+        dbg(bugs[i])
+    }
+}

@@ -1,53 +1,54 @@
 name: Bug report
-description: Report a bug, crash, permission issue, or regression in mac-use
-title: "[Bug]: "
+description: Report a crash, incorrect result, permission problem or regression
+title: "[Bug] "
 labels:
   - bug
 body:
   - type: markdown
     attributes:
       value: |
-        Please redact any private URLs, page content, cookies, or personal details before submitting.
+        Remove private URLs, page content, cookies, resume tokens and personal details. Report vulnerabilities through [GitHub Security Advisories](https://github.com/joelhagvall/mac-use/security/advisories/new).
 
   - type: dropdown
     id: tool
     attributes:
-      label: CLI / Area
+      label: Affected tool or area
       options:
+        - mac-use-mcp-blood
+        - mac-use-mcp
         - safari-ctl
         - chrome-ctl
         - mac-ax-ctl
+        - mac-apps-ctl
         - clip-ctl
         - mac-files-ctl
         - mac-notify
-        - build / Homebrew / CI
-        - benchmarks
+        - Build, Homebrew or CI
+        - Benchmarks
+        - Documentation
     validations:
       required: true
 
   - type: input
     id: version
     attributes:
-      label: Tool version and macOS
-      placeholder: "e.g. chrome-ctl 0.1.0, macOS 15.x, Apple M4 Pro"
+      label: Tool version, macOS version and chip
+      placeholder: "mac-use-mcp-blood 0.1.23, macOS 15, Apple M4 Pro"
     validations:
       required: true
 
   - type: textarea
     id: repro
     attributes:
-      label: Command and reproduction steps
-      placeholder: |
-        Exact command and steps to reproduce.
+      label: Steps to reproduce
+      description: Include the command or MCP request. For Blood, include the client and --jobs setting.
     validations:
       required: true
 
   - type: textarea
     id: actual
     attributes:
-      label: Expected vs actual output
-      placeholder: |
-        Expected: ...
-        Actual (including exit code and stderr JSON, plus `mac-ax-ctl doctor` if Accessibility-related): ...
+      label: What did you expect and what happened?
+      description: Include the exit code and error output. For Accessibility issues, add the output of mac-ax-ctl doctor.
     validations:
       required: true

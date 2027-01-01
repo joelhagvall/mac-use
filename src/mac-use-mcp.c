@@ -1,5 +1,5 @@
 // mac-use-mcp: zero-dependency native macOS stdio MCP server for mac-use.
-// Exposes 6 compact tools (~738 tokens total tools/list) dispatching directly via
+// Exposes six tools dispatched directly via
 // fork+execv (never /bin/sh) to sibling mac-use binaries (chrome-ctl, safari-ctl,
 // mac-ax-ctl, mac-apps-ctl, clip-ctl, mac-files-ctl, mac-notify).
 //
@@ -764,16 +764,16 @@ static int readMcpMessage(FILE *fp, Buf *out, bool *oversizedOut) {
     }
 }
 
-// ------------------------------------------------------------------ MCP tools schema (~738 tokens)
+// ------------------------------------------------------------------ MCP tools schema
 
 static const char *kToolsListJson =
     "{\"tools\":["
-    "{\"name\":\"browser\",\"description\":\"Drive Chrome (default, CDP; run ['launch','--headless'] first if not running) or Safari (backend:'safari', live tabs) in background via chrome-ctl/safari-ctl. Prefer --compact and batch (--done-when/--checkpoint/resume on chrome).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"backend\":{\"type\":\"string\",\"enum\":[\"chrome\",\"safari\"]},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"CLI args, e.g. ['launch','--headless'] then ['open','https://example.com','--read','--main','--compact']\"},\"stdin\":{\"type\":\"string\",\"description\":\"Optional stdin for '-'\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
-    "{\"name\":\"desktop\",\"description\":\"Drive native macOS app GUIs in background via mac-ax-ctl (launch, inspect [--enable-ax for Electron] [--query], click, set, batch, --done-when, --checkpoint/resume, OCR, focus-free tile).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"CLI args, e.g. ['inspect','Notes','--compact'] or ['tile','TextEdit','Notes']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
-    "{\"name\":\"apps\",\"description\":\"Focus-free Apple Notes (list/get/create/edit --remove-line/--append-to-line --suffix/--replace --with/--body), Reminders (lists/list/create/create-many), Calendar (lists/events/create), and Mail drafts (mail draft; no delete/send) via mac-apps-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"e.g. ['notes','create','Title','body'] or ['reminders','create-many','[\\\"a\\\",\\\"b\\\"]','--list','L','--create-list']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
-    "{\"name\":\"clipboard\",\"description\":\"Read/write macOS clipboard text (get --text, set-text), HTML, images, or Finder files via clip-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
-    "{\"name\":\"files\",\"description\":\"Background file ops (ls, read, mkdir dir1 dir2..., mv [--rename-on-conflict -new] src... dst, cp; no delete), Finder tags, and iWork export via mac-files-ctl.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
-    "{\"name\":\"notify\",\"description\":\"Send a macOS notification via mac-notify.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}}"
+    "{\"name\":\"browser\",\"description\":\"Use chrome-ctl by default or set backend to 'safari' for live Safari tabs. Chrome batch supports --done-when, --checkpoint and resume.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"backend\":{\"type\":\"string\",\"enum\":[\"chrome\",\"safari\"]},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"If Chrome is stopped, run ['launch','--headless'] then ['open','https://example.com','--read','--main','--compact']\"},\"stdin\":{\"type\":\"string\",\"description\":\"Input for '-'\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"desktop\",\"description\":\"Inspect and control native apps with mac-ax-ctl. Use --enable-ax for Electron. Supports OCR, tile, batch, --done-when and --checkpoint.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"['inspect','Notes','--compact'] or ['tile','TextEdit','Notes']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"apps\",\"description\":\"mac-apps-ctl handles Notes, Reminders, Calendar and Mail drafts. No send or delete. Edit notes with --replace OLD --with NEW, --remove-line or --append-to-line MATCH --suffix TEXT.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"e.g. ['notes','create','Title','body'] or ['reminders','create-many','[\\\"a\\\",\\\"b\\\"]','--list','L','--create-list']\"},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"clipboard\",\"description\":\"Use clip-ctl for text (get --text, set-text), HTML, images and Finder files.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"stdin\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"files\",\"description\":\"Use mac-files-ctl for ls, read, mkdir, mv, cp, Finder tags and iWork export. Use mv --rename-on-conflict SUFFIX to keep both files. No delete.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}},"
+    "{\"name\":\"notify\",\"description\":\"Send a macOS notification with mac-notify.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeoutSec\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":180}},\"required\":[\"args\"]}}"
     "]}";
 
 static bool jStrEq(const J *v, const char *lit) {
@@ -1040,7 +1040,7 @@ static void handleMessage(const char *raw, size_t rawLen, double defaultTimeout)
         bufJsonStr(&resp, proto, strlen(proto));
         bufStr(&resp, ",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"mac-use-mcp\",\"version\":");
         bufJsonStr(&resp, MAC_USE_VERSION, strlen(MAC_USE_VERSION));
-        bufStr(&resp, "},\"instructions\":\"Native focus-free macOS automation (Chrome/Safari, Apple Notes/Reminders/Calendar/Mail drafts via apps, file ops via files, AX GUI via desktop, clipboard). Prefer apps & files over desktop GUI for zero disturbance, and pass --compact.\"}}");
+        bufStr(&resp, "},\"instructions\":\"Use apps and files before desktop to keep focus in place. Pass CLI arguments in args. Prefer --compact for reads.\"}}");
         (void)sendMcpMessage(resp.p, resp.n);
         bufFree(&resp);
     } else if (jStrEq(method, "ping")) {
@@ -1069,15 +1069,10 @@ static void handleMessage(const char *raw, size_t rawLen, double defaultTimeout)
 
 static void printHelp(void) {
     puts(
-        "mac-use-mcp: zero-dependency native macOS stdio MCP server\n"
-        "\n"
-        "Usage:\n"
-        "  mac-use-mcp [--timeout SEC]   Run JSON-RPC 2.0 MCP server on stdin/stdout\n"
-        "  mac-use-mcp --version         Print version JSON\n"
-        "  mac-use-mcp --help            Show this help\n"
-        "\n"
-        "Tools exposed: browser, desktop, apps, clipboard, files, notify.\n"
-        "Set MAC_USE_BIN_DIR to override sibling binary directory."
+        "Usage: mac-use-mcp [--timeout SEC] | --version | --help\n"
+        "Serve browser, desktop, apps, clipboard, files and notify over stdio.\n"
+        "Each call has 125 seconds by default. Set --timeout from 0.5 to 180 seconds.\n"
+        "Set MAC_USE_BIN_DIR to use CLIs outside the server directory."
     );
 }
 

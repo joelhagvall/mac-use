@@ -1,0 +1,197 @@
+namespace lab
+
+// Count page actions, including side effects on mousedown before a DOM click.
+// One failed checkpoint with one remaining click. Three processes each attempt
+// resume once. Atomic file replacement and OS lock release on exit are assumed.
+// A new batch reusing the id, power loss and external edits are out of scope.
+@derive(Eq, Hash, Copy)
+priv enum Disk { Failed, Running, Indeterminate, DoneWhenFailed, Completed }
+
+@derive(Eq, Hash, Copy)
+priv enum Phase { Ready, Loaded, Armed, Sent, Applied, VerifyOnly, Locked, Refused, Finished, Crashed }
+
+@derive(Eq, Hash, Copy)
+priv struct State {
+    priv disk: Disk = .Failed,
+    priv callers: [Phase; 3] = [.Ready, .Ready, .Ready],
+    priv effects: u8 = 0,
+    priv delayed: u8 = 0,
+}
+
+@derive(Eq, Copy, Show)
+priv enum Fault { None, NoLock, RetryUnknown, RetryRunning, RetryDoneWhen, RetryPartial }
+
+@derive(Copy, Show)
+priv struct Resume { priv fault: Fault, priv reliable: bool = false }
+
+@derive(Copy, Show)
+priv enum Event { Begin, Arm, Send, Apply, InterruptedGesture, FailBeforeSend, LoseReply, Crash, Save, ConditionFailed, LateClick, Undelivered, Idle }
+
+@derive(Copy, Show)
+priv struct Action { priv actor: u64, priv event: Event }
+
+priv fn holds_lock(p: Phase) -> bool { p is .Loaded | .Armed | .Sent | .Applied | .VerifyOnly }
+priv fn finished(s: State) -> bool {
+    for i in 0..s.callers.len() {
+        if s.callers[i] == .Ready || holds_lock(s.callers[i]) { return false }
+    }
+    s.delayed == 0
+}
+
+priv fn advance(m: Resume, s: State, a: Action) -> Option<State> {
+    let n = s
+    let p = s.callers[a.actor]
+    if m.reliable && (a.event is .FailBeforeSend | .Crash | .LoseReply | .ConditionFailed | .InterruptedGesture) { return .None }
+    let next: Phase = match (p, a.event) {
+        (.Ready, .Begin) => {
+            let busy = false
+            for i in 0..s.callers.len() {
+                if holds_lock(s.callers[i]) { busy = true }
+            }
+            if busy && m.fault != .NoLock { .Locked }
+            else { match s.disk {
+                .Failed => .Loaded,
+                .Running => if m.fault == .RetryRunning { .Loaded } else { .Refused },
+                .Indeterminate => if m.fault == .RetryUnknown { .Loaded } else { .Refused },
+                .DoneWhenFailed => if m.fault == .RetryDoneWhen { .Loaded } else { n.disk = .Running; .VerifyOnly },
+                .Completed => .Finished,
+            } }
+        },
+        (.Loaded, .Arm) => { n.disk = .Running; .Armed },
+        (.Armed, .FailBeforeSend) => { n.disk = .Failed; .Finished },
+        (.Armed, .Send) => .Sent,
+        (.Sent, .Apply) => { n.effects += 1; .Applied },
+        // An event handler may have already run even if a subsequent check
+        // rejects the rest of the gesture, for example after DOM replacement.
+        (.Applied, .InterruptedGesture) => {
+            n.disk = if m.fault == .RetryPartial { .Failed } else { .Indeterminate }
+            .Finished
+        },
+        (.Sent | .Applied, .LoseReply) => {
+            if p == .Sent { n.delayed += 1 }
+            n.disk = .Indeterminate
+            .Finished
+        },
+        (_, .Crash) => {
+            if !holds_lock(p) { return .None }
+            if p == .Sent { n.delayed += 1 }
+            .Crashed
+        },
+        (.Applied | .VerifyOnly, .Save) => { n.disk = .Completed; .Finished },
+        (.Applied | .VerifyOnly, .ConditionFailed) => { n.disk = .DoneWhenFailed; .Finished },
+        (_, .LateClick | .Undelivered) => {
+            if s.delayed == 0 { return .None }
+            n.delayed -= 1
+            if a.event is .LateClick { n.effects += 1 }
+            return .Some(n)
+        },
+        (_, .Idle) => return if finished(s) { .Some(s) } else { .None },
+        _ => return .None,
+    }
+    n.callers[a.actor] = next
+    .Some(n)
+}
+
+impl verify.Model<State, Action> for Resume {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State {}) }
+    fn actions(m: Self, s: State, mut out: Vec<Action>) {
+        let events: [Event; 13] = [.Begin, .Arm, .Send, .Apply, .InterruptedGesture, .FailBeforeSend, .LoseReply, .Crash, .Save, .ConditionFailed, .LateClick, .Undelivered, .Idle]
+        for actor in 0..s.callers.len() {
+            for i in 0..events.len() {
+                let a = Action { actor, event: events[i] }
+                if actor != 0 && (a.event is .LateClick | .Undelivered | .Idle) { continue }
+                if advance(m, s, a) is .Some(_) { out.push(a) }
+            }
+        }
+    }
+    fn step(m: Self, s: State, a: Action) -> Option<State> { advance(m, s, a) }
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.effects > 1 { broken.push(verify.FailureId.invariant("resume", .Custom("duplicate"))) }
+        if (s.disk is .Completed | .DoneWhenFailed) && s.effects == 0 {
+            broken.push(verify.FailureId.invariant("resume", .Custom("false receipt")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Goal { Stopped }
+
+impl verify.Temporal<State, Action, Goal, Goal> for Resume {
+    fn holds(_m: Self, _p: Goal, s: State) -> bool { finished(s) }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut _fair: Vec<verify.Fairness<Goal>>) {
+        props.push(.Eventually { pred: .Stopped })
+    }
+}
+
+test "four injected faults produce duplicate actions" {
+    let faults: [Fault; 4] = [.RetryUnknown, .RetryRunning, .NoLock, .RetryDoneWhen]
+    for i in 0..faults.len() {
+        let spec = verify.spec<Resume, State, Action>(Resume { fault: faults[i] })
+        let run = spec.try_explore(.{ name: "broken", deadlock: true })
+        let .Violated { id, witness: .Trace { steps, .. }, .. } = run.verdict else { assert false; return }
+        assert id.kind == verify.FailureKind.Custom("duplicate")
+        dbg(faults[i])
+        dbg(steps)
+    }
+}
+
+test "three resume attempts terminate with at most one action" {
+    let spec = verify.spec<Resume, State, Action>(Resume { fault: .None })
+    let run = spec.try_explore(.{ name: "resume", deadlock: true })
+    run.verdict.assert_proved()
+    assert run.space.is_exhausted()
+    spec.try_liveness(run.space, .{ name: "all callers finish" }).assert_proved()
+    dbg("states: ${run.space.states_len()}")
+    dbg("transitions: ${run.space.generated_edges()}")
+    let success = 0u64
+    let interrupted = 0u64
+    let unknown = 0u64
+    let contention = 0u64
+    let late = 0u64
+    let missing = 0u64
+    let locked_then_refused = 0u64
+    for i in 0..run.space.states_len() {
+        let .Some(s) = run.space.get_cloned(i) else { assert false; return }
+        if s.delayed > 0 && s.callers[1] == .Refused { late += 1 }
+        if !finished(s) { continue }
+        if s.disk == .Indeterminate && s.effects == 0 { missing += 1 }
+        if s.effects != 1 { continue }
+        if s.disk == .Indeterminate && s.callers[1] == .Locked && s.callers[2] == .Refused { locked_then_refused += 1 }
+        if s.disk == .Completed { success += 1 }
+        if s.disk == .Running && s.callers[1] == .Refused { interrupted += 1 }
+        if s.disk == .Indeterminate && s.callers[1] == .Refused { unknown += 1 }
+        if s.callers[1] == .Locked { contention += 1 }
+    }
+    assert success > 0 && interrupted > 0 && unknown > 0 && contention > 0 && late > 0
+    assert missing > 0 && locked_then_refused > 0
+}
+
+test "a clean run completes once in every ordering" {
+    let spec = verify.spec<Resume, State, Action>(Resume { fault: .None, reliable: true })
+    let run = spec.try_explore(.{ name: "no failures", deadlock: true })
+    run.verdict.assert_proved()
+    spec.try_liveness(run.space, .{ name: "clean termination" }).assert_proved()
+    let terminal = 0u64
+    for i in 0..run.space.states_len() {
+        let .Some(s) = run.space.get_cloned(i) else { assert false; return }
+        if finished(s) {
+            assert s.disk == .Completed && s.effects == 1
+            terminal += 1
+        }
+    }
+    assert terminal > 0
+    let _ = dbg("clean terminal states: ${terminal}")
+}
+
+test "mac-use 0.1.16 classifies a partial gesture as retryable" {
+    let spec = verify.spec<Resume, State, Action>(Resume { fault: .RetryPartial })
+    let run = spec.try_explore(.{ name: "partial gesture", deadlock: true })
+    let .Violated { id, witness: .Trace { steps, .. }, .. } = run.verdict else { assert false; return }
+    assert id.kind == verify.FailureKind.Custom("duplicate")
+    let partial = false
+    for step in steps {
+        if step.event is .InterruptedGesture { partial = true }
+    }
+    assert partial
+    let _ = dbg(steps)
+}

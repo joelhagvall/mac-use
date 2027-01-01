@@ -1637,8 +1637,11 @@
     el.dispatchEvent(new win.MouseEvent('mouseover', common));
     el.dispatchEvent(new win.MouseEvent('mousedown', common));
     try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
+    // A pointer or mouse handler can act before click. Once dispatch has
+    // started, a failed recheck cannot establish that replay is safe.
+    const interrupted = (err, delivered = 0) => Object.assign({}, err, { indeterminate: true, clicksDelivered: delivered });
     const afterFocusErr = recheckBeforeNext();
-    if (afterFocusErr) return afterFocusErr;
+    if (afterFocusErr) return interrupted(afterFocusErr);
     const upOpts = Object.assign({}, common, { buttons: 0 });
     if (typeof win.PointerEvent === 'function') {
       el.dispatchEvent(new win.PointerEvent('pointerup', upOpts));
@@ -1647,35 +1650,24 @@
     // Re-check again right before el.click() so pointerup/mouseup handlers cannot mutate type='submit'/inert/disabled.
     // If an option/menuitem (e.g. Select2 dropdown option) applied its selection on mouseup and synchronously detached itself,
     // skip el.click() and treat the completed gesture as success (C10); regular buttons detaching before onclick still error DETACHED (G5).
-    const postUpGuard = checkPostGuard();
-    if (postUpGuard) return postUpGuard;
-    if (!isConnectedToTop(el)) {
-      let isMouseUpOption = false;
+    const afterUpErr = recheckBeforeNext();
+    if (afterUpErr && afterUpErr.detached) {
       let curUp = el;
       for (let d = 0; curUp && d < 8; d++, curUp = flatParentSameDoc(curUp)) {
         const tg = (curUp.tagName || '').toUpperCase();
-        if (tg === 'OPTION' || hasRoleInSet(curUp, MOUSEUP_OPTION_ROLES)) { isMouseUpOption = true; break; }
+        if (tg === 'OPTION' || hasRoleInSet(curUp, MOUSEUP_OPTION_ROLES)) return null;
         if (isSemanticActivatableAncestor(curUp)) break;
       }
-      if (isMouseUpOption) return null;
-      return { ok: false, error: 'DETACHED', detached: true, label: errLabel(), tag: el.tagName, url: location.href };
     }
-    if (isInert(el, createModalContext())) {
-      return { ok: false, error: 'INERT', partial: true, label: errLabel(), tag: el.tagName, url: location.href };
-    }
-    if (isDisabledControl(el)) {
-      return { ok: false, error: 'DISABLED', label: errLabel(), tag: el.tagName, url: location.href };
-    }
+    if (afterUpErr) return interrupted(afterUpErr);
     if (typeof el.click === 'function') {
       el.click();
     } else {
       el.dispatchEvent(new win.MouseEvent('click', upOpts));
     }
     if (isDouble === true) {
-      // G1: Click 1 has already been delivered; any failure before dblclick completes is indeterminate for checkpoint resume.
-      const markIndet = (errObj, delivered) => (errObj ? Object.assign({}, errObj, { indeterminate: true, clicksDelivered: delivered }) : null);
       const preDblErr = recheckBeforeNext();
-      if (preDblErr) return markIndet(preDblErr, 1);
+      if (preDblErr) return interrupted(preDblErr, 1);
       const d2Down = Object.assign({}, common, { detail: 2 });
       const d2Up = Object.assign({}, upOpts, { detail: 2 });
       if (typeof win.PointerEvent === 'function') {
@@ -1683,16 +1675,16 @@
       }
       el.dispatchEvent(new win.MouseEvent('mousedown', d2Down));
       const midDblErr = recheckBeforeNext();
-      if (midDblErr) return markIndet(midDblErr, 1);
+      if (midDblErr) return interrupted(midDblErr, 1);
       if (typeof win.PointerEvent === 'function') {
         el.dispatchEvent(new win.PointerEvent('pointerup', d2Up));
       }
       el.dispatchEvent(new win.MouseEvent('mouseup', d2Up));
       const postDblErr = recheckBeforeNext();
-      if (postDblErr) return markIndet(postDblErr, 1);
+      if (postDblErr) return interrupted(postDblErr, 1);
       el.dispatchEvent(new win.MouseEvent('click', d2Up));
       const preDblEventErr = recheckBeforeNext();
-      if (preDblEventErr) return markIndet(preDblEventErr, 2);
+      if (preDblEventErr) return interrupted(preDblEventErr, 2);
       el.dispatchEvent(new win.MouseEvent('dblclick', d2Up));
     }
     return null;
@@ -4194,7 +4186,7 @@
     if (resObj && resObj.blocked) bOut.blocked = true;
     if (resObj && resObj.reason) bOut.reason = resObj.reason;
     if (resObj && resObj.indeterminate) bOut.indeterminate = true;
-    if (resObj && resObj.clicksDelivered) bOut.clicksDelivered = resObj.clicksDelivered;
+    if (resObj && resObj.clicksDelivered !== undefined) bOut.clicksDelivered = resObj.clicksDelivered;
     if (resObj && resObj.blocked && resObj.reason === 'SUBMIT_GUARD') {
       bOut.hint = 'Pass --allow-submit on CLI AND "allowSubmit": true on this step';
     }

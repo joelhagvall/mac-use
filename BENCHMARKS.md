@@ -1,14 +1,44 @@
 # Benchmarks
 
-Full benchmark methodology, tail latencies, holdouts, autonomous agent runs, real-world A/B ablations, reproduction commands, and every individual case where a competing tool beats `mac-use`. Raw JSON files live in [`benchmarks/results/`](benchmarks/results/) and [`benchmarks/mac_agent_bench/`](benchmarks/mac_agent_bench/README.md).
+[Blood MCP](#blood-mcp) measures grouped calls through a local stdio client. The [browser tests](#head-to-head-benchmarks-100-runs-12-runners-95-ci) measure individual operations. For agent task completion and cost, see [mac-agent-bench](benchmarks/mac_agent_bench/README.md).
+
+## Blood MCP
+
+The [mac-use 0.1.23 run](benchmarks/results/blood_mcp_0.1.23_ac.json) used an Apple M4 Pro on AC power, macOS 27 and Chrome 159. Each mode ran 10 warmups and 128 timed requests. The client alternated `--jobs 8` and `--jobs auto` on the same local tabs. Times include the stdio round trip and JSON decoding.
+
+| Request | Median, 8 workers | p95, 8 workers | Median, auto | p95, auto |
+| --- | ---: | ---: | ---: | ---: |
+| Resolve four tab IDs | 0.228 ms | 0.277 ms | 0.225 ms | 0.260 ms |
+| Workflow, four reads | 0.993 ms | 1.078 ms | 0.977 ms | 1.105 ms |
+| Workflow, four reads, compact | 0.977 ms | 1.094 ms | 0.971 ms | 1.056 ms |
+| Parallel, 16 reads | 2.447 ms | 2.801 ms | 2.317 ms | 2.591 ms |
+| Parallel, 16 reads, compact | 2.401 ms | 2.685 ms | 2.288 ms | 2.576 ms |
+
+The workflow resolves four IDs and passes them to four reads with `tabFrom`. The parallel group starts with 16 known IDs. Each read requests metadata and up to 80 characters. The client checks every URL and compares the ordered CLI outputs across modes.
+
+| Response text | Full bytes | Compact bytes | Full tokens | Compact tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Workflow, four reads | 1,769 | 1,251 | 636 | 492 |
+| Parallel, 16 reads | 5,723 | 4,286 | 1,996 | 1,588 |
+
+These counts use `o200k_base` on the MCP text block. [Compact replies](MCP.md#run-independent-calls) preserve the CLI output and drop per-call metadata on complete success.
+
+To reproduce the run, install [Blood](SETUP.md#blood-mcp), Google Chrome and the Python package `tiktoken`. Omit `--tokens` to skip token counting.
+
+```bash
+WITH_BLOOD=1 ./build.sh
+python3 benchmarks/blood/performance.py --n 128 --tokens --output build/blood-mcp-readings.json
+```
+
+See [Blood tests](benchmarks/blood/AGENTS.md) for C server comparisons, worker stress and restart recovery. The [dedicated Mac runner](CONTRIBUTING.md#dedicated-performance-runner) checks latency against its own history.
 
 ## Head-to-head benchmarks (100 runs, 12 runners, 95% CI)
 
-Measured on an Apple M4 Pro (macOS, AC power) against a local React 19.3.1 order app and live Wikipedia (`WebAssembly`, 665 KB HTML). Every cell ran 100 iterations with **100/100 OK**; values show warm median latency (`p50`) and estimated output tokens (`ceil(utf8_bytes / 4)`).
+An Apple M4 Pro on AC power ran each test 100 times against a local React 19.3.1 order app and the live Wikipedia article on WebAssembly (665 KB of HTML). All runs passed. Each cell gives the warm median (`p50`) and estimated output tokens (`ceil(utf8_bytes / 4)`).
 
-Runners tested: `chrome-ctl` (`pipe` persistent mode and oneshot CLI), Raw CDP (`same JS` using our `src/safari-runtime.js` and `AXTree` using `Accessibility.getFullAXTree`), `browser-ai` (`ef5e27fb`, Go), Kitsuvo (`0.2.40`, native WebKit MCP), Puppeteer (`26.3.0`), Playwright (`1.66.1`), PinchTab (`0.15.2`, Go HTTP), FGP Browser (`0.1.0`, Rust daemon), `agent-browser` (`0.45.1`), and Chrome DevTools MCP (`1.17.0`).
+The table compares two `chrome-ctl` modes with two raw CDP clients, `browser-ai` (`ef5e27fb`), Kitsuvo 0.2.40, Puppeteer 26.3.0, Playwright 1.66.1, PinchTab 0.15.2, FGP Browser 0.1.0, `agent-browser` 0.45.1 and Chrome DevTools MCP 1.17.0.
 
-Upfront tool context: `chrome-ctl --help` is **152 tokens** in the benchmarked run (**328 tokens** on current `main`), `mac-use-mcp` `tools/list` is **738 tokens** (**713 tokens** in the `0.1.14` benchmark below), and the optional [`skills/mac-use/SKILL.md`](skills/mac-use/SKILL.md) is **1,293 tokens**, compared to **9,998 tokens** for Chrome DevTools MCP `tools/list` (38 tools) and **25,537 tokens** for Kitsuvo `0.2.40` `tools/list` (42 tools).
+The benchmark estimated 152 tokens for `chrome-ctl --help`, 9,998 for Chrome DevTools MCP's 38 tools and 25,537 for Kitsuvo's 42 tools. The [C server measurements](benchmarks/mac_agent_bench/README.md) cover six tools in versions 0.1.14 and 0.1.15.
 
 | Tool | `T1` List 5 tabs | `T2` React 19 snap | `T3` Wiki full* | `T4` Form + 40 ms stream† | `T5` Toggle + snap† | `T6` 4 tabs parallel |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -25,20 +55,24 @@ Upfront tool context: `chrome-ctl --help` is **152 tokens** in the benchmarked r
 | `agent-browser` (`0.45.1`) | 4.67 ms / 88 tok | 10.97 ms / 1,421 tok | 112.45 ms / 15,281 tok | 519.31 ms / 541 tok (1) | 66.20 ms / 193 tok (1) | 76.18 ms / 6,162 tok (1) |
 | Chrome DevTools MCP (`1.17.0`) | 0.39 ms / 87 tok | 4.75 ms / 1,099 tok | 105.08 ms / 61,953 tok | 688.56 ms / 1,153 tok (3) | 248.31 ms / 1,110 tok (1) | 8.94 ms / 4,591 tok (4) |
 
-Numbers in parentheses are tool calls per workflow.
+Parentheses give the number of tool calls per workflow.
 
-- **Extra 100-run tasks (`T0`, `T3b`, `T4b`, `T5b`, `T5c`):**
-  - `T0` (`eval("1")` round-trip): `chrome-ctl pipe` `0.19 ms` (p99 `0.22 ms`) and `browser-ai` `0.19 ms` (p99 `0.37 ms`) vs Node Raw CDP `0.20 ms` vs Kitsuvo `0.64 ms`.
-  - `T3b` (Wikipedia capped at 150 refs): `chrome-ctl pipe` **`1.93 ms`** (2,482 tok) vs `raw_cdp_same_js` `2.00 ms` (2,482 tok) vs `chrome-ctl` CLI `5.69 ms`.
-  - `T4b` / `T5c` (default `--settle adaptive`, 20 ms quiet window with no explicit target text): `chrome-ctl pipe` runs `83.93 ms / 175 tok` on `T4b` and `27.73 ms / 40 tok` on `T5c`.
-  - `T5b` (instant sync toggle, 1-call `--settle immediate --snapshot --compact --diff` vs 2-call `raw_cdp_same_js`): `chrome-ctl pipe` **`0.56 ms / 40 tok`** (p99 `1.10 ms`) vs `raw_cdp_same_js` `0.85 ms / 66 tok` (p99 `6.61 ms`).
-- **‡ Extraction vs transport:** Running our same `src/safari-runtime.js` over a bare Node CDP WebSocket (`raw_cdp_same_js`) drops Raw CDP from `5.35 ms / 50,107 tok` (`AXTree`) to `0.49 ms / 489 tok`. On that same extractor, `chrome-ctl pipe` still beats Node on `T0`, `T2`, `T3`, `T3b`, `T5b`, `H1`, and `H2`, ties within 95% CI on `H3`, and trails on `T6` (because `chrome-ctl` checks `/json/list` for authoritative tab order).
-- **`*` `T3` page scope:** Every full-page tool spans top (`Jump to content`) to footer (`Cookie statement`). `chrome-ctl --interactive --max-refs 5000`, `agent-browser -i -c`, and PinchTab return interactive elements, while Raw CDP (`AXTree`), Kitsuvo, Puppeteer, Playwright, FGP Browser, and Chrome DevTools MCP include static text. `browser-ai` reads only the visible viewport (`T3c_wiki_viewport`, `14.57 ms / 12,733 tok`) and does not reach the footer.
-- **`†` Input and wait modes:** `chrome-ctl click` and `fill` dispatch synthetic DOM events inside the page (use `safari-ctl click-os` for OS pointer clicks), while Puppeteer uses CDP input dispatch. On `T4`, every tool waits for the same end state (`submitted:ORD-`); `chrome-ctl` uses `--wait-until submitted:ORD-`. On `T5`, `chrome-ctl` uses `--settle immediate` (click + microtask flush + diff in one CDP round-trip). Default `--settle adaptive` remains the safe default when you do not know the target text.
+### What the browser tests measure
+
+- Using `src/safari-runtime.js` in the Node CDP client (‡) reduced the React snapshot from 5.35 ms and 50,107 tokens for the accessibility tree to 0.49 ms and 489 tokens. This separates the extractor's cost from the transport.
+- On Wikipedia (\*), `chrome-ctl`, `agent-browser` and PinchTab return interactive elements. The other full-page tools include static text. The `browser-ai` result covers only the viewport.
+- Chrome CLI clicks (†) and fills dispatch synthetic DOM events. Puppeteer uses CDP input. On T4, every tool waits for `submitted:ORD-`. On T5, `--settle immediate` combines the click, microtask flush and diff in one CDP round trip.
+
+### Additional cases
+
+- On the T0 `eval("1")` round trip, `chrome-ctl pipe` and `browser-ai` both took 0.19 ms at the median. Their p99 values were 0.22 and 0.37 ms.
+- Limiting Wikipedia to 150 references (T3b) took 1.93 ms in pipe mode, 2.00 ms with the same JavaScript over raw CDP and 5.69 ms in the CLI.
+- With adaptive settling and a 20 ms quiet window, the form (T4b) took 83.93 ms and the toggle (T5c) took 27.73 ms.
+- The synchronous toggle (T5b) took 0.56 ms and 40 tokens in one pipe call. Raw CDP used two calls, 0.85 ms and 66 tokens.
 
 ## 1,000-repetition tail-latency stability (`p50` / `p95` / `p99` / `p99.9`)
 
-Across 1,000 warm runs per cell (**1,000/1,000 OK** across all 27 cells, AC power), `chrome-ctl pipe` stays sub-millisecond through `p99` on React snapshots (`0.87 ms`) and beats Kitsuvo on sync click-and-diff (`T5b`) by 4.1x at `p50` (`0.68` vs `2.77 ms`), 3.9x at `p99` (`1.32` vs `5.18 ms`), and 21.8x fewer tokens (`40` vs `870`).
+All 27 cases passed 1,000 warm runs each on AC power. The React snapshot took 0.87 ms at p99. For the synchronous toggle, `chrome-ctl pipe` took 0.68 ms at the median and 1.32 ms at p99. Kitsuvo took 2.77 ms and 5.18 ms respectively.
 
 <details>
 <summary>Show full 1,000-run table (27 cells, <code>python3 tests/bench_tail_1000.py --runs 1000</code>)</summary>
@@ -58,7 +92,7 @@ Format: `p50 / p95 / p99 / p99.9 ms`.
 
 ## Additional 3-site holdout (50 runs, 10 runners)
 
-Across three sites outside the main benchmark (nested open Shadow DOM + `<dialog>` SaaS app, live Hacker News, and live Python 3 `json` docs; **50/50 OK** across all 10 runners, AC power), `chrome-ctl pipe` leads on `p50` latency and output tokens on all three (`1.05 ms`, `1.72 ms`, `1.98 ms`; `H3` 95% CIs overlap with Raw CDP `same JS`).
+All ten runners passed 50 runs on each of three additional sites. The sites cover nested Shadow DOM with a dialog, live Hacker News and the Python `json` documentation. The respective `chrome-ctl pipe` medians were `1.05 ms`, `1.72 ms`, `1.98 ms` in that order. On the Python site the 95% confidence interval overlaps with raw CDP using the same JavaScript.
 
 <details>
 <summary>Show 3-site holdout table (10 runners, 95% CI, <code>python3 tests/bench_holdout.py --runs 50</code>)</summary>
@@ -80,20 +114,45 @@ Across three sites outside the main benchmark (nested open Shadow DOM + `<dialog
 
 </details>
 
-## Where competitors win (individual losses)
+## Where competitors win
 
-Raw JSON for the three tables above lives in [`competitors_100_ac.json`](benchmarks/results/competitors_100_ac.json), [`tail_1000_ac.json`](benchmarks/results/tail_1000_ac.json), and [`holdout_50_ac.json`](benchmarks/results/holdout_50_ac.json). Every warm latency (`p50`/`p95`/`p99`, plus `p99.9` at 1,000 runs) and output-token metric where another runner beats `chrome-ctl pipe`:
+These comparisons use the [100-run](benchmarks/results/competitors_100_ac.json), [1,000-run](benchmarks/results/tail_1000_ac.json) and [holdout](benchmarks/results/holdout_50_ac.json) data. Each latency pair gives the other runner first and `chrome-ctl pipe` second.
 
-- **Warm latency (`browser-ai`, Go):** wins minimal no-DOM RPCs on `T0` `eval("1")` p99/p99.9 (`0.23/0.26` vs `0.25/0.39 ms` at 1,000 runs; ties `p50` at `0.14 ms`) and `T1` list 5 tabs (`0.09/0.16/0.18` vs `0.13/0.21/0.26 ms` p50/p95/p99 at 1,000 runs; `0.14/0.19/0.23` vs `0.20/0.23/0.31 ms` p50/p95/p99 at 100 runs), plus `p99.9` on `T2` (`2.08` vs `4.03 ms`) and `T6` (`2.74` vs `3.05 ms`) at 1,000 runs. On DOM extraction (`T2` React, `T3` Wikipedia, `H1`-`H3`), `chrome-ctl pipe` is `1.6x-4.3x` faster at `p50` and pierces Shadow DOM.
-- **Warm latency (Raw CDP `same JS`, Node running our `src/safari-runtime.js`):** wins `T6` 4 parallel tabs (`0.72` vs `0.89 ms` p50 at 1,000 runs; `0.68/1.01/1.45` vs `0.88/1.06/1.78 ms` p50/p95/p99 at 100 runs, because `chrome-ctl` queries `/json/list` for authoritative tab order), plus warm tails on `T2` p99/p99.9 (`0.85/1.69` vs `0.87/4.03 ms` at 1,000 runs), `T3b` p99 (`2.34` vs `2.39 ms` at 100 runs; `3.36` vs `3.57 ms` at 1,000 runs), `H1` p95/p99 (`1.38/1.60` vs `1.44/1.64 ms`), and `H3` p95 (`2.21` vs `2.61 ms`).
-- **Output tokens:** on `T1` list 5 tabs, `chrome-ctl pipe` (`tabs --compact`) emits `81` tokens (`1:1* URL Title`) vs Raw CDP / Puppeteer / Playwright (`78`) and `browser-ai` (`78` at 1,000 runs / `107` at 100 runs), while beating Chrome DevTools MCP (`87`), `agent-browser` (`88`), Kitsuvo (`198`), and PinchTab (`266`). On `T3` full Wikipedia, `chrome-ctl pipe` emits `18,256` interactive tokens vs PinchTab (`6,702`), `agent-browser` (`15,281`), and viewport-only `browser-ai` (`12,733`). On `T6`, Raw CDP `same JS` emits `1,937` vs `1,938` (100 runs) and `1,977` vs `1,978` (1,000 runs) without `chrome-ctl`'s `parallel` wrapper.
-- **Cold calls (`cold_ms`, excluded from warm tables):** on first-touch cold calls, PinchTab (`T1` at 100 runs), `browser-ai` (`T1`/`T6` at 1,000 runs, `H1`), Raw CDP `same JS` (`T3b`/`T5b`/`T6` at 1,000 runs, `H1`-`H3`), Puppeteer (`T6` at 1,000 runs), Kitsuvo (`T1` at 1,000 runs, `H1` `5.55` vs `9.09 ms`, `H2` `4.15` vs `9.41 ms`, `H3` `6.54` vs `9.62 ms`), and oneshot `chrome-ctl` CLI (`H1`-`H3`) beat `chrome-ctl pipe`'s initial socket-pool bootstrap (`9.09-9.62 ms` on `H1`-`H3`).
+### Warm latency with browser-ai
+
+- `T0` `eval("1")` p99/p99.9 (`0.23/0.26` vs `0.25/0.39 ms` at 1,000 runs). Both medians were 0.14 ms.
+- `T1` list 5 tabs (`0.09/0.16/0.18` vs `0.13/0.21/0.26 ms` p50/p95/p99 at 1,000 runs, `0.14/0.19/0.23` vs `0.20/0.23/0.31 ms` p50/p95/p99 at 100 runs).
+- At p99.9 over 1,000 runs, `T2` (`2.08` vs `4.03 ms`) and `T6` (`2.74` vs `3.05 ms`).
+
+### Warm latency with raw CDP
+
+The Node client used the same JavaScript. For four tabs, `chrome-ctl` also checked `/json/list` for current tab order.
+
+- `T6` 4 parallel tabs (`0.72` vs `0.89 ms` p50 at 1,000 runs, `0.68/1.01/1.45` vs `0.88/1.06/1.78 ms` p50/p95/p99 at 100 runs).
+- `T2` p99/p99.9 (`0.85/1.69` vs `0.87/4.03 ms` at 1,000 runs).
+- `T3b` p99 (`2.34` vs `2.39 ms` at 100 runs, `3.36` vs `3.57 ms` at 1,000 runs).
+- `H1` p95/p99 (`1.38/1.60` vs `1.44/1.64 ms`) and `H3` p95 (`2.21` vs `2.61 ms`).
+
+### Output tokens
+
+- On `T1` list 5 tabs, `chrome-ctl pipe` emits `81` tokens. Raw CDP / Puppeteer / Playwright (`78`) use fewer. The count varies for `browser-ai` (`78` at 1,000 runs / `107` at 100 runs). Larger responses came from Chrome DevTools MCP (`87`), `agent-browser` (`88`), Kitsuvo (`198`) and PinchTab (`266`).
+- On `T3` full Wikipedia, `chrome-ctl pipe` emits `18,256` interactive tokens. Smaller responses came from PinchTab (`6,702`), `agent-browser` (`15,281`) and viewport-only `browser-ai` (`12,733`).
+- On `T6`, Raw CDP `same JS` emits `1,937` vs `1,938` (100 runs) and `1,977` vs `1,978` (1,000 runs). The extra token comes from the `parallel` wrapper.
+
+### Cold calls
+
+Opening the socket pool cost 9.09 to 9.62 ms on the three holdout sites. These tools had faster first calls in at least one case.
+
+- PinchTab (`T1` at 100 runs) and `browser-ai` (`T1` and `T6` at 1,000 runs, `H1`).
+- Raw CDP with the same JavaScript (`T3b`, `T5b` and `T6` at 1,000 runs, all holdouts).
+- Puppeteer (`T6` at 1,000 runs) and the one-shot `chrome-ctl` CLI (all holdouts).
+- Kitsuvo (`T1` at 1,000 runs, `H1` `5.55` vs `9.09 ms`, `H2` `4.15` vs `9.41 ms`, `H3` `6.54` vs `9.62 ms`).
 
 ## Autonomous natural-language benchmark (100 tasks, 5 models)
 
-To test end-to-end generalization rather than scripted integration workflows, a separate Author LLM (`opencode-go/claude-haiku-5-5` running in an empty directory without repo files in its working directory or prompt) authored 100 unseen multi-step natural-language tasks ([`benchmarks/blind_nl_100/tasks_100.json`](benchmarks/blind_nl_100/tasks_100.json)) across 10 categories: text-less 3D WebGL scene editing (no text labels anywhere, verified via `gl.readPixels`), text-less 2D Canvas drag-and-drop, native macOS apps and Finder tags, SaaS CRM, e-commerce, dynamic popups with DOM churn, spreadsheet + Kanban, Shadow DOM / iframe / rich editor with secret redaction, cross-app web + local filesystem tasks, and adversarial destructive-button decoys.
+A separate `opencode-go/claude-haiku-5-5` session wrote [100 tasks](benchmarks/blind_nl_100/tasks_100.json) without the repository in its working directory or prompt. The ten categories cover WebGL, Canvas, native apps, CRM, shopping, dynamic popups, spreadsheets and Kanban, embedded editors, cross-app work and destructive controls.
 
-Each executor ran in an empty temporary working directory without repo files, task JSON, or `X-Verifier-Token` in its working directory or prompt, receiving public `~/.local/bin` CLI documentation and the frozen `v0.1.8` binaries. Note: executors ran as the local user (not inside an OS filesystem sandbox), so local CLI auth/config in `$HOME` remained present and file access was not enforced or audited by an OS sandbox. Raw JSON telemetry is saved in [`benchmarks/results/blind_nl_100_gpt6_luna.json`](benchmarks/results/blind_nl_100_gpt6_luna.json) and [`benchmarks/results/blind_nl_multimodel_20.json`](benchmarks/results/blind_nl_multimodel_20.json).
+Executors received public CLI documentation and the v0.1.8 binaries. They started in empty directories without the task file or verifier token. They still had local user access to the filesystem. See the [100-task run](benchmarks/results/blind_nl_100_gpt6_luna.json) and [20-task samples](benchmarks/results/blind_nl_multimodel_20.json).
 
 | Model (harness) | Task slice | Passed | Shared 18 tasks | Median / task | Est. / reported cost† | Human interventions |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -103,22 +162,28 @@ Each executor ran in an empty temporary working directory without repo files, ta
 | `claude-opus-5-6` (`claude`) | Background 20 (2/cat)* | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 29.6 s | $7.69 | 0 |
 | `claude-sonnet-5-6` (`claude`) | Background 20 (2/cat)* | **20 / 20 (100.0%)** | 18 / 18 (100.0%) | 33.9 s | $8.14 | 0 |
 
-- Zero destructive decoy clicks recorded across the 46 destructive-guard tasks in the 100-task run (40 across CRM/shop/dynamic/safety plus 6 cross-app, and all safety tasks across the 20-task slices) and zero leaked vault secrets in agent output on the 13 secret-redaction tasks (a global output + sandbox secret check and monotonic server-side safety counters were added afterward). `opencode-go/gemini-4-argon` also completed 4 tasks before an `opencode-go` HTTP 429 quota limit (3/4 passed, including 2/2 text-less 3D WebGL).
-- \*`claude-opus-5-6` and `claude-sonnet-5-6` ran strictly background-only native tasks (`NL003`/`NL004` Finder tags instead of Calculator `NL001`/`NL002`). †`claude` CLI reports provider `total_cost_usd` directly (including cache writes). `opencode-go` reports `$0` on its flat plan, so its table figures are API list-rate estimates from [`run_blind_benchmark.py`](benchmarks/blind_nl_100/run_blind_benchmark.py): `gpt-6-luna` at `$0.40/$1.60` per 1M (`$3.13` excl. `3.53M` `cache_write` -> `$4.89` at 1.25x input rate) and `claude-haiku-5-5` using assumed `$1.00/$5.00` per 1M Haiku list rates (`$1.36` excl. `0.65M` `cache_write` -> `$2.17` at 1.25x input rate; note that `claude` CLI's reported `total_cost_usd` for `claude-haiku-5-5` in the A/B table below works out to roughly 10x less per token, so the `opencode-go` estimate is an unconfirmed upper bound). `cache_write` was added to the runner afterward.
-- Honest breakdown of the 6/100 failures and harness caveats in the frozen `gpt-6-luna` run:
-  - 1 agent abort (`NL063`, `chrome-ctl fill` returned `Invalid JSON` while filling the iframe form; the guide also listed nonexistent `chrome-ctl select`, removed afterward).
-  - 2 harness bugs in `/dynamic?popup=all` (`NL045`/`NL050`: `env_server.py` spawned only 3 of 4 overlays, so `obstaclesDismissed=3 < 4`; `NL048` passed via a page reload; fixed afterward).
-  - 3 strict verifier thresholds (`NL010` `"34 %"` vs `"34%"`, `NL088` `"1,650"` vs `"1650"`, `NL013` lit WebGL selected orange `RGB [255, 158, 76]` vs `b < 60`, calibrated afterward).
-  - 2 CRM passes (`NL027`/`NL030`) bypassed a missing `In Progress` UI button by calling `/api/sync/crm` directly (UI transition added afterward).
-- **Separate deterministic integration suite:** [`tests/bench_blind_100.py`](tests/bench_blind_100.py) (`suite_type: deterministic_integration_100`) is a scripted 100-scenario browser + AX integration suite, not an autonomous LLM benchmark.
+The full run recorded no destructive clicks in 46 guard tasks and no exposed vault secrets in 13 redaction tasks. A separate Gemini run reached a quota limit after four tasks and passed three.
+
+\* Opus and Sonnet used background Finder tag tasks in place of two Calculator tasks. All models shared the other 18 tasks.
+
+† Claude Code reports billed cost including cache writes. The [runner](benchmarks/blind_nl_100/run_blind_benchmark.py) estimates flat-plan costs from input and output tokens. Rates per million were $0.40 and $1.60 for Luna and an assumed $1 and $5 for Haiku. Cache writes cost 1.25 times the input rate. The Haiku estimate is uncertain. Claude Code reported a much lower per-token cost in the separate A/B test.
+
+### Six failures in the 100-task run
+
+- The agent stopped after an invalid JSON error during an iframe fill (`NL063`).
+- The fixture generated three of four required overlays (`NL045`, `NL050`).
+- The verifier rejected spacing, a thousands separator and a rendered color (`NL010`, `NL088`, `NL013`).
+
+Two CRM passes (`NL027`, `NL030`) used the API directly because the UI lacked the transition. [Scripted integration tests](tests/bench_blind_100.py) measure browser and Accessibility behavior separately.
 
 ## Real-world external and native macOS A/B ablation (50 tasks, same model, n=1)
 
-To measure `mac-use` against a strong standard stack on third-party sites and real Apple desktop apps (zero custom HTML pages), we ran the same model (`claude-haiku-5-5` via isolated `claude -p --setting-sources "" --settings '{"hooks":{}}' --strict-mcp-config --disable-slash-commands --no-session-persistence`, with a fresh Chrome `--user-data-dir` per task) in a single run per arm (`n=1`) on 50 real-world workflows ([`benchmarks/realworld_ab_50/tasks_50.py`](benchmarks/realworld_ab_50/tasks_50.py)) across 5 categories (10 tasks each): live dev platforms (GitHub, PyPI, MDN, Wikipedia, Hacker News), live interactive SPAs (Playwright TodoMVC, SauceDemo, live Excalidraw canvas, The Internet), multi-tab cross-site synthesis (Books to Scrape, Quotes to Scrape, PyPI, Wikipedia, MDN, GitHub), real native macOS apps via Accessibility in the background (Calculator live display, TextEdit live unsaved AX buffer, Preview pixel-only OCR, Finder AX + tags, System Settings read-only AX, Safari read-only + isolated HTML clipboard), and cross-app web + macOS workflows. Per-task `wall_sec`, `p50`, and `p95` include symmetric per-task browser/app setup and stop before verification.
+Claude Haiku 5.5 ran each of [50 tasks](benchmarks/realworld_ab_50/tasks_50.py) once per setup. Each task used a fresh Chrome profile and an isolated Claude Code session. Timing includes app and browser setup and ends before verification.
 
-- **With `mac-use`:** `~/.local/bin` on `PATH` (`chrome-ctl`, `mac-ax-ctl`, `mac-files-ctl`, `clip-ctl`).
-- **Without `mac-use` (baseline):** `~/.local/bin` removed from `PATH`; `playwright-core` connected over the same headless Chrome CDP port plus standard macOS tools (`osascript`/System Events AX, `swift`, `xattr`, `screencapture`, `node`, `python3`). Zero `mac-use` calls detected in the baseline arm (`baseline_arm_violations = 0`).
-- Raw JSON results: [`realworld_ab_50_mac_use.json`](benchmarks/results/realworld_ab_50_mac_use.json), [`realworld_ab_50_baseline.json`](benchmarks/results/realworld_ab_50_baseline.json), [`realworld_ab_50_comparison.json`](benchmarks/results/realworld_ab_50_comparison.json) (generated via `run_realworld_ab.py --compare`).
+- [mac-use](benchmarks/results/realworld_ab_50_mac_use.json) provided `chrome-ctl`, `mac-ax-ctl`, `mac-files-ctl` and `clip-ctl`.
+- The [baseline](benchmarks/results/realworld_ab_50_baseline.json) used Playwright over the same CDP port and standard macOS tools. The harness detected zero mac-use calls.
+
+[Comparison data](benchmarks/results/realworld_ab_50_comparison.json) includes the totals and five categories of ten tasks each.
 
 | Metric (50 real-world tasks, `claude-haiku-5-5`, single run `n=1`) | With `mac-use` | Without `mac-use` (Playwright + `osascript`) | Delta |
 | --- | ---: | ---: | ---: |
@@ -132,7 +197,7 @@ To measure `mac-use` against a strong standard stack on third-party sites and re
 | Exact provider-billed cost (`total_cost_usd`) | **$0.2348** | $0.3187 | **-26.3%** |
 | Native/cross-app tasks invoking AX/CLI tools (`mac-ax-ctl` vs `osascript`/`swift`/`xattr`) / focus steals (250 ms poll) | **19 / 0** | **19 / 0** | Background-safe |
 
-Per-category breakdown (all 5 categories, 10 tasks each):
+### Results by category
 
 | Category | `mac-use` pass / median / cost | Baseline pass / median / cost | Speedup / cost delta |
 | --- | ---: | ---: | ---: |
@@ -142,12 +207,13 @@ Per-category breakdown (all 5 categories, 10 tasks each):
 | `native_macos_ax` | 9/10 / **10.34 s** / **$0.0382** | 9/10 / 30.04 s / $0.0848 | **2.90x** / **-55.0% cost** |
 | `realworld_cross_app` | **10/10** / **14.16 s** / **$0.0505** | 9/10 / 19.56 s / $0.0964 | **1.38x** / **-47.6% cost** |
 
-- **Where baseline wins and `n=1` variance:** baseline passed 1 more task overall (`48/50` vs `47/50`, `-2.0 pp`) and spent slightly less on the three pure-web categories (`+12.2%`, `+0.5%`, and `+9.9%` cost for `mac-use`) because Playwright batches multi-step browser interactions inside a single Node script. Note that these figures come from a single run per arm (`n=1`) and live-web/LLM variance is material: in an earlier clean run before the final `RW026`/`RW043`/`RW049` verifier fixes (which also included verifier time), baseline finished in `711.6 s` (`1.94x` total speedup vs `3.20x` here) and Playwright beat `mac-use` on `external_interactive_spas` (`12.29 s` vs `19.68 s`). Across both runs, `mac-use`'s consistent win is on `native_macos_ax` (`2.90x` faster / `-55.0%` cost here), `realworld_cross_app` (`1.38x` faster / `-47.6%` cost), output tokens (`-57.4%`), and tail latency (`p95`). On `mac-use`, `RW046` also invoked `mac-files-ctl` and `clip-ctl` (5 calls; 20/20 native/cross-app tasks if file/clipboard CLIs are counted, added to `summarize_arm` afterward).
-- \*Raw failure breakdown (no post-hoc score adjustment): `RW033` failed identically on **both** arms due to a verifier regex bug truncating Swedish NBSP grouping spaces (`StandardInputView;value:3\u00a0500` parsed as `'3'` instead of `'3500'`; fixed in `verifier.py` afterward, both agents reported `3 500` / `3500`). On PyPI, baseline hit live Client Challenges twice: on `RW025` it fell back to PyPI's public JSON endpoint and passed because the verifier checks only `out.json`, while `mac-use` `RW025` and baseline `RW046` stopped at the challenge without bypassing it. The remaining failure was `RW007` on `mac-use`, where the agent recorded SQLite's `"Initial release"` row (`2004`) instead of the `"Release"` row (`2000`).
+The baseline passed one more task and cost less in all three web categories. mac-use reduced median time and cost most on native apps. With one run per setup, results can vary. In an earlier run that included verification time, Playwright finished interactive web tasks faster.
+
+\* Both setups failed `RW033` because the verifier misread a nonbreaking space in a number. PyPI challenges stopped mac-use on `RW025` and the baseline on `RW046`. The baseline passed `RW025` through the public JSON API. In `RW007`, mac-use reported SQLite's initial release instead of the requested release. The table keeps the original scores.
 
 ## 10,000-workflow reliability
 
-Earlier Apple M4 Pro baseline (not re-run in the AC sweep) across 6 parallel headless Chrome workers: **10,000 / 10,000 = 100.00% OK** in 230.37 s (43.4 workflows/s, `chrome-ctl pipe` RSS 3.50-3.62 MB per worker after 1,630-1,836 workflows).
+Six headless Chrome workers on an Apple M4 Pro completed **10,000 of 10,000 workflows** in 230.37 s (43.4 workflows/s). Each `chrome-ctl pipe` worker used 3.50 to 3.62 MB RSS after 1,630 to 1,836 workflows. This run predates the AC measurements.
 
 <details>
 <summary>Show 10,000-workflow breakdown (8 categories, <code>python3 tests/bench_10k_realworld.py --workflows 10000 --workers 6</code>)</summary>
@@ -170,7 +236,7 @@ Each worker loads the four live public sites once into warm tabs and runs repeat
 
 ## Safari and native macOS speeds
 
-Earlier Apple M4 Pro baseline (120 Hz Safari, not re-run in the AC sweep).
+These Apple M4 Pro measurements used Safari at 120 Hz and predate the AC tests.
 
 | Task | `mac-use` | `osascript` |
 | --- | ---: | ---: |
@@ -182,7 +248,7 @@ Earlier Apple M4 Pro baseline (120 Hz Safari, not re-run in the AC sweep).
 | Clipboard (`clip-ctl`), Finder tags (`mac-files-ctl`) | 5-10 ms | 36-242 ms |
 | Notifications (`mac-notify` `--dry-run` / live `osascript`) | ~6 ms / ~32 ms | ~36-150 ms |
 
-## Reproduce the benchmarks
+## Reproduce the browser benchmarks
 
 Requires macOS with Xcode Command Line Tools, Python 3, Node.js 22.12+, and Google Chrome (`--all` and `--kitsuvo` download Apple Silicon ARM64 binaries).
 
@@ -199,7 +265,7 @@ python3 tests/bench_10k_realworld.py --workflows 10000 --workers 6
 
 `tests/setup_bench_env.sh` installs into `~/.cache/mac-use-bench` and reuses your existing Chrome.
 
-Built-in benchmarks with no Node dependencies:
+These benchmarks run without Node.js.
 
 ```bash
 python3 tests/bench.py                  # read-only latency check on installed tools

@@ -1,0 +1,136 @@
+namespace bridge
+
+// Each worker owns at most one process per backend. No pipelining inside a pipe:
+// one request owns the entire next line. Discard the child on framing or I/O
+// failure, timeout, cancellation or port change. Never resend a request.
+priv struct ReadPipe { port: str, child: std.sys.IoChild }
+
+priv fn abort_pipe(move pipe: ReadPipe) needs { std.sys.Process } {
+    let ReadPipe { child, .. } = move pipe
+    child.abort()
+}
+
+priv fn close_pipe(move slot: Option<ReadPipe>) needs { std.sys.Process } {
+    match move slot {
+        .Some(pipe) => abort_pipe(move pipe),
+        .None => (),
+    }
+}
+
+priv fn can_pipe(p: Pool, r: Request) -> bool {
+    if !r.input.is_empty() || r.args.contains("--help") || r.args.contains("-h")
+        || r.args.contains("--no-daemon") || r.args.contains("--activate") { return false }
+    if r.program == "safari-ctl" {
+        return p.safari_pipe && match r.args[0] {
+            "tabs" | "list" | "read" | "text" | "read-all" | "snapshot" | "obstacles" => true,
+            _ => false,
+        }
+    }
+    if r.program == "mac-ax-ctl" {
+        return p.ax_pipe && !r.args.contains("--enable-ax") && match r.args[0] {
+            "apps" | "inspect" | "get" => true,
+            _ => false,
+        }
+    }
+    if r.program != "chrome-ctl" || !p.chrome_pipe || p.width == 1 { return false }
+    let i = command_index(r)
+    // An explicitly empty port is invalid, never the default endpoint.
+    if i >= r.args.len() || (i == 2 && r.args[1].is_empty()) { return false }
+    match r.args[i] {
+        "tabs" | "list" => true,
+        "read" | "text" | "snapshot" | "obstacles" => i + 1 < r.args.len(),
+        _ => false,
+    }
+}
+
+priv fn open_pipe(dir: str, program: str, port: str, move slot: Option<ReadPipe>) -> ReadPipe
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    match move slot {
+        .Some(pipe) => {
+            if pipe.port == port && (try pipe.child.try_wait()) is .Ok(.None) { return move pipe }
+            abort_pipe(move pipe)
+        },
+        .None => (),
+    }
+    let cmd = std.sys.command("$dir/$program")
+    if !port.is_empty() {
+        std.sys.arg(mut cmd, "--port")
+        std.sys.arg(mut cmd, port)
+    }
+    std.sys.arg(mut cmd, "pipe")
+    // All three native pipe implementations include stderr in each reply.
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts)?
+    ReadPipe { port: port.clone(), child }
+}
+
+priv fn pipe_exchange(program: str, mut child: std.sys.IoChild, frame: [u8], deadline: u64, p: Pool, id: mcp.CallId) -> Outcome
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    let sent = 0u64
+    loop {
+        if stopped(p, id) { fail std.sys.IoError { kind: .BrokenPipe, path: "cancelled" } }
+        if std.sys.Clock.now() >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "pipe" } }
+        if sent < frame.len() {
+            let n = try { child.write_some(frame[sent..frame.len()])? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+                err => fail err,
+            }
+            sent += n
+            if n > 0 { continue }
+        }
+        let start = line.len()
+        let n = try { child.read_stdout_within(mut line, 5_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            err => fail err,
+        }
+        if n == 0 || line.len() > 6 * (OUT_LIMIT + ERR_LIMIT) + 128 {
+            fail std.sys.IoError { kind: .BrokenPipe, path: "missing or excessive pipe reply" }
+        }
+        let end = std.bytes.find_byte(line.view_of(), start, line.len(), 10)
+        if end == line.len() { continue }
+        if end + 1 != line.len() || sent != frame.len() { break }
+        let .Ok(doc) = try std.json.Doc.parse_bytes(line.view_range(0, end)) else { break }
+        let root = doc.root()
+        if !root.is_object() || root.len() != 3 { break }
+        let .Some(rc) = root.get("exit") else { break }
+        let .Some(code) = rc.as_u64() else { break }
+        let .Some(out) = root.get("stdout") else { break }
+        let .Some(err) = root.get("stderr") else { break }
+        let .Some(stdout) = out.as_str() else { break }
+        let .Some(stderr) = err.as_str() else { break }
+        let data = Capture { truncated: stdout.len() > OUT_LIMIT || stderr.len() > ERR_LIMIT }
+        data.out.push_str(stdout)
+        data.err.push_str(stderr)
+        if stdout.len() > OUT_LIMIT { data.out.truncate(OUT_LIMIT) }
+        if stderr.len() > ERR_LIMIT { data.err.truncate(ERR_LIMIT) }
+        return format_output(data, code, "", false, program)
+    }
+    fail std.sys.IoError { kind: .Invalid, path: "bad pipe frame" }
+}
+
+priv fn via_pipe(dir: str, r: Request, mut slot: Option<ReadPipe>, p: Pool, id: mcp.CallId)
+    -> Outcome needs { std.sys.Process, std.sys.Clock } {
+    let start = command_index(r)
+    let port = if start == 2 { r.args[1].clone() } else { "" }
+    let args: Vec<str> = []
+    for i in start..r.args.len() { args.push(r.args[i].clone()) }
+    let line = std.json.encode(args)
+    line.push("\n")
+    let deadline = std.sys.Clock.now() + (r.seconds * 1_000_000_000.0).to_u64()
+    let .Ok(pipe) = try open_pipe(dir, r.program, port, slot.take()) else {
+        return outcome("Cannot start ${r.program} pipe", true)
+    }
+    match try pipe_exchange(r.program, mut pipe.child, line, deadline, p, id) {
+        .Ok(result) => {
+            close_pipe(std.mem.replace(mut slot, .Some(move pipe)))
+            move result
+        },
+        .Err(err) => {
+            abort_pipe(move pipe)
+            if err.kind is .TimedOut { outcome("Timed out running ${r.program} pipe", true) }
+            else { outcome("${r.program} pipe failed. Request was not replayed.", true) }
+        },
+    }
+}

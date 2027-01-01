@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -33,6 +34,7 @@ CORE_SHARE_FILES = [
 
 def isolated_env(tmp: Path) -> dict[str, str]:
     env = os.environ.copy()
+    env["WITH_BLOOD"] = "0"
     env["BUILD_DIR"] = str(tmp / "build")
     env["BIN_DIR"] = str(tmp / "bin")
     env["SHARE_DIR"] = str(tmp / "share")
@@ -57,6 +59,38 @@ def run_build(tmp: Path) -> subprocess.CompletedProcess[str]:
 
 
 class TestBuildAndSetup(unittest.TestCase):
+    def test_blood_selection_fails_before_install_on_wrong_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = isolated_env(Path(td))
+            sentinel = Path(env["BIN_DIR"]) / "mac-use-mcp-blood"
+            sentinel.parent.mkdir()
+            sentinel.write_text("unchanged")
+            for mode in ("auto", "1", "invalid"):
+                result = subprocess.run(["bash", str(REPO / "build.sh")],
+                                        env=dict(env, INSTALL="1", WITH_BLOOD=mode, BLOOD_BIN="/usr/bin/true"),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("WITH_BLOOD", result.stderr)
+                self.assertEqual(sentinel.read_text(), "unchanged")
+                self.assertFalse(Path(env["BUILD_DIR"]).exists())
+
+    def test_versioned_blood_install_from_separate_build_directory(self) -> None:
+        local = Path.home() / ".local/share/mac-use/toolchains/blood-0.0.28/blood"
+        if not (os.environ.get("BLOOD_BIN") or local.is_file() or shutil.which("blood")):
+            self.skipTest("Blood toolchain unavailable")
+        with tempfile.TemporaryDirectory(prefix="blood build ") as td:
+            env = isolated_env(Path(td))
+            version = "1.2.3-local"
+            env.update(WITH_BLOOD="1", INSTALL="1", MAC_USE_VERSION=version)
+            result = subprocess.run(["bash", str(REPO / "build.sh")], env=env,
+                                    capture_output=True, text=True, timeout=180)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in ("mac-use-mcp-blood", "mac-use-mcp", "chrome-ctl"):
+                binary = Path(env["BIN_DIR"]) / name
+                info = json.loads(subprocess.check_output([str(binary), "--version"], env=env, timeout=10))
+                self.assertEqual(info["version"], version)
+            self.assertFalse(list(Path(env["BIN_DIR"]).glob(".*.tmp.*")))
+
     def test_isolated_install_builds_all_six_tools(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mac-use-inst-") as td:
             tmp = Path(td)
@@ -66,6 +100,7 @@ class TestBuildAndSetup(unittest.TestCase):
 
             bin_dir = tmp / "bin"
             share_dir = tmp / "share"
+            self.assertFalse((bin_dir / "mac-use-mcp-blood").exists())
             help_env = isolated_env(tmp)
 
             for name in CORE_BINS:
@@ -129,6 +164,7 @@ class TestBuildAndSetup(unittest.TestCase):
             ".github/ISSUE_TEMPLATE/bug_report.yml",
             ".github/pull_request_template.md",
             "SETUP.md",
+            "MCP.md",
             "README.md",
             "BENCHMARKS.md",
             "AGENTS.md",
@@ -155,6 +191,9 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertIn("advisories", security_md.lower())
         self.assertIn("not a sandbox", security_md.lower())
         self.assertIn("eval", security_md.lower())
+        # Native batch clicks have a guard, standalone AX clicks do not.
+        for term in ("mac-ax-ctl", "click-ocr", "--app", "--allow-submit", '"allowSubmit": true', "Standalone AX"):
+            self.assertIn(term, security_md)
 
         bug_tpl = subprocess.run(
             ["ruby", "-ryaml", "-e", 'YAML.load_file(".github/ISSUE_TEMPLATE/bug_report.yml")'],
@@ -172,7 +211,15 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertEqual(ruby_check.returncode, 0, ruby_check.stderr)
 
         setup = (REPO / "SETUP.md").read_text(encoding="utf-8")
+        self.assertIn("SUBMIT_GUARD_UNVERIFIED", setup)
         readme = (REPO / "README.md").read_text(encoding="utf-8")
+        for doc in (readme, setup, skill):
+            self.assertIn("mac-use-mcp-blood --jobs auto", doc)
+            self.assertIn("MCP.md)", doc)
+        package = (REPO / "prototypes/blood-mcp/package.blood").read_text(encoding="utf-8")
+        compiler = re.search(r'toolchain: "([^"]+)"', package).group(1)
+        self.assertIn(f"Blood {compiler}", setup)
+        self.assertIn(f"toolchains/blood-{compiler}/blood", setup)
         self.assertIn("[SETUP.md](SETUP.md)", readme)
         self.assertIn("[BENCHMARKS.md](BENCHMARKS.md)", readme)
         self.assertIn("## Security", readme)
@@ -194,7 +241,8 @@ class TestBuildAndSetup(unittest.TestCase):
         rule_block = m.group(1)
         for tool in CORE_BINS:
             self.assertRegex(rule_block, rf"\b{re.escape(tool)}\b")
-        for flag in ("--no-activate", "--allow-submit", "--force"):
+        for flag in ("--no-activate", "--allow-submit", "--force", "mac-use-mcp-blood --jobs auto",
+                     "parallel", "workflow", "idempotencyKey"):
             self.assertIn(flag, rule_block)
 
         # Ensure zero personal macOS user paths, private Tailscale hostnames, or legacy repo names leak into tracked files
@@ -214,6 +262,23 @@ class TestBuildAndSetup(unittest.TestCase):
                 m_leak = pat.search(txt)
                 if m_leak is not None:
                     self.fail(f"personal path/host leak {m_leak.group(0)!r} in {p.relative_to(REPO)}")
+
+    def test_local_markdown_links(self) -> None:
+        # Include new guides before they are tracked, but skip generated build trees.
+        docs = {p.resolve(): p.read_text(encoding="utf-8") for p in REPO.rglob("*.md")
+                if not {".git", "build", ".tmp"}.intersection(p.relative_to(REPO).parts)}
+        for doc, body in docs.items():
+            prose = re.sub(r"^```.*?^```$", "", body, flags=re.M | re.S)
+            for link in re.findall(r"\]\(([^()\s]+)\)", prose):
+                if "://" in link or link.startswith("mailto:"):
+                    continue
+                with self.subTest(doc=doc.relative_to(REPO), link=link):
+                    path, _, anchor = link.partition("#")
+                    target = (doc.parent / path).resolve() if path else doc
+                    self.assertTrue(target.is_relative_to(REPO) and target.exists(), link)
+                    if anchor and target.suffix == ".md":
+                        headings = re.findall(r"^#{1,6} (.+)$", docs[target], re.M)
+                        self.assertIn(anchor, [re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings])
 
     def test_bench_percentile_and_p999_distinct_from_max(self) -> None:
         import sys
@@ -295,6 +360,26 @@ class TestBuildAndSetup(unittest.TestCase):
         finally:
             client.close()
 
+    def test_blood_benchmark_tables_match_recorded_run(self) -> None:
+        path = "benchmarks/results/blood_mcp_0.1.23_ac.json"
+        report = json.loads((REPO / path).read_text(encoding="utf-8"))
+        section = (REPO / "BENCHMARKS.md").read_text(encoding="utf-8").split("## Blood MCP\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(f"]({path})", section)
+        self.assertIn(f"{report['profile']['n']} timed requests", section)
+        rows = [line for line in section.splitlines() if line.startswith(("| Resolve ", "| Workflow,", "| Parallel,"))]
+        times, sizes = report["latency_ms"], report["response_sizes"]
+        expected = []
+        for name, case in (("Resolve four tab IDs", "tabs"), ("Workflow, four reads", "workflow4"),
+                           ("Parallel, 16 reads", "parallel16")):
+            for suffix in (("",) if case == "tabs" else ("", "-compact")):
+                label = name + (", compact" if suffix else "")
+                values = [times[f"{case}/{mode}{suffix}/{stat}"] for mode in ("8", "auto") for stat in ("median", "p95")]
+                expected.append(f"| {label} | " + " | ".join(f"{n:.3f} ms" for n in values) + " |")
+        for name, case in (("Workflow, four reads", "workflow4"), ("Parallel, 16 reads", "parallel16")):
+            counts = [sizes[case][unit][mode] for unit in ("bytes", "tokens") for mode in ("full", "compact")]
+            expected.append(f"| {name} | " + " | ".join(f"{n:,}" for n in counts) + " |")
+        self.assertEqual(rows, expected)
+
     def test_readme_matches_committed_benchmark_results(self) -> None:
         readme = (REPO / "README.md").read_text(encoding="utf-8")
         bench_doc = (REPO / "BENCHMARKS.md").read_text(encoding="utf-8")
@@ -309,13 +394,13 @@ class TestBuildAndSetup(unittest.TestCase):
         tail = json.loads(tail_txt)
         hold = json.loads(hold_txt)
 
-        hero = readme.split("## Quick start", 1)[0]
+        browser = readme.split("## Browser microbenchmarks", 1)[1].split("## Development", 1)[0]
         t2_us = int(round(tail["tasks"]["T2_snap_react"]["chrome_ctl_pipe"]["p50_ms"] * 1000))
         t5b_us = int(round(tail["tasks"]["T5b_sync_toggle_diff"]["chrome_ctl_pipe"]["p50_ms"] * 1000))
         t6_us = int(round(tail["tasks"]["T6_parallel_4tabs"]["chrome_ctl_pipe"]["p50_ms"] * 1000))
-        self.assertRegex(hero, rf"(?<![\d.,]){t2_us} µs React snapshots\b")
-        self.assertRegex(hero, rf"(?<![\d.,]){t5b_us} µs synchronous click-and-diff\b")
-        self.assertRegex(hero, rf"four parallel tab snapshots in {t6_us} µs\b")
+        self.assertRegex(browser, rf"(?<![\d.,]){t2_us} µs React snapshots\b")
+        self.assertRegex(browser, rf"(?<![\d.,]){t5b_us} µs synchronous click-and-diff\b")
+        self.assertRegex(browser, rf"four parallel tab snapshots in {t6_us} µs\b")
 
         cli_ratio = int(round(
             comp["tasks"]["T6_parallel_4tabs"]["agent_browser"]["p50_ms"]
@@ -335,12 +420,12 @@ class TestBuildAndSetup(unittest.TestCase):
         ))
         help_tok = comp["startup_and_schema"]["chrome_ctl_cli"]["help_tokens_est"]
         mcp_schema_tok = comp["startup_and_schema"]["chrome_devtools_mcp"]["schema_tokens_est"]
-        self.assertRegex(hero, rf"(?<![\d.,]){cli_ratio}x faster than Vercel's `agent-browser` CLI-to-CLI on four-tab snapshots\b")
-        self.assertRegex(hero, rf"(?<![\d.,]){pipe_t6_ratio}x in persistent `pipe` mode\b")
-        self.assertRegex(hero, rf"(?<![\d.,]){help_tok:,} tokens for `chrome-ctl --help` \(vs {mcp_schema_tok:,} tokens for Chrome DevTools MCP's tool list\)")
-        self.assertRegex(hero, rf"(?<![\d.,]){tok_pct}% fewer output tokens than Chrome DevTools MCP on click-and-diff\b")
+        self.assertRegex(browser, rf"(?<![\d.,]){cli_ratio}x faster than Vercel's `agent-browser` CLI-to-CLI on four-tab snapshots\b")
+        self.assertRegex(browser, rf"(?<![\d.,]){pipe_t6_ratio}x in persistent `pipe` mode\b")
+        self.assertRegex(browser, rf"(?<![\d.,]){help_tok:,} tokens for `chrome-ctl --help` \(vs {mcp_schema_tok:,} tokens for Chrome DevTools MCP's tool list\)")
+        self.assertRegex(browser, rf"(?<![\d.,]){tok_pct}% fewer output tokens than Chrome DevTools MCP on click-and-diff\b")
         self.assertRegex(
-            hero,
+            browser,
             rf"(?<![\d.,]){snap_tok_pct}% fewer on a single React snapshot \(`--interactive` compact snapshot vs full accessibility tree\)",
         )
 
@@ -439,12 +524,8 @@ class TestBuildAndSetup(unittest.TestCase):
                 )
                 self.assertEqual(plain, want_cell, (label, hk))
 
-        loss_sec = bench_doc.split("## Where competitors win (individual losses)", 1)[1].split("## 10,000-workflow", 1)[0]
-        bullets = [ln for ln in loss_sec.splitlines() if ln.startswith("- **")]
-        lat_bai = next(b for b in bullets if "Warm latency (`browser-ai`" in b)
-        lat_cdp = next(b for b in bullets if "Warm latency (Raw CDP `same JS`" in b)
-        tok_bul = next(b for b in bullets if b.startswith("- **Output tokens:**"))
-        cold_bul = next(b for b in bullets if b.startswith("- **Cold calls"))
+        loss_sec = bench_doc.split("## Where competitors win", 1)[1].split("## Autonomous", 1)[0]
+        _, lat_bai, lat_cdp, tok_bul, cold_bul = loss_sec.split("\n### ")
 
         def p_tup(obj: dict, keys=("p50_ms", "p95_ms", "p99_ms", "p999_ms")) -> str:
             return "/".join(fmt_ms(obj[k]) for k in keys)
@@ -462,7 +543,7 @@ class TestBuildAndSetup(unittest.TestCase):
             lat_bai,
         )
         self.assertIn(
-            f"`T1` list 5 tabs (`{p_tup(t1_t['browser_ai'], ('p50_ms', 'p95_ms', 'p99_ms'))}` vs `{p_tup(t1_t['chrome_ctl_pipe'], ('p50_ms', 'p95_ms', 'p99_ms'))} ms` p50/p95/p99 at 1,000 runs; "
+            f"`T1` list 5 tabs (`{p_tup(t1_t['browser_ai'], ('p50_ms', 'p95_ms', 'p99_ms'))}` vs `{p_tup(t1_t['chrome_ctl_pipe'], ('p50_ms', 'p95_ms', 'p99_ms'))} ms` p50/p95/p99 at 1,000 runs, "
             f"`{p_tup(t1_c['browser_ai'], ('p50_ms', 'p95_ms', 'p99_ms'))}` vs `{p_tup(t1_c['chrome_ctl_pipe'], ('p50_ms', 'p95_ms', 'p99_ms'))} ms` p50/p95/p99 at 100 runs)",
             lat_bai,
         )
@@ -470,7 +551,7 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertIn(f"`T6` (`{fmt_ms(t6_t['browser_ai']['p999_ms'])}` vs `{fmt_ms(t6_t['chrome_ctl_pipe']['p999_ms'])} ms`)", lat_bai)
 
         self.assertIn(
-            f"`T6` 4 parallel tabs (`{fmt_ms(t6_t['raw_cdp_same_js']['p50_ms'])}` vs `{fmt_ms(t6_t['chrome_ctl_pipe']['p50_ms'])} ms` p50 at 1,000 runs; "
+            f"`T6` 4 parallel tabs (`{fmt_ms(t6_t['raw_cdp_same_js']['p50_ms'])}` vs `{fmt_ms(t6_t['chrome_ctl_pipe']['p50_ms'])} ms` p50 at 1,000 runs, "
             f"`{p_tup(t6_c['raw_cdp_same_js'], ('p50_ms', 'p95_ms', 'p99_ms'))}` vs `{p_tup(t6_c['chrome_ctl_pipe'], ('p50_ms', 'p95_ms', 'p99_ms'))} ms` p50/p95/p99 at 100 runs",
             lat_cdp,
         )
@@ -479,7 +560,7 @@ class TestBuildAndSetup(unittest.TestCase):
             lat_cdp,
         )
         self.assertIn(
-            f"`T3b` p99 (`{fmt_ms(t3b_c['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3b_c['chrome_ctl_pipe']['p99_ms'])} ms` at 100 runs; "
+            f"`T3b` p99 (`{fmt_ms(t3b_c['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3b_c['chrome_ctl_pipe']['p99_ms'])} ms` at 100 runs, "
             f"`{fmt_ms(t3b_t['raw_cdp_same_js']['p99_ms'])}` vs `{fmt_ms(t3b_t['chrome_ctl_pipe']['p99_ms'])} ms` at 1,000 runs)",
             lat_cdp,
         )
@@ -492,10 +573,9 @@ class TestBuildAndSetup(unittest.TestCase):
             lat_cdp,
         )
 
-        tok_sents = [s.strip() for s in tok_bul.split(". ") if s.strip()]
-        t1_sent = next(s for s in tok_sents if "on `T1` list 5 tabs" in s)
-        t3_sent = next(s for s in tok_sents if "On `T3` full Wikipedia" in s)
-        t6_sent = next(s for s in tok_sents if "On `T6`" in s)
+        t1_sent, t3_sent, t6_sent = [line for line in tok_bul.splitlines() if line.startswith("- On ")]
+        for label, line in zip(("`T1` list 5 tabs", "`T3` full Wikipedia", "`T6`"), (t1_sent, t3_sent, t6_sent)):
+            self.assertIn(label, line)
         for shared_r in ("raw_cdp", "puppeteer", "playwright", "kitsuvo"):
             self.assertEqual(t1_c[shared_r]["tokens_est"], t1_t[shared_r]["tokens_est"], shared_r)
         self.assertEqual(t1_c["raw_cdp"]["tokens_est"], t1_c["puppeteer"]["tokens_est"])
@@ -755,7 +835,7 @@ class TestBuildAndSetup(unittest.TestCase):
         ordered_tools = ("mac-use", "godspeed", "fmu")
         display_names = {"mac-use": "mac-use", "godspeed": "godspeed", "fmu": "faster-mac-use"}
         expected_tool_headers = [f"`{display_names[t]} {comp3[t]['version']}`" for t in ordered_tools]
-        readme_s2 = (REPO / "README.md").read_text(encoding="utf-8").split("**Sweep 2:", 1)[1].split("Excluded identically", 1)[0]
+        readme_s2 = (REPO / "README.md").read_text(encoding="utf-8").split("### Three servers, 99 trials", 1)[1].split("## Browser microbenchmarks", 1)[0]
         s2_header = next(ln for ln in readme_s2.splitlines() if ln.startswith("| Metric"))
         self.assertEqual(_cells(s2_header)[1:], expected_tool_headers)
         s2_rows = {
@@ -790,7 +870,7 @@ class TestBuildAndSetup(unittest.TestCase):
             cell = s2_rows["Upfront MCP `tools/list` / runtime deps"][idx_t]
             self.assertIn(f"{comp3[t]['mcp_schema_tokens_est']:,} tok ({comp3[t]['mcp_tools']} tools)", cell)
 
-        mab_s2 = (bench_dir / "README.md").read_text(encoding="utf-8").split("## Head-to-head: `mac-use 0.1.15`", 1)[1]
+        mab_s2 = (bench_dir / "README.md").read_text(encoding="utf-8").split("## mac-use 0.1.15,", 1)[1]
         mab_overall = mab_s2.split("### Per-task breakdown", 1)[0]
         ov_header = next(ln for ln in mab_overall.splitlines() if ln.startswith("| Metric"))
         self.assertEqual(_cells(ov_header)[1:], expected_tool_headers)
@@ -827,7 +907,7 @@ class TestBuildAndSetup(unittest.TestCase):
         for idx_t, t in enumerate(ordered_tools):
             self.assertIn(comp3[t]["license"], ov_rows["Runtime dependencies / license"][idx_t])
 
-        mab_tasks = mab_s2.split("### Per-task breakdown", 1)[1].split("### Caveats", 1)[0]
+        mab_tasks = mab_s2.split("### Per-task breakdown", 1)[1].split("### Results and limitations", 1)[0]
         tasks_header = next(ln for ln in mab_tasks.splitlines() if ln.startswith("| Task"))
         self.assertEqual(_cells(tasks_header)[2:], expected_tool_headers)
         task_rows = {
@@ -1194,6 +1274,51 @@ class TestBuildAndSetup(unittest.TestCase):
             if added and ab_dir in sys.path:
                 sys.path.remove(ab_dir)
 
+    def test_stress_harness_guards_and_pipe_cleanup(self) -> None:
+        import sys
+        sys.path.insert(0, str(REPO / "tests"))
+        try:
+            from _bench_common import PipeSession
+        finally:
+            sys.path.pop(0)
+        # A Python ResourceWarning during finalization does not change the exit status.
+        pipe = PipeSession("/usr/bin/true", 1)
+        pipe.close()
+        pipe.close()
+        self.assertEqual(pipe.proc.poll(), 0)
+        for stream in (pipe.proc.stdin, pipe.proc.stdout, pipe.proc.stderr):
+            self.assertTrue(stream.closed, stream)
+
+        # Exercise the runner with a real unclosed file, including its finalizer.
+        leak = subprocess.run(
+            [sys.executable, "-W", "error::ResourceWarning", "-c",
+             "import test_all as suite\n"
+             "def leak():\n    f = open('../VERSION')\n    f.read()\n"
+             "suite.test('intentional leak', leak)\n"
+             "raise SystemExit(suite.failed)"],
+            cwd=REPO / "tests", capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(leak.returncode, 1, (leak.stdout, leak.stderr))
+        self.assertIn("ResourceWarning", leak.stdout)
+
+        for args, reason in [
+            (["tests/test_soak_reliability.py", "--cycles", "0"], "cycles"),
+            (["tests/test_soak_reliability.py", "--cycles", "13"], "cycles"),
+            (["tests/test_soak_reliability.py", "--duration", "nan"], "duration"),
+            (["tests/test_soak_reliability.py", "--checkpoint-interval", "inf"], "checkpoint-interval"),
+            (["benchmarks/blood/group_safety.py", "--ci", "--rounds", "-1"], "rounds"),
+            (["-O", "benchmarks/blood/group_safety.py", "--ci"], "assertions"),
+            (["-O", "benchmarks/blood/replay.py", "chrome"], "assertions"),
+            (["-O", "tests/test_soak_reliability.py"], "assertions"),
+            (["-O", "tests/test_all.py", "--ci"], "assertions"),
+            (["-O", "prototypes/blood-mcp/test_server.py"], "assertions"),
+        ]:
+            with self.subTest(args=args):
+                p = subprocess.run([sys.executable, *args], cwd=REPO, capture_output=True, text=True,
+                                   env={**os.environ, "CHROME_BIN": "/nonexistent/chrome"}, timeout=10)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(reason, p.stderr)
+
     def test_ci_workflows_and_strict_ci_chrome_guard(self) -> None:
         import sys
 
@@ -1225,13 +1350,15 @@ class TestBuildAndSetup(unittest.TestCase):
         self.assertIn("FILE_VERSION", rel_yml)
         self.assertNotIn("HOMEBREW_NO_INSTALL_FROM_API", rel_yml)
 
-        # Verify both GitHub Actions workflows parse as valid YAML
+        # Inspect actual, unconditional run steps. Comments must not satisfy a gate.
         y = subprocess.run(
             [
                 "ruby",
                 "-ryaml",
+                "-rjson",
                 "-e",
-                'YAML.load_file(".github/workflows/ci.yml"); YAML.load_file(".github/workflows/release.yml")',
+                'ci = YAML.load_file(".github/workflows/ci.yml"); YAML.load_file(".github/workflows/release.yml"); '
+                'puts JSON.generate(ci.fetch("jobs").fetch("check").fetch("steps"))',
             ],
             cwd=REPO,
             capture_output=True,
@@ -1239,6 +1366,25 @@ class TestBuildAndSetup(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(y.returncode, 0, y.stderr)
+        runs = [step["run"] for step in json.loads(y.stdout)
+                if "run" in step and "if" not in step and not step.get("continue-on-error")]
+        commands = [line.strip() for run in runs for line in run.splitlines() if not line.lstrip().startswith("#")]
+        for cmd in (
+            "WITH_BLOOD=1 ./build.sh",
+            "python3 -W error::ResourceWarning prototypes/blood-mcp/test_server.py",
+            "python3 -W error::ResourceWarning benchmarks/blood/replay.py chrome",
+            "python3 tests/test_all.py --ci",
+            'MAC_USE_MCP_BIN="$PWD/build/mac-use-mcp-blood" python3 tests/test_all.py --ci',
+        ):
+            self.assertIn(cmd, commands)
+        self.assertTrue(any("blood test --frozen" in line for line in commands))
+        stress = next(run for run in runs if "group_safety.py" in run)
+        self.assertIn("python3 -W error::ResourceWarning benchmarks/blood/test_performance.py", commands)
+        self.assertIn("python3 -W error::ResourceWarning benchmarks/blood/performance.py --n 64", commands)
+        self.assertRegex(stress, r'(?m)^for jobs in 2 8 16 auto; do\s+python3 -W error::ResourceWarning '
+                                 r'benchmarks/blood/group_safety\.py --ci --jobs "\$jobs" --rounds [1-9]\d*\s+done$')
+        sanitizer = next(run for run in runs if "-fsanitize=address,undefined" in run)
+        self.assertRegex(sanitizer, r"(?m)^\s*test_chrome_pipe_tab_list_connections\b")
 
         # Verify CI=1 refuses to silently skip headless Chrome CDP tests on the active interpreter (including Apple Python 3.9)
         p = subprocess.run(
@@ -1277,6 +1423,29 @@ class TestBuildAndSetup(unittest.TestCase):
         finally:
             if orig_use is not None:
                 os.environ["MAC_USE_SHARE_DIR"] = orig_use
+
+    def test_perf_runner_only_accepts_opted_in_main(self) -> None:
+        # Ruby YAML 1.1 maps unquoted "on" to true.
+        data = json.loads(subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e",
+             'puts JSON.generate(YAML.load_file(".github/workflows/performance.yml"))'],
+            cwd=REPO, text=True, timeout=10,
+        ))
+        events = data.get("on", data.get("true"))
+        self.assertEqual(set(events), {"push", "workflow_dispatch"})
+        self.assertEqual(events["push"]["branches"], ["main"])
+        self.assertEqual(data["permissions"], {"contents": "read"})
+        self.assertFalse(data["concurrency"]["cancel-in-progress"])
+        job = data["jobs"]["latency"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main' && vars.MAC_USE_PERF_ENABLED == 'true'")
+        self.assertEqual(job["runs-on"], ["self-hosted", "macOS", "ARM64", "mac-use-perf"])
+        checkout, build, gate = job["steps"]
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[a-f0-9]{40}$")
+        self.assertFalse(checkout["with"]["persist-credentials"])
+        self.assertEqual(build["run"], "WITH_BLOOD=1 ./build.sh")
+        self.assertIn("benchmarks/blood/performance.py", gate["run"])
+        self.assertIn('--history "$HOME/', gate["run"])
+        self.assertNotIn("continue-on-error", gate)
 
     def test_repo_invariants_and_context_budget(self) -> None:
         # 1. src/safari-runtime.js must never call Array.from (sites like Goodreads monkey-patch it)
@@ -1462,7 +1631,7 @@ class TestBuildAndSetup(unittest.TestCase):
         )
 
 
-AGENTS_MD_BUDGET_BYTES = 1781
+AGENTS_MD_BUDGET_BYTES = 1374
 
 
 def _strip_c_comments_and_strings(text: str) -> str:

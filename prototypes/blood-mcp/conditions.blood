@@ -1,0 +1,123 @@
+namespace bridge
+
+@derive(std.Json)
+priv struct Check {
+    kind: str = ""
+    value: str = ""
+    path: str = ""
+    op: str = ""
+}
+
+priv fn valid_pointer(path: str) -> bool {
+    if path.is_empty() { return true }
+    if path.len() > 512 || !path.starts_with("/") { return false }
+    let parts = path.split("/")
+    if parts.len() > 33 { return false }
+    for part in parts {
+        if part.replace("~0", "x").replace("~1", "x").contains("~") { return false }
+    }
+    true
+}
+
+// RFC 6901. Reject ambiguous fields along the path and non-canonical indices.
+priv fn scalar(text: str, path: str) -> Option<str> {
+    let .Ok(doc) = try std.json.Doc.parse_bytes_with(text, .{ max_depth: 64, surrogates: .Reject }) else { return .None }
+    let parts = path.split("/")
+    select_scalar(doc.root(), parts, 1)
+}
+
+priv fn select_scalar(node: std.json.DocNode, parts: Vec<str>, i: u64) -> Option<str> {
+    if i < parts.len() {
+        let part = parts[i]
+        if node.is_array() {
+            let parsed: Option<u64> = try std.num.parse_u64(part)
+            let .Some(index) = parsed else { return .None }
+            if "$index" != part { return .None }
+            let .Some(child) = node.at(index) else { return .None }
+            return select_scalar(child, parts, i + 1)
+        } else {
+            if !node.is_object() || !unique_fields(node) { return .None }
+            let key = part.replace("~1", "/").replace("~0", "~")
+            let .Some(child) = node.get(key) else { return .None }
+            return select_scalar(child, parts, i + 1)
+        }
+    }
+    if node.is_array() || node.is_object() || node.raw_bytes().len() > 65_536 { return .None }
+    if node.as_str() is .Some(value) { return .Some(std.json.encode(value)) }
+    .Some(std.text.from_utf8_lossy(node.raw_bytes()))
+}
+
+// Compare JSON decimals without collapsing adjacent integers through f64.
+// The JSON parser has validated the grammar. Bound work for extreme exponents.
+priv struct Decimal { negative: bool, scale: i64, digits: str }
+
+priv fn decimal(raw: str) -> Option<Decimal> {
+    if raw.is_empty() || raw.len() > 128 { return .None }
+    let parts = raw.replace("E", "e").split("e")
+    let power = 0i64
+    if parts.len() == 2 {
+        if parts[1].len() > 7 { return .None }
+        let exponent: Option<i64> = try std.num.parse_i64(parts[1].replace("+", ""))
+        let .Some(parsed) = exponent else { return .None }
+        power = parsed
+    }
+    let mantissa = parts[0].replace("-", "")
+    let whole = mantissa.split(".")
+    let digits = mantissa.replace(".", "")
+    let start = 0u64
+    let end = digits.len()
+    while start < end && digits.byte(start) == 48 { start += 1 }
+    while end > start && digits.byte(end - 1) == 48 { end -= 1 }
+    if start == end { return .Some(Decimal { negative: false, scale: -20_000_000, digits: "" }) }
+    .Some(Decimal { negative: raw.starts_with("-"), scale: power + whole[0].len().to_i64() - start.to_i64(),
+        digits: std.text.from_utf8_lossy(digits[start..end]) })
+}
+
+priv fn number_matches(actual: str, op: str, expected: str) -> bool {
+    let .Some(a) = decimal(actual) else { return false }
+    let .Some(b) = decimal(expected) else { return false }
+    let equal = a.negative == b.negative && a.scale == b.scale && a.digits == b.digits
+    let smaller = a.scale < b.scale || (a.scale == b.scale && std.text.cmp(a.digits, b.digits) is .Less)
+    let less = if a.negative != b.negative { a.negative }
+        else if a.negative { !equal && !smaller } else { smaller }
+    match op {
+        "eq" => equal, "lt" => less, "lte" => less || equal, "gt" => !less && !equal, "gte" => !less,
+        _ => false,
+    }
+}
+
+priv fn parse_check(kind: str, val: std.json.DocNode) -> Check fails { Invalid } {
+    if kind != "expectJson" {
+        let .Some(literal) = val.as_str() else { fail Invalid { message: "Expected literal string" } }
+        if (kind == "expectContains" && literal.is_empty()) || literal.len() > 1024 {
+            fail Invalid { message: "Invalid literal length" }
+        }
+        return Check { kind: kind.clone(), value: move literal }
+    }
+    let path = string_field(val, "path")
+    let op = string_field(val, "op")
+    let .Some(field) = val.get("path") else { fail Invalid { message: "Missing JSON pointer path" } }
+    let .Some(value) = val.get("value") else { fail Invalid { message: "Missing expected value" } }
+    if !val.is_object() || val.len() != 3 || !unique_fields(val) || !field.is_str() || !valid_pointer(path)
+        || value.is_object() || value.is_array() || value.raw_bytes().len() > 1024 {
+        fail Invalid { message: "Expected path, op and scalar value" }
+    }
+    let raw = if value.as_str() is .Some(s) { std.json.encode(s) } else { std.text.from_utf8_lossy(value.raw_bytes()) }
+    if value.is_number() && decimal(raw) is .None { fail Invalid { message: "Number exceeds precision limits" } }
+    if op != "eq" && (!value.is_number() || !(op == "lt" || op == "lte" || op == "gt" || op == "gte")) {
+        fail Invalid { message: "Use eq for scalars or lt, lte, gt, gte for numbers" }
+    }
+    Check { kind: kind.clone(), path, op, value: move raw }
+}
+
+priv fn numeric(raw: str) -> bool {
+    !raw.is_empty() && (raw.byte(0) == 45 || (raw.byte(0) >= 48 && raw.byte(0) <= 57))
+}
+
+priv fn passes(check: Check, text: str) -> bool {
+    if check.kind == "expectContains" { return text.contains(check.value) }
+    if check.kind == "expectEquals" { return text == check.value }
+    let .Some(raw) = scalar(text, check.path) else { return false }
+    if numeric(check.value) { return numeric(raw) && number_matches(raw, check.op, check.value) }
+    raw == check.value
+}

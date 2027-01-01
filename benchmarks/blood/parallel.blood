@@ -1,0 +1,75 @@
+namespace lab
+
+// A zero sample is a failed read and invalidates the run.
+priv fn read(cmd: std.sys.Command, expect: str, exact: bool = false) -> u64 needs { std.sys.Process } {
+    let start = std.perf.now_ns()
+    let ok = try {
+        let out = std.sys.Process.run(cmd)?
+        if exact { std.text.trim(out.stdout) == expect } else { out.stdout.contains(expect) }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    if ok { std.perf.now_ns() - start } else { 0u64 }
+}
+
+// One byte per request from the benchmark driver, one validated reply.
+priv fn workflow(f: Fixture) needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let safari = command("${f.bin}/safari-ctl", ["eval", "active", "1+1"])
+    let chrome = command("${f.bin}/chrome-ctl", f.snapshot)
+    let ax = command("${f.bin}/mac-ax-ctl", ["inspect", f.app.clone(), "--all-panes"])
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in_max(mut b, 1)? > 0 {
+        let op = b.view_of()[0]
+        b.clear()
+        if op <= 1 {
+            let (a, c, d) = if op == 0 {
+                let s = read(safari, "2", true)
+                let t = read(chrome, "Review SKU-1025")
+                let u = read(ax, "AX Test Fixture")
+                (s, t, u)
+            } else {
+                all {
+                    read(safari, "2", true),
+                    read(chrome, "Review SKU-1025"),
+                    read(ax, "AX Test Fixture"),
+                }
+            }
+            std.sys.Stdio.write_out("$a $c $d\n")?
+            continue
+        }
+        let start = std.perf.now_ns()
+        let ok = if op == 2 {
+            // Both sleeping tasks must be cancelled and joined.
+            try {
+                with_timeout(std.time.millis(20)) {
+                    let _ = all {
+                        std.tasks.sleep(std.time.millis(1000))?,
+                        std.tasks.sleep(std.time.millis(1500))?,
+                    }
+                }
+                false
+            } catch {
+                std.tasks.Timeout { .. } => true,
+                std.tasks.Cancelled { .. } => false,
+            }
+        } else if op == 3 {
+            // Blocking system calls need their own process budget.
+            let slow = command("${f.bin}/chrome-ctl", [
+                "--port", f.port.clone(), "wait", f.url.clone(), "false", "--timeout", "2",
+            ])
+            std.sys.timeout(mut slow, 50_000_000u64)
+            try {
+                let _ = std.sys.Process.run(slow)?
+                false
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true,
+                std.sys.IoError { .. } => false,
+                std.sys.Nonzero { .. } => false,
+            }
+        } else { return }
+        let elapsed = std.perf.now_ns() - start
+        std.sys.Stdio.write_out("$ok $elapsed\n")?
+    }
+}

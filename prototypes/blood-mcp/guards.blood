@@ -1,0 +1,114 @@
+namespace bridge
+
+// Shared by all Blood servers for this user, independent of the current
+// project. Keep lock files in place: unlinking a locked inode breaks exclusion.
+priv fn guard_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("MAC_USE_LOCK_DIR") ?? ""
+    if path.is_empty() {
+        let .Some(home) = std.sys.Env.var("HOME") else { return "" }
+        path = "$home/.mac-use-mcp-locks"
+    }
+    if !path.starts_with("/") { return "" }
+    if !private_dir(path) { std.sys.Fs.create_dir_mode(path, 448u32) ?? () }
+    if private_dir(path) { path } else { "" }
+}
+
+// Claim before the first possible effect. A lost reply, cancellation or
+// process crash must never free the same key for another dispatch.
+priv fn reserve_key(dir: str, key: str) -> bool needs { std.sys.Fs } {
+    if key.is_empty() { return true }
+    if dir.is_empty() { return false }
+    let digest = std.enc.hex_str(std.crypto.sha256(key))
+    let .Ok(fd) = try std.sys.Fs.open("$dir/once.$digest", .CreateNew) else { return false }
+    std.sys.Fs.close(move fd) ?? ()
+    true
+}
+
+priv fn domain(r: Request) -> str {
+    if read_only(r) { return "" }
+    match r.program {
+        "mac-files-ctl" => "files",
+        "safari-ctl" => "safari",
+        "chrome-ctl" => {
+            let i = command_index(r)
+            if i < r.args.len() && (r.args[i] == "text" || r.args[i] == "obstacles" || r.args[i] == "status") {
+                return ""
+            }
+            "chrome"
+        },
+        _ => "",
+    }
+}
+
+priv fn wait_lock(path: str, mode: std.sys.Fs.Lock.Kind, deadline: u64, p: Pool, id: mcp.CallId)
+    -> std.sys.Fs.Lock needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        if stopped(p, id) || std.sys.Clock.now() >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: "lock" }
+        }
+        let lock = try { std.sys.Fs.lock_path_within(path, .{ ns: 10_000_000 }, mode)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            err => fail err,
+        }
+        return move lock
+    }
+}
+
+priv fn after_lock(dir: str, r: Request, p: Pool, id: mcp.CallId, deadline: u64) -> Outcome
+    needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline || stopped(p, id) { return busy() }
+    let req = r.clone()
+    req.seconds = (deadline - now).to_f64() / 1_000_000_000.0
+    run_tool(dir, req, p, id)
+}
+
+priv fn busy() -> Outcome {
+    Outcome { text: "Cannot acquire resource lock. No command started.", isError: true, retryable: true }
+}
+
+// A direct URL and an id: query can refer to the same tab. Resolve the
+// unpinned positional form once, then use that ID for both lock and dispatch.
+// Grouped actions have already gone through pin_chrome in their stage.
+priv fn concrete_target(r: Request) -> bool {
+    if r.program != "chrome-ctl" || !targeted(r, true) { return false }
+    let i = command_index(r)
+    if i + 1 >= r.args.len() || r.args[i + 1].is_empty() || r.args[i + 1].starts_with("-") { return false }
+    match r.args[i] {
+        "parallel" | "pipe" | "resume" => false,
+        _ => !r.args.contains("-h") && !r.args.contains("--help"),
+    }
+}
+
+// A shared Chrome gate permits different pinned tabs to run concurrently.
+// Unresolved actions and nested commands take the exclusive gate. File moves
+// can affect whole directories and aliases, so file writers share one lane.
+priv fn guarded_tool(dir: str, r: Request, p: Pool, id: mcp.CallId, mut chrome: Option<ReadPipe>) -> Outcome
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let kind = domain(r)
+    if kind.is_empty() { return run_tool(dir, r, p, id) }
+    if p.locks.is_empty() { return busy() }
+    let deadline = std.sys.Clock.now() + (r.seconds * 1_000_000_000.0).to_u64()
+    let pos = command_index(r) + 1
+    let pinned = concrete_target(r)
+    if pinned && !r.args[pos].starts_with("id:") {
+        let single: Vec<Request> = [r.clone()]
+        if (try pin_chrome(dir, mut single, p, id, mut chrome)) is .Err(err) { return outcome(err.message.clone(), true) }
+        return locked(dir, single[0], p, id, deadline, kind, true)
+    }
+    locked(dir, r, p, id, deadline, kind, pinned)
+}
+
+priv fn locked(dir: str, r: Request, p: Pool, id: mcp.CallId, deadline: u64, kind: str, pinned: bool) -> Outcome
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let mode = if pinned { std.sys.Fs.Lock.Kind.Shared } else { std.sys.Fs.Lock.Kind.Exclusive }
+    let .Ok(gate) = try wait_lock("${p.locks}/$kind", mode, deadline, p, id) else { return busy() }
+    defer gate.release()
+    if pinned {
+        let digest = std.enc.hex_str(std.crypto.sha256(r.args[command_index(r) + 1]))
+        let .Ok(tab) = try wait_lock("${p.locks}/tab.$digest", .Exclusive, deadline, p, id) else { return busy() }
+        defer tab.release()
+        return after_lock(dir, r, p, id, deadline)
+    }
+    after_lock(dir, r, p, id, deadline)
+}

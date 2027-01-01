@@ -1,14 +1,14 @@
-## Problem
+## What changed
 
-<!-- What bug or gap does this PR fix? -->
-
-## Change
-
-<!-- Brief summary of the changes and why. -->
+<!-- Describe the problem, who it affects and how the change fixes it. -->
 
 ## Verification
 
-- [ ] `./build.sh`
-- [ ] `python3 -W error::ResourceWarning -m unittest tests/test_setup_build.py`
-- [ ] `CI=1 python3 tests/test_all.py --ci`
-- [ ] ASan/UBSan run (if C code changed)
+<!-- Include a regression test for a fix. Mark checks that do not apply. -->
+
+- [ ] Build and packaging checks on both Python versions
+- [ ] Headless CI for the C server
+- [ ] Blood MCP protocol, recovery, examples and worker tests
+- [ ] ASan and UBSan for Chrome or C server changes
+
+[Commands and prerequisites](https://github.com/joelhagvall/mac-use/blob/main/CONTRIBUTING.md)

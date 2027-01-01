@@ -1,0 +1,120 @@
+namespace bridge
+
+// Resolve grouped targets before dispatch. Direct actions also pin their
+// target before taking the tab lock.
+priv fn command_index(r: Request) -> u64 {
+    if r.program == "safari-ctl" {
+        let i = 0u64
+        while i < r.args.len() && r.args[i] == "--no-daemon" { i += 1 }
+        return i
+    }
+    if r.program == "chrome-ctl" && r.args[0] == "--port" { 2u64 } else { 0u64 }
+}
+
+priv fn targeted(r: Request, include_reads: bool) -> bool {
+    if r.program != "chrome-ctl" && r.program != "safari-ctl" { return false }
+    let i = command_index(r)
+    if i >= r.args.len() { return true }
+    match r.args[i] {
+        "click" | "click-xy" | "click-os" | "drag" | "drag-xy" | "dismiss" | "fill" |
+        "select" | "check" | "uncheck" | "press" | "batch" | "parallel" | "pipe" | "resume" |
+        "eval" | "js" | "wait" | "navigate" | "goto" | "scroll" | "hover" | "upload" | "type-os" => true,
+        "snapshot" | "read" | "text" | "obstacles" | "screenshot" => include_reads,
+        _ => false,
+    }
+}
+
+priv fn needs_check(requests: Vec<Request>) -> bool {
+    for r in requests { if targeted(r, false) { return true } }
+    false
+}
+
+priv fn pin_chrome(dir: str, mut requests: Vec<Request>, pool: Pool, id: mcp.CallId, mut chrome: Option<ReadPipe>)
+    needs { std.sys.Process, std.sys.Clock } fails { Invalid } {
+    let args: Vec<str> = []
+    let positions: Vec<u64> = []
+    let seconds = 180.0
+    let port: str = ""
+    for i in 0..requests.len() {
+        let r = requests[i]
+        if r.program != "chrome-ctl" || !targeted(r, true) { continue }
+        let cmd = command_index(r)
+        let endpoint = if cmd == 2 { r.args[1].clone() } else { "" }
+        if positions.is_empty() {
+            port = endpoint.clone()
+            if cmd == 2 { args.push("--port"); args.push(port.clone()) }
+            args.push("tabs")
+            args.push("--resolve")
+            args.push("--")
+        } else if port != endpoint {
+            fail Invalid { message: "Use one Chrome port for grouped actions" }
+        }
+        let target = r.args[cmd + 1]
+        args.push(target.clone())
+        positions.push(i)
+        seconds = std.f64.min(seconds, r.seconds)
+    }
+    if positions.is_empty() { return }
+    let probe = Request { program: "chrome-ctl", args: move args, input: "", seconds }
+    // Reuse the worker's process, never an old tab list. A failed exchange
+    // stops the action without retrying the probe on a new connection.
+    let output = if can_pipe(pool, probe) { via_pipe(dir, probe, mut chrome, pool, id) }
+        else { run_tool(dir, probe, pool, id) }
+    if output.isError || output.truncated { fail Invalid { message: "Chrome target resolution failed: ${output.text}" } }
+    let .Ok(doc) = try std.json.Doc.parse(output.text) else { fail Invalid { message: "Invalid Chrome target list" } }
+    let ids = doc.root()
+    if !ids.is_array() || ids.len() != positions.len() {
+        fail Invalid { message: "Expected chrome-ctl tabs --resolve support" }
+    }
+    let items = ids.elems()
+    let seen = std.Set.new<str>()
+    for index in positions {
+        let .Some(node) = items.next(ids) else { fail Invalid { message: "Missing Chrome tab" } }
+        let key = node.as_str() ?? ""
+        if key.is_empty() || key.contains("\u{0}") || !seen.insert(key.clone()) {
+            fail Invalid { message: "Invalid or duplicate Chrome tab ID" }
+        }
+        let pos = command_index(requests[index]) + 1
+        requests[index].args[pos] = "id:$key"
+    }
+}
+
+priv fn preflight(dir: str, mut requests: Vec<Request>, pool: Pool, id: mcp.CallId, mut chrome: Option<ReadPipe>)
+    needs { std.sys.Process, std.sys.Clock } fails { Invalid } {
+    let safari = std.Set.new<str>()
+    let seconds = 180.0
+    for r in requests {
+        if !targeted(r, true) { continue }
+        let i = command_index(r)
+        if i >= r.args.len() || r.args[i] == "parallel" || r.args[i] == "pipe" || r.args[i] == "resume" {
+            fail Invalid { message: "Use a direct browser call for nested or saved commands" }
+        }
+        if i + 1 >= r.args.len() || r.args[i + 1].is_empty() || r.args[i + 1].starts_with("-") {
+            fail Invalid { message: "Put an explicit tab target immediately after the command" }
+        }
+        if r.program == "safari-ctl" {
+            if r.args.contains("--window") || r.args.contains("--tab") || !safari.insert(r.args[i + 1].clone()) {
+                fail Invalid { message: "Use distinct positional Safari W:T targets" }
+            }
+            seconds = std.f64.min(seconds, r.seconds)
+        }
+    }
+    if safari.len() > 0 {
+        let probe = Request { program: "safari-ctl", args: ["tabs"], input: "", seconds }
+        let reply = run_tool(dir, probe, pool, id)
+        if reply.isError || reply.truncated { fail Invalid { message: "Cannot list Safari tabs" } }
+        let .Ok(doc) = try std.json.Doc.parse(reply.text) else { fail Invalid { message: "Invalid Safari tab list" } }
+        let tabs = doc.root()
+        if !tabs.is_array() { fail Invalid { message: "Expected Safari tab array" } }
+        let rows = tabs.elems()
+        while rows.next(tabs) is .Some(row) {
+            let win = row.get("window") ?? row
+            let tab = row.get("tab") ?? row
+            let w = win.as_u64() ?? 0u64
+            let t = tab.as_u64() ?? 0u64
+            if w > 0 && t > 0 { let _ = safari.remove("$w:$t") }
+        }
+        if safari.len() != 0 { fail Invalid { message: "Use existing Safari W:T tabs" } }
+    }
+    pin_chrome(dir, mut requests, pool, id, mut chrome)?
+}

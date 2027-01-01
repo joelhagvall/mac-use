@@ -1,0 +1,198 @@
+namespace bridge
+
+priv const MAX_MESSAGE: u64 = 4_194_304
+priv const INSTRUCTIONS: str = "Use apps and files before desktop to keep focus in place. Pass CLI arguments in args. Prefer --compact for reads."
+priv const PARALLEL_DEFAULT: str = "Default to one parallel call for 2 to 16 independent tasks on separate tabs or resources. Use a direct tool for one read. Run dependent steps in order with workflow. Prefer compact:true. Give each new write group a fresh idempotencyKey. Check actual state after a lost reply."
+
+priv fn instructions(width: u64) -> str {
+    if width > 1 { "$PARALLEL_DEFAULT $INSTRUCTIONS" } else { INSTRUCTIONS.clone() }
+}
+
+priv fn send_error(id: jsonrpc.Id, error: jsonrpc.RpcError)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, error, mut out)
+    out.push_byte(10)
+    std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+}
+
+priv fn string_field(node: std.json.DocNode, key: str) -> str {
+    let .Some(v) = node.get(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+// std.json.Doc.get uses the last matching field. Check decoded names before
+// selecting a method, a tool or a protocol, including escaped spellings.
+priv fn unique_fields(node: std.json.DocNode) -> bool {
+    let seen = std.Set.new<str>()
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if !seen.insert(field.key_str()) { return false }
+    }
+    true
+}
+
+// Older mac-use clients issue one-shot calls without a handshake or give
+// only protocolVersion. Use a standard session for those calls as well.
+priv fn legacy_start(mut session: mcp.Session, version: str, id: jsonrpc.Id, width: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let proto: str = if version == "2025-11-25" { "2025-11-25" } else { "2025-06-18" }
+    let handshake = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$proto\",\"clientInfo\":{\"name\":\"mac-use\",\"version\":\"1\"},\"capabilities\":{}}}"
+    let _ = session.feed(handshake)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    if !version.is_empty() {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        jsonrpc.encode_id_into(id, mut out)
+        out.push_str(",\"result\":{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{\"listChanged\":false}},")
+        out.push_str("\"serverInfo\":{\"name\":\"mac-use-mcp\",\"version\":\"$VERSION\"},\"instructions\":${std.json.encode(instructions(width))}}}\n")
+        std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+    }
+}
+
+priv fn message(mut session: mcp.Session, line: [u8], dir: str, timeout: f64, pool: Pool, mut load: Load)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, mcp.Error } {
+    let .Ok(doc) = try std.json.Doc.parse_bytes_with(line, .{ max_depth: 64, surrogates: .Reject }) else {
+        send_error(jsonrpc.Id.null(), jsonrpc.RpcError.parse_error())?
+        return
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        send_error(jsonrpc.Id.null(), jsonrpc.RpcError.parse_error())?
+        return
+    }
+    if !unique_fields(root) {
+        send_error(jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request())?
+        return
+    }
+    let method = string_field(root, "method")
+    let id = if root.get("id") is .Some(node) {
+        let parsed = try jsonrpc.parse_id_bytes(node.raw_bytes())
+        let .Ok(value) = parsed else {
+            send_error(jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request())?
+            return
+        }
+        if node.is_null() {
+            send_error(jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request())?
+            return
+        }
+        value
+    } else { jsonrpc.Id.null() }
+    if string_field(root, "jsonrpc") != "2.0" || method.is_empty() || method.contains("\u{0}") {
+        send_error(id, jsonrpc.RpcError.invalid_request())?
+        return
+    }
+    let params = root.get("params") ?? root
+    let meta = params.get("_meta")
+    if (!unique_fields(params) || (meta is .Some(m) && !unique_fields(m))) {
+        if root.get("id") is .Some(_) {
+            send_error(id, jsonrpc.RpcError.invalid_params("Duplicate parameter"))?
+        }
+        return
+    }
+    let modern = meta is .Some(m) && m.get("io.modelcontextprotocol/protocolVersion") is .Some(_)
+    if !modern && session.phase() is .Uninitialized && root.get("id") is .Some(_) {
+        let v = string_field(params, "protocolVersion")
+        let minimal = params.get("clientInfo") is .None && params.get("capabilities") is .None
+        if method == "initialize" && (v == "2024-11-05" || v == "2025-03-26" || minimal) {
+            let version = match v {
+                "2024-11-05" | "2025-06-18" | "2025-11-25" => v.clone(),
+                _ => "2025-03-26",
+            }
+            legacy_start(mut session, version, id, pool.width)?
+            return
+        }
+        if method == "tools/call" || method == "tools/list" {
+            legacy_start(mut session, "", id, pool.width)?
+        }
+    }
+    let .Some(event) = session.feed(line) else { return }
+    match move event {
+        .Cancelled { call: .Some(id), .. } => {
+            let _ = pool.cancelled.with { mut ids => ids.insert(id) }
+        }
+        .CallTool(call) => match try parse_calls(call.name, call.arguments_raw, timeout, line.len(), mut load) {
+            .Err(bad) => {
+                let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_params(bad.message))
+            }
+            .Ok(batch) => {
+                submit(pool, mut load, mut session, dir, call.id, call.name == "parallel" || call.name == "workflow", move batch)?
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn drive(dir: str, timeout: f64, pool: Pool, mut poll: std.sys.Poller)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, mcp.Error, mcp.stdio.Error } {
+    let config = mcp.Session.Config.new("mac-use-mcp", VERSION.clone())
+    config.max_message_bytes = MAX_MESSAGE
+    config.instructions = .Some(instructions(pool.width))
+    let session = mcp.Session.new(move config, catalog(pool.width)?)?
+    let framer = mcp.LineFramer.new(MAX_MESSAGE)?
+    let runner = mcp.stdio.Runner.new()
+    let buf = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let load = Load { bin: dir.clone(), retry_dir: std.sys.Env.var("MAC_USE_RETRY_DIR") ?? "" }
+    let ready: Vec<std.sys.PollEvent> = []
+    let eof = false
+    while !eof || load.count > 0 {
+        if pool.width > 1 {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            let input = false
+            for event in ready {
+                if event.token.raw == 1 { input = true }
+            }
+            collect_finished(pool, mut load, mut session)?
+            if !runner.flush(mut session)? { return }
+            if eof || !input { continue }
+        }
+        buf.clear()
+        if std.sys.Stdio.read_in_max(mut buf, 65_536)? == 0 {
+            eof = true
+            if pool.width > 1 { std.sys.Poll.deregister(mut poll, 0)? }
+            match framer.finish_into(mut line) {
+                .Line => message(mut session, line.view_of(), dir, timeout, pool, mut load)?,
+                .TooLong => session.reject_oversized(),
+                .Empty => (),
+            }
+            if !runner.flush(mut session)? { return }
+            continue
+        }
+        let pos = 0u64
+        while pos < buf.len() {
+            match framer.feed(buf.view_range(pos, buf.len()), mut line) {
+                .Line(n) => {
+                    pos += n
+                    message(mut session, line.view_of(), dir, timeout, pool, mut load)?
+                }
+                .TooLong(n) => { pos += n; session.reject_oversized() }
+                .NeedMore => break,
+            }
+            if !runner.flush(mut session)? { return }
+        }
+    }
+}
+
+priv fn serve(dir: str, timeout: f64, width: u64, adaptive: bool)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+    fails { std.sys.IoError, mcp.Error, mcp.stdio.Error } {
+    let pool = new_pool(width, adaptive)
+    defer release_pool(move pool)
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    if width == 1 { return drive(dir, timeout, pool, mut poll)? }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let wake = poll.waker(std.sys.Token { raw: 2 })?
+    defer wake.release()
+    scope {
+        let workers = fork {
+            std.tasks.parallel_for(width, |index| { worker(pool, dir, wake, index) })
+        }
+        defer std.tasks.Task.join_ok(move workers)
+        defer close_workers(pool)
+        drive(dir, timeout, pool, mut poll)?
+    }
+}

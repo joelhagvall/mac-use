@@ -1,0 +1,117 @@
+namespace bridge
+
+// Only bind data into known value positions. Never substitute arbitrary
+// arguments, scripts, paths, command names, options or batch payloads.
+@derive(std.Json)
+priv struct Binding {
+    kind: str = ""
+    source: u64 = 0
+    path: str = ""
+    json: bool = false
+}
+
+priv fn parse_binding(kind: str, val: std.json.DocNode) -> Binding fails { Invalid } {
+    let .Some(index) = val.get("call") else { fail Invalid { message: "Expected source call" } }
+    let .Some(source) = index.as_u64() else { fail Invalid { message: "Invalid source call" } }
+    let json = val.get("path") is .Some(_)
+    let path = string_field(val, "path")
+    if !val.is_object() || !unique_fields(val) || val.len() != (if json { 2u64 } else { 1u64 })
+        || (val.get("path") is .Some(v) && !v.is_str()) || !valid_pointer(path) {
+        fail Invalid { message: "Expected call and optional JSON pointer path" }
+    }
+    // The documented /N/id shorthand is relative to the tabs array.
+    // Keep stdinFrom paths absolute and --resolve's /N unchanged.
+    if kind == "tabFrom" && path.ends_with("/id") && path.split("/").len() == 3 {
+        path = "/tabs$path"
+    }
+    Binding { kind: kind.clone(), source, path, json }
+}
+
+priv fn tab_pointer(src: Request, cmd: u64, path: str) -> bool {
+    let resolve = false
+    for i in cmd + 1..src.args.len() {
+        let arg = src.args[i]
+        if arg == "--" { break }
+        if arg == "--compact" || arg == "--tsv" || arg == "--urls" { return false }
+        if arg == "--resolve" { resolve = true }
+    }
+    let parts = path.split("/")
+    if resolve {
+        if parts.len() != 2 { return false }
+    } else if parts.len() != 4 || parts[1] != "tabs" || parts[3] != "id" {
+        return false
+    }
+    let part = parts[if resolve { 1u64 } else { 2u64 }]
+    let index: Option<u64> = try std.num.parse_u64(part)
+    index is .Some(i) && "$i" == part
+}
+
+priv fn valid_source(r: Request, plan: Vec<Stage>) -> bool {
+    let b = r.binding
+    if b.kind.is_empty() { return true }
+    for stage in plan {
+        for src in stage.requests {
+            if src.origin != b.source { continue }
+            if b.kind == "stdinFrom" {
+                return r.program == "clip-ctl" && r.args.len() == 2 && r.args[0] == "set-text" && r.args[1] == "-"
+            }
+            if !b.json || src.program != "chrome-ctl" || r.program != "chrome-ctl" || !targeted(r, true) { return false }
+            let cmd = command_index(r)
+            if cmd != command_index(src) || src.args.len() <= cmd || src.args[cmd] != "tabs"
+                || (cmd == 2 && src.args[1] != r.args[1]) || r.args.len() <= cmd + 1 || r.args[cmd + 1] != "@tab" {
+                return false
+            }
+            return tab_pointer(src, cmd, b.path)
+        }
+    }
+    false
+}
+
+priv fn resolve_value(b: Binding, text: str) -> Option<str> {
+    if !b.json {
+        if text.len() > 65_536 { return .None }
+        return .Some(text.clone())
+    }
+    let .Some(raw) = scalar(text, b.path) else { return .None }
+    if raw == "null" { return .None }
+    if !raw.starts_with("\"") {
+        return if b.kind == "tabFrom" { .None } else { .Some(move raw) }
+    }
+    let .Ok(value) = try std.json.decode<str>(raw) else { return .None }
+    if b.kind == "tabFrom" {
+        if value.is_empty() || value.len() > 128 || value.contains("\u{0}") { return .None }
+        return .Some("id:$value")
+    }
+    .Some(move value)
+}
+
+// Resolve successful sources before saving a continuation. A missing value
+// fails its producer, so a failed sibling cannot cause a successful rerun.
+priv fn bind_future(mut stages: Vec<Stage>, origin: u64, result: Outcome, limit: u64) -> bool {
+    let values: Vec<str> = []
+    for stage in stages {
+        for req in stage.requests {
+            if req.binding.kind.is_empty() || req.binding.source != origin { continue }
+            if result.truncated || result.text.len() > limit { return false }
+            let .Some(value) = resolve_value(req.binding, result.text) else { return false }
+            values.push(move value)
+        }
+    }
+    if values.is_empty() { return true }
+    let k = 0u64
+    for i in 0..stages.len() {
+        for j in 0..stages[i].requests.len() {
+            let b = stages[i].requests[j].binding
+            if b.kind.is_empty() || b.source != origin { continue }
+            if b.kind == "tabFrom" {
+                let pos = command_index(stages[i].requests[j]) + 1
+                stages[i].requests[j].args[pos] = values[k].clone()
+            } else {
+                stages[i].requests[j].input = values[k].clone()
+            }
+            stages[i].requests[j].binding = Binding {}
+            k += 1
+        }
+    }
+    true
+}

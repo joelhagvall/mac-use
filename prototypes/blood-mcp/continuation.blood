@@ -1,0 +1,97 @@
+namespace bridge
+
+// Each continuation has a fresh AES-256-GCM key and nonce carried only in
+// its bearer token. No key, argument, input or output is written in plaintext.
+// The server accepts no path or serialized plan from the client.
+priv const PLAN_LIMIT: u64 = 8_388_608
+
+@derive(std.Json)
+priv struct Continuation { expires: i64, batch: Batch }
+
+priv fn plan_context(load: Load) -> Option<str> needs { std.sys.Fs } {
+    if !private_dir(load.retry_dir) { return .None }
+    let .Ok(cwd) = try std.sys.Fs.stat(".") else { return .None }
+    let .Ok(store) = try std.sys.Fs.stat(load.retry_dir) else { return .None }
+    .Some("mac-use.workflow.w1.$VERSION.${cwd.dev}.${cwd.inode}.${store.dev}.${store.inode}.${std.json.encode(load.bin)}")
+}
+
+priv fn plan_path(load: Load, token: str) -> str {
+    "${load.retry_dir}/w1.${std.enc.hex_str(std.crypto.sha256(token))}"
+}
+
+priv fn write_plan(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .CreateNew) else { return false }
+    let written = (try std.sys.Fs.write_all(fd, data)) is .Ok(_) && (try std.sys.Fs.sync(fd, .Ordered)) is .Ok(_)
+    let closed = (try std.sys.Fs.close(move fd)) is .Ok(_)
+    if written && closed { return true }
+    std.sys.Fs.remove(path) ?? ()
+    false
+}
+
+// Validate the execution boundary even for a successfully opened local record.
+priv fn valid_saved_request(r: Request) -> bool {
+    if r.origin >= 16 || r.args.is_empty() || r.args.len() > 128 || !valid_timeout(r.seconds) { return false }
+    for arg in r.args { if arg.contains("\u{0}") { return false } }
+    match r.program {
+        "chrome-ctl" | "mac-ax-ctl" | "mac-apps-ctl" | "mac-files-ctl" | "mac-notify" | "clip-ctl" => true,
+        // A Safari position is not a stable write target across sessions.
+        "safari-ctl" => read_only(r),
+        _ => false,
+    }
+}
+
+priv fn resumable_plan(batch: Batch) -> bool {
+    if !batch.workflow || !batch.key.is_empty() || batch.size > MAX_MESSAGE || batch.requests.is_empty()
+        || batch.next.len() >= 16 || slots(batch) > 16 { return false }
+    for req in batch.requests {
+        if !valid_saved_request(req) || !read_only(req) || !req.binding.kind.is_empty() { return false }
+    }
+    for stage in batch.next {
+        if stage.requests.is_empty() { return false }
+        for req in stage.requests { if !valid_saved_request(req) { return false } }
+    }
+    true
+}
+
+priv fn persist_plan(mut load: Load, batch: Batch) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !resumable_plan(batch) { return .None }
+    let .Some(aad) = plan_context(load) else { return .None }
+    sweep(mut load)
+    let .Ok(entries) = try std.sys.Fs.list(load.retry_dir) else { return .None }
+    let count = 0u64
+    for entry in entries {
+        if entry.name.starts_with("w1.") { count += 1 }
+        if count >= 32 { return .None }
+    }
+    let .Ok(secret) = try std.sys.Random.bytes(44) else { return .None }
+    let token = "w1.${std.enc.hex_str(secret)}"
+    let expires = std.sys.Clock.wall().ns + RETRY_NS.to_i64()
+    let plain = std.json.encode(Continuation { expires, batch: batch.clone() })
+    if plain.len() + 16 > PLAN_LIMIT { return .None }
+    let sealed = std.bytes.Bytes.new()
+    let .Ok(_) = try std.crypto.aes_gcm_seal(secret[0..32], secret[32..44], aad, plain, mut sealed) else { return .None }
+    if !write_plan(plan_path(load, token), sealed.view_of()) { return .None }
+    .Some(move token)
+}
+
+priv fn invalid_plan() -> Invalid { Invalid { message: BAD_TOKEN.clone() } }
+
+priv fn restore_plan(load: Load, token: str) -> Batch needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    if token.len() != 91 { fail invalid_plan() }
+    let .Some(aad) = plan_context(load) else { fail invalid_plan() }
+    let secret: [u8; 44] = [0u8; 44]
+    defer std.mem.volatile_zero(mut secret)
+    let .Ok(44) = try std.enc.hex_decode(std.text.from_utf8_lossy(token[3..91]), mut secret) else { fail invalid_plan() }
+    let path = plan_path(load, token)
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(path, PLAN_LIMIT) else { fail invalid_plan() }
+    let plain = std.bytes.Bytes.new()
+    let .Ok(_) = try std.crypto.aes_gcm_open(secret[0..32], secret[32..44], aad, data.view_of(), mut plain) else { fail invalid_plan() }
+    let .Ok(text) = try plain.to_str() else { fail invalid_plan() }
+    let .Ok(saved) = try std.json.decode<Continuation>(text) else { fail invalid_plan() }
+    let now = std.sys.Clock.wall().ns
+    if saved.expires <= now || saved.expires > now + RETRY_NS.to_i64() || !resumable_plan(saved.batch) { fail invalid_plan() }
+    redeem(load, token, saved.batch)?
+    consume(path)?
+    move saved.batch
+}

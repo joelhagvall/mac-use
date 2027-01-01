@@ -1,0 +1,188 @@
+namespace bridge
+
+// Keep the six shared schemas identical to the shipping server.
+priv fn catalog(width: u64) -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new("browser", "Use chrome-ctl by default or set backend to 'safari' for live Safari tabs. Chrome batch supports --done-when, --checkpoint and resume.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"backend":{"type":"string","enum":["chrome","safari"]},"args":{"type":"array","items":{"type":"string"},"description":"If Chrome is stopped, run ['launch','--headless'] then ['open','https://example.com','--read','--main','--compact']"},"stdin":{"type":"string","description":"Input for '-'"},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}},"required":["args"]}"#)?),
+        mcp.Tool.new("desktop", "Inspect and control native apps with mac-ax-ctl. Use --enable-ax for Electron. Supports OCR, tile, batch, --done-when and --checkpoint.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"},"description":"['inspect','Notes','--compact'] or ['tile','TextEdit','Notes']"},"stdin":{"type":"string"},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}},"required":["args"]}"#)?),
+        mcp.Tool.new("apps", "mac-apps-ctl handles Notes, Reminders, Calendar and Mail drafts. No send or delete. Edit notes with --replace OLD --with NEW, --remove-line or --append-to-line MATCH --suffix TEXT.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"},"description":"e.g. ['notes','create','Title','body'] or ['reminders','create-many','[\"a\",\"b\"]','--list','L','--create-list']"},"stdin":{"type":"string"},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}},"required":["args"]}"#)?),
+        mcp.Tool.new("clipboard", "Use clip-ctl for text (get --text, set-text), HTML, images and Finder files.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"stdin":{"type":"string"},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}},"required":["args"]}"#)?),
+        mcp.Tool.new("files", "Use mac-files-ctl for ls, read, mkdir, mv, cp, Finder tags and iWork export. Use mv --rename-on-conflict SUFFIX to keep both files. No delete.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}},"required":["args"]}"#)?),
+        mcp.Tool.new("notify", "Send a macOS notification with mac-notify.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}},"required":["args"]}"#)?),
+    ]
+    if width > 1 {
+        tools.push(mcp.Tool.new("parallel", "Group 2 to 16 independent calls by default. Put browser targets first after the command (Safari W:T). Use workflow for dependent steps. Set compact:true for ordered texts and idempotencyKey for writes. Inspect manualIndices after failure. Never replay a partial group. After restart, r1. needs only the failed reads in retryIndices order.",
+            mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"compact":{"type":"boolean","description":"Ordered texts on success. Errors and truncation keep details. Omit on resume."},"resume":{"type":"string","description":"Single use within 5 minutes. Send alone in the original session."},"calls":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["tool","args"],"properties":{"tool":{"type":"string","enum":["browser","desktop","apps","clipboard","files","notify"]},"args":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"string"}},"backend":{"type":"string","enum":["chrome","safari"],"description":"Browser only"},"stdin":{"type":"string","description":"Except files and notify"},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}}}},"idempotencyKey":{"type":"string","minLength":16,"maxLength":128,"description":"Use a fresh random key per write group. Reusing it blocks a second start, even after restart."}}}"#)?))
+        tools.push(mcp.Tool.new("workflow", "Run stages in order, up to 16 calls total. Calls within a stage run together. One failed check stops later stages. Count calls from zero across stages. Bind prior results with tabFrom or stdinFrom. Use idempotencyKey for writes. Inspect manualIndices before acting.",
+            mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"compact":{"type":"boolean","description":"Ordered texts on success. Errors and truncation keep details. Omit on resume."},"idempotencyKey":{"type":"string","minLength":16,"maxLength":128,"description":"Use a fresh random key per write group. Reusing it blocks a second start, even after restart."},"resume":{"type":"string","description":"Private, single use within 5 minutes. Send alone. w1. survives restart."},"stages":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["calls"],"properties":{"calls":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["tool","args"],"properties":{"tool":{"type":"string","enum":["browser","desktop","apps","clipboard","files","notify"]},"args":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"string"}},"backend":{"type":"string","enum":["chrome","safari"],"description":"Browser only"},"stdin":{"type":"string","description":"Except files and notify"},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180},"expectEquals":{"type":"string","maxLength":1024,"description":"Exact output, including whitespace and final newline."},"expectJson":{"type":"object","additionalProperties":false,"required":["path","op","value"],"properties":{"path":{"type":"string","maxLength":512,"description":"JSON Pointer, e.g. /0. Empty selects the root."},"op":{"type":"string","enum":["eq","lt","lte","gt","gte"]},"value":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}],"description":"Typed scalar. Ordering requires numbers."}}},"tabFrom":{"type":"object","additionalProperties":false,"required":["call","path"],"properties":{"call":{"type":"integer","minimum":0,"maximum":15,"description":"Zero-based index in an earlier stage."},"path":{"type":"string","maxLength":512,"description":"JSON Pointer, e.g. /0. Empty selects the root."}},"description":"Replace @tab immediately after a Chrome command with a prior same-port tabs ID (/0 for --resolve, /0/id for tabs)."},"stdinFrom":{"type":"object","additionalProperties":false,"required":["call"],"properties":{"call":{"type":"integer","minimum":0,"maximum":15,"description":"Zero-based index in an earlier stage."},"path":{"type":"string","maxLength":512,"description":"JSON Pointer, e.g. /0. Empty selects the root."}},"description":"For clipboard set-text - only. Copy earlier output or a JSON scalar to stdin."},"expectContains":{"type":"string","minLength":1,"maxLength":1024,"description":"Require this literal in the output."}}}}}}}}}"#)?))
+    }
+    mcp.Catalog.new(tools: move tools)?
+}
+
+@derive(std.Json)
+priv struct Request {
+    origin: u64 = 0
+    program: str
+    args: Vec<str>
+    input: str
+    seconds: f64
+    check: Check = Check {}
+    binding: Binding = Binding {}
+}
+
+priv struct Invalid { message: str }
+
+priv fn valid_timeout(seconds: f64) -> bool { seconds >= 0.5 && seconds <= 180.0 }
+
+priv fn parse_calls(name: str, raw: str, timeout: f64, size: u64, mut load: Load) -> Batch needs { std.sys.Clock, std.sys.Fs } fails { Invalid } {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { fail Invalid { message: "Invalid arguments" } }
+    let root = doc.root()
+    let workflow = name == "workflow"
+    if name != "parallel" && !workflow { return Batch { requests: [parse_args(name, root, timeout, false)?], size } }
+    if !root.is_object() || !unique_fields(root) { fail Invalid { message: "Expected unique group arguments" } }
+    let retry = root.get("resume")
+    if root.len() == 1 && retry is .Some(token) {
+        return claim(mut load, token.as_str() ?? "", workflow)?
+    }
+    let compact = false
+    let fields = 1u64
+    if root.get("compact") is .Some(value) {
+        let .Some(enabled) = value.as_bool() else { fail Invalid { message: "Expected compact boolean" } }
+        if retry is .Some(_) { fail Invalid { message: "Omit compact on resume" } }
+        compact = enabled
+        fields += 1
+    }
+    let key = string_field(root, "idempotencyKey")
+    if root.get("idempotencyKey") is .Some(_) &&
+        (key.len() < 16 || key.len() > 128 || key.trim() != key || key.contains("\u{0}")) {
+        fail Invalid { message: "Expected an idempotencyKey of 16 to 128 bytes without surrounding whitespace" }
+    }
+    if retry is .Some(_) && (workflow || !key.is_empty()) {
+        fail Invalid { message: "Cannot combine resume with a key or stages" }
+    }
+    if retry is .Some(_) || !key.is_empty() { fields += 1 }
+    if root.len() != fields {
+        fail Invalid { message: "Unexpected group arguments" }
+    }
+    if workflow {
+        let .Some(stages) = root.get("stages") else { fail Invalid { message: "Missing stages" } }
+        if !stages.is_array() || stages.len() == 0 || stages.len() > 16 {
+            fail Invalid { message: "Expected 1 to 16 stages" }
+        }
+        let rows = stages.elems()
+        let plan: Vec<Stage> = []
+        let total = 0u64
+        while rows.next(stages) is .Some(stage) {
+            if !stage.is_object() || stage.len() != 1 { fail Invalid { message: "Expected a stage with calls" } }
+            let requests = parse_stage(stage, timeout, total, true)?
+            for req in requests {
+                if !valid_source(req, plan) {
+                    fail Invalid { message: "Invalid data source or destination. Use an earlier stage, Chrome @tab or clipboard set-text -" }
+                }
+            }
+            total += requests.len()
+            plan.push(Stage { requests: move requests })
+        }
+        plan.reverse()
+        let .Ok(first) = try plan.pop() else { fail Invalid { message: "Missing stage" } }
+        return Batch { requests: move first.requests, next: move plan, workflow: true, key, size, compact }
+    }
+    let requests = parse_stage(root, timeout, 0, false)?
+    if retry is .Some(token) {
+        return reclaim(mut load, token.as_str() ?? "", Batch { requests: move requests, size })?
+    }
+    Batch { requests: move requests, key, size, compact }
+}
+
+priv fn parse_stage(root: std.json.DocNode, timeout: f64, start: u64, workflow: bool) -> Vec<Request> fails { Invalid } {
+    let .Some(calls) = root.get("calls") else { fail Invalid { message: "Missing calls" } }
+    if !calls.is_array() || calls.len() == 0 || start + calls.len() > 16 {
+        fail Invalid { message: "Expected nonempty stages with at most 16 calls total" }
+    }
+    let requests: Vec<Request> = []
+    let items = calls.elems()
+    while items.next(calls) is .Some(item) {
+        let tool = string_field(item, "tool")
+        let req = try { parse_args(tool, item, timeout, true, workflow)? } catch {
+            bad => fail Invalid { message: "calls[${start + requests.len()}]: ${bad.message}" },
+        }
+        req.origin = start + requests.len()
+        requests.push(move req)
+    }
+    requests
+}
+
+priv fn parse_args(name: str, root: std.json.DocNode, timeout: f64, grouped: bool, workflow: bool = false) -> Request fails { Invalid } {
+    if !root.is_object() { fail Invalid { message: "Expected an object" } }
+    let can_read = name != "files" && name != "notify"
+    let check = Check {}
+    let binding = Binding {}
+    let seconds = timeout
+    let backend: str = "chrome"
+    let input: str = ""
+    let args: Vec<str> = []
+    let seen: Vec<str> = []
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        let val = field.value
+        if seen.contains(key) { fail Invalid { message: "Duplicate argument" } }
+        if key == "args" {
+            if !val.is_array() || val.len() == 0 || val.len() > 128 {
+                fail Invalid { message: "Expected 1 to 128 arguments" }
+            }
+            let items = val.elems()
+            while items.next(val) is .Some(item) {
+                let .Some(s) = item.as_str() else { fail Invalid { message: "Expected string arguments" } }
+                if s.contains("\u{0}") { fail Invalid { message: "NUL in argument" } }
+                args.push(move s)
+            }
+        } else if key == "stdin" && can_read {
+            let .Some(text) = val.as_str() else { fail Invalid { message: "stdin must be a string" } }
+            input = move text
+        } else if key == "backend" && name == "browser" {
+            let .Some(value) = val.as_str() else { fail Invalid { message: "Expected chrome or safari" } }
+            backend = move value
+        } else if workflow && (key == "expectContains" || key == "expectEquals" || key == "expectJson") {
+            if !check.kind.is_empty() { fail Invalid { message: "Use one check per call" } }
+            check = parse_check(key, val)?
+        } else if workflow && (key == "tabFrom" || key == "stdinFrom") {
+            if !binding.kind.is_empty() { fail Invalid { message: "Use one binding per call" } }
+            binding = parse_binding(key, val)?
+        } else if key == "timeoutSec" {
+            let .Some(t) = val.as_f64() else { fail Invalid { message: "Expected numeric timeoutSec" } }
+            if !valid_timeout(t) { fail Invalid { message: "timeoutSec must be between 0.5 and 180" } }
+            seconds = t
+        } else if !(grouped && key == "tool") {
+            let label = if key.len() > 64 { "${std.text.from_utf8_lossy(field.key()[0..64])}..." } else { key.clone() }
+            let allowed = if name == "browser" { "backend, args, stdin, timeoutSec" }
+                else if can_read { "args, stdin, timeoutSec" } else { "args, timeoutSec" }
+            fail Invalid { message: "Unknown argument '$label' for '$name' (allowed: $allowed)" }
+        }
+        seen.push(move key)
+    }
+    if args.is_empty() { fail Invalid { message: "Missing args" } }
+    let program: str = match name {
+        "browser" => match backend {
+            "chrome" => "chrome-ctl",
+            "safari" => "safari-ctl",
+            _ => fail Invalid { message: "Expected chrome or safari" },
+        },
+        "desktop" => "mac-ax-ctl",
+        "apps" => "mac-apps-ctl",
+        "clipboard" => "clip-ctl",
+        "files" => "mac-files-ctl",
+        "notify" => "mac-notify",
+        _ => fail Invalid { message: "Unknown tool" },
+    }
+    if binding.kind == "stdinFrom" && seen.contains("stdin") {
+        fail Invalid { message: "Cannot combine stdin and stdinFrom" }
+    }
+    Request { program, args, input, seconds, check, binding }
+}

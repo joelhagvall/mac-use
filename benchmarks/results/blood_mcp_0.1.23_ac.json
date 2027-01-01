@@ -1,0 +1,57 @@
+{
+  "profile": {
+    "suite": 1,
+    "n": 128,
+    "machine": [
+      "Mac16,8",
+      "12",
+      "25769803776"
+    ],
+    "macos": "27",
+    "chrome": "159"
+  },
+  "latency_ms": {
+    "tabs/8/median": 0.228209,
+    "tabs/8/p95": 0.276875,
+    "tabs/auto/median": 0.225,
+    "tabs/auto/p95": 0.260167,
+    "workflow4/8/median": 0.992708,
+    "workflow4/8/p95": 1.078292,
+    "workflow4/auto/median": 0.976916,
+    "workflow4/auto/p95": 1.105459,
+    "workflow4/8-compact/median": 0.977375,
+    "workflow4/8-compact/p95": 1.093875,
+    "workflow4/auto-compact/median": 0.970625,
+    "workflow4/auto-compact/p95": 1.055625,
+    "parallel16/8/median": 2.447083,
+    "parallel16/8/p95": 2.801333,
+    "parallel16/auto/median": 2.3165,
+    "parallel16/auto/p95": 2.591167,
+    "parallel16/8-compact/median": 2.400583,
+    "parallel16/8-compact/p95": 2.684833,
+    "parallel16/auto-compact/median": 2.287959,
+    "parallel16/auto-compact/p95": 2.575584
+  },
+  "response_sizes": {
+    "workflow4": {
+      "bytes": {
+        "compact": 1251,
+        "full": 1769
+      },
+      "tokens": {
+        "compact": 492,
+        "full": 636
+      }
+    },
+    "parallel16": {
+      "bytes": {
+        "compact": 4286,
+        "full": 5723
+      },
+      "tokens": {
+        "compact": 1588,
+        "full": 1996
+      }
+    }
+  }
+}

@@ -23,8 +23,35 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Build native binaries
-        run: ./build.sh
+      - name: Set up pinned Blood compiler
+        run: |
+          test "$(uname -m)" = arm64
+          mkdir -p "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSL --retry 2 -o compiler.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  compiler.tar.gz" | shasum -a 256 -c -
+          tar -xzf compiler.tar.gz
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Build native binaries and Blood MCP
+        run: WITH_BLOOD=1 ./build.sh
+
+      - name: Blood MCP protocol, concurrency and recovery
+        run: |
+          python3 -W error::ResourceWarning prototypes/blood-mcp/test_server.py
+          (cd benchmarks/blood && blood pkg fetch --frozen && blood test --frozen)
+
+      - name: Headless checkpoint recovery and Blood worker stress
+        timeout-minutes: 3
+        env:
+          CI: "1"
+        run: |
+          python3 -W error::ResourceWarning benchmarks/blood/replay.py chrome
+          python3 -W error::ResourceWarning benchmarks/blood/test_performance.py
+          python3 -W error::ResourceWarning benchmarks/blood/performance.py --n 64
+          for jobs in 2 8 16 auto; do
+            python3 -W error::ResourceWarning benchmarks/blood/group_safety.py --ci --jobs "$jobs" --rounds 32
+          done
 
       - name: Setup, packaging, Homebrew syntax, and README parity tests
         run: |
@@ -34,7 +61,9 @@ jobs:
       - name: Headless Chrome CDP, runtime v7, protocol fuzz, and wait-mode tests
         env:
           CI: "1"
-        run: python3 tests/test_all.py --ci
+        run: |
+          python3 tests/test_all.py --ci
+          MAC_USE_MCP_BIN="$PWD/build/mac-use-mcp-blood" python3 tests/test_all.py --ci
 
       - name: ASan and UBSan chrome-ctl + mac-use-mcp suite
         env:
@@ -50,6 +79,7 @@ jobs:
             src/mac-use-mcp.c -o build/mac-use-mcp-asan
           CHROME_CTL_BIN="$PWD/build/chrome-ctl-asan" MAC_USE_MCP_BIN="$PWD/build/mac-use-mcp-asan" python3 tests/test_all.py \
             test_chrome_hostile_replies \
+            test_chrome_pipe_tab_list_connections \
             test_chrome_pipe_push_cache_and_pool \
             test_chrome_settle_modes_and_wait_until \
             test_v011_adversarial_regressions \

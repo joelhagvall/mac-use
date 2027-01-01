@@ -1,0 +1,84 @@
+namespace bridge
+
+priv const HELP: str = r#"Usage: mac-use-mcp-blood [--timeout SEC] [--jobs N|auto] | --version | --help
+Serve browser, desktop, apps, clipboard, files and notify over stdio.
+Each call has 125 seconds by default. Set --timeout from 0.5 to 180 seconds.
+
+One worker runs by default. Use --jobs auto or 2 to 16 workers for groups.
+  parallel   Group independent calls on separate tabs or resources.
+  workflow   Run dependent stages in order, up to 16 calls total.
+Use a fresh idempotencyKey for each write group. Duplicate keys block a second start.
+
+MAC_USE_BIN_DIR selects the CLI directory. The default is the server directory.
+MAC_USE_LOCK_DIR holds shared locks and key receipts in ~/.mac-use-mcp-locks by default.
+Set MAC_USE_RETRY_DIR to a private 0700 directory for recovery after restart.
+Set MAC_USE_CHROME_PIPE, MAC_USE_SAFARI_PIPE or MAC_USE_AX_PIPE to 0 to disable reuse."#
+
+priv fn usage_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("{\"ok\":false,\"error\":${std.json.encode(message)}}")
+    1
+}
+
+priv fn bin_dir() -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.NotFound } {
+    if std.sys.Env.var("MAC_USE_BIN_DIR") is .Some(path) {
+        if !path.is_empty() { return path }
+    }
+    std.path.parent(std.sys.Process.self_path()?)?
+}
+
+priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, mcp.Error, mcp.stdio.Error, std.NotFound } {
+    let args = std.os.args()
+    let timeout = 125.0
+    let jobs = 1u64
+    let adaptive = false
+    let help = false
+    let version = false
+    let i = 0u64
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => { help = true }
+            "--version" | "-V" => { version = true }
+            "--jobs" => {
+                i += 1
+                if i == args.len() { return usage_error("--jobs requires a number or auto") }
+                adaptive = args[i] == "auto"
+                if adaptive { jobs = 16 } else {
+                    let n: Option<u64> = try std.num.parse_u64(args[i])
+                    jobs = n ?? 0u64
+                    if jobs < 1 || jobs > 16 { return usage_error("--jobs must be auto or an integer from 1 to 16") }
+                }
+            }
+            "--timeout" => {
+                i += 1
+                if i == args.len() { return usage_error("--timeout requires a numeric value") }
+                let .Ok(t) = try std.num.parse_f64(args[i]) else { return usage_error("Invalid timeout") }
+                if !valid_timeout(t) { return usage_error("--timeout must be between 0.5 and 180") }
+                timeout = t
+            }
+            _ => return usage_error("Unknown flag: ${args[i]}"),
+        }
+        i += 1
+    }
+    if version {
+        if args.len() != 1 { return usage_error("--version cannot be combined with other flags") }
+        std.sys.Stdio.write_out_no_sigpipe("{\"ok\":true,\"tool\":\"mac-use-mcp\",\"version\":\"$VERSION\",\"backend\":\"stdio-mcp\"}\n")?
+    } else if help {
+        std.sys.Stdio.write_out_no_sigpipe("$HELP\n")?
+    } else {
+        serve(bin_dir()?, timeout, jobs, adaptive)?
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { cli()? } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => 0,
+            std.sys.IoError { .. } => usage_error("I/O failure"),
+            std.NotFound {} => usage_error("Cannot resolve sibling executables"),
+            mcp.Error { message, .. } => usage_error(message),
+            mcp.stdio.Error { message, .. } => usage_error(message),
+        }
+    }
+}

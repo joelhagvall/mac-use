@@ -1,0 +1,34 @@
+name: Dedicated Mac performance
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-use-dedicated-performance
+  cancel-in-progress: false
+
+jobs:
+  latency:
+    # Only trusted main builds may execute on the persistent benchmark host.
+    if: github.ref == 'refs/heads/main' && vars.MAC_USE_PERF_ENABLED == 'true'
+    runs-on: [self-hosted, macOS, ARM64, mac-use-perf]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Stage native binaries and Blood MCP
+        run: WITH_BLOOD=1 ./build.sh
+      - name: Compare checked reads with accepted runs on this Mac
+        env:
+          CI: "1"
+        run: |
+          python3 -W error::ResourceWarning benchmarks/blood/performance.py \
+            --history "$HOME/Library/Application Support/mac-use/ci/performance-v1.json" \
+            --output "$RUNNER_TEMP/mac-use-performance.json"

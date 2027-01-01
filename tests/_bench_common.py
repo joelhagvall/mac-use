@@ -156,18 +156,17 @@ class PipeSession:
         return self.proc.pid
 
     def close(self) -> None:
-        try:
-            if self.proc.stdin:
-                self.proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            self.proc.wait(timeout=10)
-        except Exception:
+        # Reap a hung child too. Popen's context manager closes both output
+        # streams even if stdin already broke or the caller keeps the session.
+        with self.proc:
             try:
-                self.proc.kill()
-            except Exception:
+                self.proc.stdin.close()
+            except BrokenPipeError:
                 pass
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
 
 
 def start_react_server(

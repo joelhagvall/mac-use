@@ -52,10 +52,12 @@ jobs:
           TARBALL="mac-use-${TAG}.tar.gz"
           git archive --format=tar.gz --prefix="mac-use-${VERSION}/" "$GITHUB_SHA" -o "$TARBALL"
           SHA256="$(shasum -a 256 "$TARBALL" | awk '{print $1}')"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
-          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$TAG"
+            echo "tarball=$TARBALL"
+            echo "sha256=$SHA256"
+            echo "is_prerelease=$IS_PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Test source-built Homebrew formula against release tarball
         env:
@@ -77,13 +79,14 @@ jobs:
           Path(out_path).write_text(txt, encoding="utf-8")
           PY
           ruby -c "$TAP_FORMULA"
-          if brew commands --quiet 2>/dev/null | grep -qx trust; then
+          BREW_COMMANDS="$(brew commands --quiet)"
+          if grep -qx trust <<< "$BREW_COMMANDS"; then
             NONINTERACTIVE=1 brew trust --tap local/mac-use
           fi
           NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --build-from-source local/mac-use/mac-use
           NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 brew test local/mac-use/mac-use
           NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 brew uninstall mac-use
-          if brew commands --quiet 2>/dev/null | grep -qx untrust; then
+          if grep -qx untrust <<< "$BREW_COMMANDS"; then
             NONINTERACTIVE=1 brew untrust --tap local/mac-use
           fi
           rm -rf "$TAP_DIR"

@@ -1,0 +1,93 @@
+namespace bridge
+
+@derive(std.Json)
+priv struct Stage { requests: Vec<Request> }
+
+@derive(std.Json)
+priv struct Batch {
+    requests: Vec<Request>
+    size: u64
+    key: str = ""
+    workflow: bool = false
+    compact: bool = false
+    next: Vec<Stage> = []
+}
+
+priv fn slots(batch: Batch) -> u64 {
+    let n = batch.requests.len()
+    for stage in batch.next { n += stage.requests.len() }
+    n
+}
+priv struct Ticket { token: str, expires: u64, batch: Batch }
+
+// No command output or caller-supplied "safe" flag can authorize replay.
+// A timeout or nonzero exit after starting a write is always uncertain.
+priv fn read_only(r: Request) -> bool {
+    if r.args.len() == 1 && r.args[0] == "--version" { return true }
+    let i = command_index(r)
+    if i >= r.args.len() || r.args.contains("--diff") { return false }
+    let op = r.args[i]
+    match r.program {
+        "mac-files-ctl" => op == "read" || op == "ls" || op == "tags-get" || op == "tags-find",
+        "clip-ctl" => op == "get" || op == "info",
+        "mac-ax-ctl" => !r.args.contains("--enable-ax") && !r.args.contains("--activate") &&
+            (op == "apps" || op == "inspect" || op == "get"),
+        "chrome-ctl" | "safari-ctl" => !r.args.contains("--activate") &&
+            (op == "read" || op == "snapshot" || op == "tabs" || op == "list"),
+        _ => false,
+    }
+}
+
+// Only the session's input loop accesses these single-use tickets. Bound
+// retained inputs to four frames. Durable workflows bypass this RAM cache.
+priv fn prune(mut load: Load) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    load.saved.retain(|entry| entry.expires > now)
+}
+
+priv fn claim(mut load: Load, token: str, workflow: bool) -> Batch needs { std.sys.Clock, std.sys.Fs } fails { Invalid } {
+    if workflow && token.starts_with("w1.") { return restore_plan(load, token)? }
+    prune(mut load)
+    for i in 0..load.saved.len() {
+        if load.saved[i].token != token || load.saved[i].batch.workflow != workflow { continue }
+        redeem(load, token, load.saved[i].batch)?
+        let .Ok(saved) = try load.saved.remove(i) else { break }
+        return move saved.batch
+    }
+    fail Invalid { message: BAD_TOKEN.clone() }
+}
+
+priv fn save_failures(mut load: Load, mut group: Group, size: u64)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let requests: Vec<Request> = []
+    for i in 0..group.outputs.results.len() {
+        if !group.outputs.results[i].isError { continue }
+        let origin = group.outputs.indices[i]
+        if group.retry.remove(i) is .Some(r) {
+            group.outputs.retryIndices.push(origin)
+            requests.push(move r)
+        } else {
+            group.outputs.manualIndices.push(origin)
+        }
+    }
+    if requests.is_empty() || (group.workflow && !group.outputs.manualIndices.is_empty()) { return }
+    let batch = Batch { requests: move requests, workflow: group.workflow, next: std.mem.replace(mut group.next, []), size }
+    if group.workflow && persist_plan(mut load, batch) is .Some(saved) {
+        group.outputs.resume = move saved
+        return
+    }
+    let .Ok(bytes) = try std.sys.Random.bytes(16) else { return }
+    let nonce = std.enc.hex_str(bytes)
+    let token = if group.workflow { nonce.clone() } else { issue(mut load, nonce, batch.requests) }
+    group.outputs.resume = token.clone()
+    prune(mut load)
+    if load.saved.len() >= 4 {
+        let .Ok(old) = try load.saved.remove(0) else { return }
+        if old.token.starts_with("r1.") {
+            let path = marker(load, old.token, old.batch.requests)
+            if !path.is_empty() { std.sys.Fs.remove(path) ?? () }
+        }
+    }
+    load.saved.push(Ticket { token: move token, expires: std.sys.Clock.now() + RETRY_NS,
+        batch: move batch })
+}

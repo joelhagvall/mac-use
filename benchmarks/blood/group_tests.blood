@@ -1,0 +1,150 @@
+namespace lab
+
+// Two targets, two independent actions, two competing consumers of one
+// in-memory receipt. A write that returned an error may already have fired.
+// The read-only lookup returns either distinct pins or an invalid set.
+// No external tab reorder, new user request or second server is modeled.
+@derive(Eq, Hash, Copy)
+priv enum Pin { Pending, Found, Invalid }
+
+@derive(Eq, Hash, Copy)
+priv enum Delivery { Waiting, Completed, NotStarted, ReadFailed, Uncertain }
+
+@derive(Eq, Hash, Copy)
+priv struct Pair {
+    pins: [Pin; 2] = [.Pending, .Pending]
+    results: [Delivery; 2] = [.Waiting, .Waiting]
+    writes: [u8; 2] = [0, 0]
+    retries: [u8; 2] = [0, 0]
+    contenders: [bool; 2] = [false, false]
+    claims: u8 = 0
+}
+
+@derive(Copy, Show)
+priv enum Bug { None, Early, Whole, Unknown, Race }
+
+@derive(Copy)
+priv struct Parallel { bug: Bug }
+
+@derive(Copy, Show)
+priv enum EventKind { Resolve, Reject, Success, BeforeStart, FailedRead, LostReply, Claim, Rest }
+
+@derive(Copy, Show)
+priv struct GroupStep { slot: u64, event: EventKind }
+
+priv fn eligible(d: Delivery) -> bool { d is .ReadFailed | .NotStarted }
+
+priv fn both_valid(s: Pair) -> bool { s.pins[0] == .Found && s.pins[1] == .Found }
+
+priv fn terminal_pair(s: Pair) -> bool {
+    if s.pins[0] == .Invalid || s.pins[1] == .Invalid { return true }
+    if s.results[0] == .Waiting || s.results[1] == .Waiting { return false }
+    if !eligible(s.results[0]) && !eligible(s.results[1]) { return true }
+    s.contenders[0] && s.contenders[1]
+}
+
+priv fn progress_pair(m: Parallel, s: Pair, a: GroupStep) -> Option<Pair> {
+    let n = s
+    let i = a.slot
+    if terminal_pair(s) {
+        return if i == 0 && a.event is .Rest { .Some(n) } else { .None }
+    }
+    match a.event {
+        .Resolve | .Reject => {
+            if s.pins[i] != .Pending { return .None }
+            n.pins[i] = if a.event is .Resolve { .Found } else { .Invalid }
+        },
+        .Claim => {
+            if s.results[0] == .Waiting || s.results[1] == .Waiting || s.contenders[i] { return .None }
+            n.contenders[i] = true
+            if s.claims == 0 || m.bug is .Race {
+                n.claims += 1
+                for j in 0..2 {
+                    let d = s.results[j]
+                    if eligible(d) || m.bug is .Whole || (m.bug is .Unknown && d == .Uncertain) {
+                        n.retries[j] += 1
+                        if d != .ReadFailed { n.writes[j] += 1 }
+                    }
+                }
+            }
+        },
+        .Rest => return .None,
+        _ => {
+            if s.results[i] != .Waiting || s.pins[i] != .Found { return .None }
+            if !both_valid(s) && !(m.bug is .Early) { return .None }
+            n.results[i] = match a.event {
+                .BeforeStart => .NotStarted,
+                .FailedRead => .ReadFailed,
+                .Success => { n.writes[i] += 1; .Completed },
+                .LostReply => { n.writes[i] += 1; .Uncertain },
+                _ => return .None,
+            }
+        },
+    }
+    .Some(n)
+}
+
+impl verify.Model<Pair, GroupStep> for Parallel {
+    fn init(_m: Self, mut out: Vec<Pair>) { out.push(Pair {}) }
+    fn actions(m: Self, s: Pair, mut out: Vec<GroupStep>) {
+        let events: [EventKind; 8] = [.Resolve, .Reject, .Success, .BeforeStart, .FailedRead, .LostReply, .Claim, .Rest]
+        for slot in 0..2 {
+            for j in 0..events.len() {
+                let a = GroupStep { slot, event: events[j] }
+                if progress_pair(m, s, a) is .Some(_) { out.push(a) }
+            }
+        }
+    }
+    fn step(m: Self, s: Pair, a: GroupStep) -> Option<Pair> { progress_pair(m, s, a) }
+    fn check(_m: Self, s: Pair, mut broken: Vec<verify.FailureId>) {
+        for i in 0..2 {
+            if (!both_valid(s) && s.results[i] != .Waiting) || s.writes[i] > 1 || s.claims > 1 ||
+                (s.retries[i] > 0 && !eligible(s.results[i])) ||
+                (terminal_pair(s) && eligible(s.results[i]) && s.retries[i] != 1) {
+                broken.push(verify.FailureId.invariant("parallel", .Custom("unsafe group")))
+            }
+        }
+    }
+}
+
+@derive(Eq, Copy)
+priv enum GroupGoal { Done }
+
+impl verify.Temporal<Pair, GroupStep, GroupGoal, GroupGoal> for Parallel {
+    fn holds(_m: Self, _p: GroupGoal, s: Pair) -> bool { terminal_pair(s) }
+    fn properties(_m: Self, mut props: Vec<verify.Property<GroupGoal>>, mut _fair: Vec<verify.Fairness<GroupGoal>>) {
+        props.push(.Eventually { pred: .Done })
+    }
+}
+
+test "parallel validates before dispatch and only retries safe failures once" {
+    let spec = verify.spec<Parallel, Pair, GroupStep>(Parallel { bug: .None })
+    let run = spec.try_explore(.{ name: "parallel", deadlock: true })
+    run.verdict.assert_proved()
+    assert run.space.is_exhausted()
+    spec.try_liveness(run.space, .{ name: "group terminates" }).assert_proved()
+    let rejected = 0u64
+    let mixed = 0u64
+    let uncertain = 0u64
+    for i in 0..run.space.states_len() {
+        let .Some(s) = run.space.get_cloned(i) else { assert false; return }
+        if !terminal_pair(s) { continue }
+        if !both_valid(s) && s.writes[0] == 0 && s.writes[1] == 0 { rejected += 1 }
+        if s.results[0] == .Completed && s.results[1] == .NotStarted && s.retries[1] == 1 { mixed += 1 }
+        if s.results[0] == .Uncertain && s.results[1] == .ReadFailed && s.retries[1] == 1 { uncertain += 1 }
+    }
+    assert rejected > 0 && mixed > 0 && uncertain > 0
+    dbg("group states: ${run.space.states_len()}")
+    let _ = dbg("group edges: ${run.space.generated_edges()}")
+}
+
+test "parallel detects four injected regressions" {
+    let bugs: [Bug; 4] = [.Early, .Whole, .Unknown, .Race]
+    for i in 0..bugs.len() {
+        let spec = verify.spec<Parallel, Pair, GroupStep>(Parallel { bug: bugs[i] })
+        let run = spec.try_explore(.{ name: "broken group", deadlock: true })
+        let .Violated { id, witness: .Trace { steps, .. }, .. } = run.verdict else { assert false; return }
+        assert id.kind == verify.FailureKind.Custom("unsafe group") && steps.len() > 0
+        dbg(bugs[i])
+    }
+}

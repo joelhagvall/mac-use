@@ -1,0 +1,52 @@
+namespace lab
+
+// Same JSON lines as "chrome-ctl pipe", for a single already resolved tab.
+// The driver injects the shared runtime once before timing either side.
+@derive(std.Json)
+priv struct EvalValue { value: str }
+
+@derive(std.Json)
+priv struct EvalResult { result: EvalValue }
+
+@derive(std.Json)
+priv struct EvalReply { id: u64, result: EvalResult }
+
+priv fn direct(f: Fixture) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    provide { http.LiteralLookup, tls.Unaudited } {
+        try {
+            if !f.ws.starts_with("ws://127.0.0.1:") { return 2 }
+            let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+            let conn = http.WsConn.connect(f.ws, [], .None, cfg)?
+            defer conn.close(http.WsClose.normal(), 500u64)
+            let lines = std.io.StdinLineReader.new(std.io.Options {})
+            let id = 0u64
+            while lines.next_line()? is .Some(line) {
+                let args = std.json.decode<Vec<str>>(line)?
+                if args.len() != 3 || args[0] != "eval" || args[1] != f.url { return 2 }
+                if !f.expressions.contains(args[2]) { return 2 }
+                let expr = std.json.encode(args[2])
+                id += 1
+                let request = "{\"id\":$id,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":$expr,\"returnByValue\":true,\"awaitPromise\":true}}"
+                let dl = std.sys.Clock.now() + 5_000_000_000u64
+                conn.send_text(request, dl)?
+                loop {
+                    match conn.next_event(dl)? {
+                        .Some(.Message(.Text(msg))) => {
+                            let reply = std.json.decode<EvalReply>(msg)?
+                            if reply.id != id { return 1 }
+                            let out = std.json.encode("${reply.result.result.value}\n")
+                            std.sys.Stdio.write_out("{\"exit\":0,\"stdout\":$out,\"stderr\":\"\"}\n")?
+                            break
+                        }
+                        .Some(.Ping(_)) => (),
+                        _ => return 1,
+                    }
+                }
+            }
+            0
+        } catch {
+            _ => { std.sys.Stdio.eprintln("CDP transport failed"); 1 }
+        }
+    }
+}

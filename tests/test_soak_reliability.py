@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import http.server
 import json
+import math
 import os
 import signal
 import socket
@@ -94,11 +95,9 @@ SOAK_HTML = b"""<!doctype html>
 
 
 def rss_kb(pid: int) -> int:
-    try:
-        out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip()
-        return int(out) if out else 0
-    except Exception:
-        return 0
+    rss = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True))
+    assert rss > 0, f"Missing RSS for pid {pid}"
+    return rss
 
 
 def start_soak_server() -> tuple[http.server.ThreadingHTTPServer, int]:
@@ -128,13 +127,22 @@ def run_cmd(cmd: list[str], env: dict[str, str], timeout: float = 35.0) -> dict[
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Long-running autonomous reliability soak test")
-    ap.add_argument("--cycles", type=int, default=60, help="Number of soak cycles (default 60)")
+    ap.add_argument("--cycles", type=int, default=60, help="Soak cycles including warmup and crash recovery (min 14, default 60)")
     ap.add_argument("--duration", type=float, default=0.0, help="Optional target duration in seconds (overrides --cycles when > 0)")
     ap.add_argument("--max-rss-growth-kb", type=int, default=32768, help="Max allowed steady-state RSS growth in KB (default 32 MB)")
     ap.add_argument("--max-fd-growth", type=int, default=4, help="Max allowed open FD growth (default 4)")
     ap.add_argument("--checkpoint-interval", type=float, default=300.0, help="Write periodic JSON checkpoint every N seconds during long runs (default 300, 0 disables)")
     ap.add_argument("--out", type=str, default="", help="Optional JSON output path (also updated on checkpoints)")
     args = ap.parse_args()
+    if not __debug__:
+        ap.error("Run with assertions enabled")
+    if not math.isfinite(args.duration) or args.duration < 0:
+        ap.error("--duration must be finite and nonnegative")
+    if not args.duration and args.cycles < 14:
+        ap.error("--cycles must reach 14 to exercise warmup, daemon recovery and a post-crash cycle")
+    if not math.isfinite(args.checkpoint_interval) or args.checkpoint_interval < 0:
+        ap.error("--checkpoint-interval must be finite and nonnegative")
+    kill_cycle = max(12, args.cycles // 2) if not args.duration else 15
 
     chrome_bin = str(BUILD / "chrome-ctl")
     ax_bin = str(BUILD / "mac-ax-ctl")
@@ -183,6 +191,8 @@ def main() -> int:
         dismisses_ok = 0
         ocr_clicks_ok = 0
         sigkills_recovered = 0
+        cold_ocr_ms = []
+        max_warm_ocr_ms = 0
         cycle = 0
 
         def write_checkpoint(status: str = "running", error_msg: str | None = None) -> None:
@@ -219,6 +229,8 @@ def main() -> int:
                 "heals_ok": heals_ok,
                 "dismisses_ok": dismisses_ok,
                 "ocr_clicks_ok": ocr_clicks_ok,
+                "cold_ocr_ms": cold_ocr_ms,
+                "max_warm_ocr_ms": max_warm_ocr_ms,
                 "sigkills_recovered": sigkills_recovered,
                 "wall_sec": round(time.monotonic() - t_start, 2),
                 "baseline": base_metrics,
@@ -260,12 +272,28 @@ def main() -> int:
             assert "rssKb" in saf_st0 and "openFds" in saf_st0, saf_st0
 
             canvas_png = os.path.join(td, "canvas.png")
+
+            def read_canvas(*, cold: bool):
+                nonlocal max_warm_ocr_ms
+                # The first Vision request in each daemon can load models.
+                # Match test_all's cold deadline and keep the warm deadline strict.
+                started = time.monotonic()
+                result = run_cmd([ax_bin, "ocr", "--image", canvas_png, "--query", "APPLY"],
+                                 env, timeout=60 if cold else 35)
+                ms = round(1000 * (time.monotonic() - started), 1)
+                if cold:
+                    cold_ocr_ms.append(ms)
+                else:
+                    max_warm_ocr_ms = max(max_warm_ocr_ms, ms)
+                assert result.get("ok") and result["count"] == 1, result
+                return result["matches"][0]
+
             t_start = time.monotonic()
             last_checkpoint = t_start
 
             while True:
                 if args.duration > 0:
-                    if time.monotonic() - t_start >= args.duration and cycle >= 10:
+                    if time.monotonic() - t_start >= args.duration and cycle >= kill_cycle + 2:
                         break
                 elif cycle >= args.cycles:
                     break
@@ -310,9 +338,7 @@ def main() -> int:
                 if cycle % 10 == 0:
                     r_sc = pipe.call(["screenshot", "/soak", canvas_png, "--selector", "#board"])
                     assert r_sc["exit"] == 0 and os.path.getsize(canvas_png) > 200, r_sc
-                    ocr_res = run_cmd([ax_bin, "ocr", "--image", canvas_png, "--query", "APPLY"], env)
-                    assert ocr_res.get("ok") and ocr_res["count"] == 1, ocr_res
-                    hit = ocr_res["matches"][0]
+                    hit = read_canvas(cold=cycle == 0)
                     r_xy = pipe.call(["click-xy", "/soak", str(hit["cx"]), str(hit["cy"]), "--selector", "#board"])
                     assert r_xy["exit"] == 0 and json.loads(r_xy["stdout"]).get("ok") is True, r_xy
                     ocr_clicks_ok += 1
@@ -320,7 +346,6 @@ def main() -> int:
 
                 # 5. Mid-soak SIGKILL injection against BOTH isolated daemons (test watchdog recovery)
                 # Verify pre-crash lifetime growth first, then reset daemon baselines for the post-crash PID lifetime (G14).
-                kill_cycle = max(12, (args.cycles // 2) if args.duration <= 0 else 15)
                 if cycle == kill_cycle:
                     ax_pre = run_cmd([ax_bin, "daemon", "status"], env)
                     saf_pre = run_cmd([safari_bin, "daemon", "status"], env)
@@ -329,9 +354,10 @@ def main() -> int:
                         assert int(saf_pre["rssKb"]) - base_metrics["saf_rss_kb"] <= args.max_rss_growth_kb
                         assert int(ax_pre["openFds"]) - base_metrics["ax_fds"] <= args.max_fd_growth
                         assert int(saf_pre["openFds"]) - base_metrics["saf_fds"] <= args.max_fd_growth
+                    for before, current in ((ax_st0, ax_pre), (saf_st0, saf_pre)):
+                        assert current["running"] and current["pid"] == before["pid"] and int(current["pid"]) > 1
                     os.kill(int(ax_pre["pid"]), signal.SIGKILL)
                     os.kill(int(saf_pre["pid"]), signal.SIGKILL)
-                    time.sleep(0.05)
                     # Trigger automatic crash-recovery via normal read-only commands
                     assert run_cmd([ax_bin, "doctor"], env).get("ok") is True
                     assert isinstance(run_cmd([safari_bin, "tabs"], env), list)
@@ -342,7 +368,7 @@ def main() -> int:
                     # Warm one Vision OCR call on the restarted mac-ax-ctld and one read --links on safari-ctld before post-crash baseline (G14)
                     r_sc_w = pipe.call(["screenshot", "/soak", canvas_png, "--selector", "#board"])
                     assert r_sc_w["exit"] == 0, r_sc_w
-                    assert run_cmd([ax_bin, "ocr", "--image", canvas_png, "--query", "APPLY"], env).get("ok")
+                    read_canvas(cold=True)
                     if saf_live_needle:
                         r_sr_w = run_cmd([safari_bin, "read", saf_live_needle, "--links", "--max", "200"], env, timeout=15.0)
                         assert r_sr_w.get("ok") is True, r_sr_w
@@ -376,6 +402,11 @@ def main() -> int:
                     last_checkpoint = time.monotonic()
 
             # Verify final DOM & canvas state matched exact cycle counts
+            assert cycle == heals_ok == dismisses_ok and cycle > 0
+            assert ocr_clicks_ok == (cycle + 9) // 10
+            assert baseline_captured and sigkills_recovered == 2 and len(cold_ocr_ms) == 2
+            if not args.duration:
+                assert cycle == args.cycles
             r_cnt = pipe.call(["eval", "/soak", "document.getElementById('cnt').textContent"])
             r_cv = pipe.call(["eval", "/soak", "document.getElementById('canvas-state').textContent"])
             assert r_cnt["stdout"].strip() == f"act:{heals_ok}", (r_cnt, heals_ok)
@@ -421,6 +452,8 @@ def main() -> int:
                 "heals_ok": heals_ok,
                 "dismisses_ok": dismisses_ok,
                 "ocr_clicks_ok": ocr_clicks_ok,
+                "cold_ocr_ms": cold_ocr_ms,
+                "max_warm_ocr_ms": max_warm_ocr_ms,
                 "sigkills_recovered": sigkills_recovered,
                 "wall_sec": wall_s,
                 "baseline": base_metrics,
@@ -455,6 +488,7 @@ def main() -> int:
                 ch.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 ch.kill()
+                ch.wait()
             srv.shutdown()
             srv.server_close()
 

@@ -7,6 +7,34 @@ SHARE_DIR="${SHARE_DIR:-$HOME/.local/share/mac-use}"
 DEFAULT_VERSION="$(tr -d ' \t\r\n' < "$DIR/VERSION")"
 MAC_USE_VERSION="${MAC_USE_VERSION:-$DEFAULT_VERSION}"
 
+# Native-only installs remain available without a Blood toolchain. Never
+# silently leave a previously installed Blood server on an older version.
+BLOOD_SRC="$DIR/prototypes/blood-mcp"
+WITH_BLOOD="${WITH_BLOOD:-auto}"
+case "$WITH_BLOOD" in
+  0|1|auto) ;;
+  *) echo "WITH_BLOOD must be auto, 1 or 0" >&2; exit 1 ;;
+esac
+if [[ "$WITH_BLOOD" != 0 ]]; then
+  required="$(awk -F '"' '/^[[:space:]]*toolchain:/ {print $2}' "$BLOOD_SRC/package.blood")"
+  local_blood="$HOME/.local/share/mac-use/toolchains/blood-$required/blood"
+  if [[ -z "${BLOOD_BIN:-}" && -x "$local_blood" ]]; then BLOOD_BIN="$local_blood"; fi
+  if [[ -z "${BLOOD_BIN:-}" ]]; then BLOOD_BIN="$(command -v blood || true)"; fi
+  if [[ -n "$BLOOD_BIN" ]]; then
+    export BLOOD_TOOLCHAIN=local
+    if [[ "$("$BLOOD_BIN" --version)" != "blood $required "* ]]; then
+      echo "Expected Blood $required. Set BLOOD_BIN or WITH_BLOOD=0 for native only." >&2
+      exit 1
+    fi
+    WITH_BLOOD=1
+  elif [[ "$WITH_BLOOD" == 1 || ( "${INSTALL:-0}" == 1 && -e "$BIN_DIR/mac-use-mcp-blood" ) ]]; then
+    echo "Missing Blood $required. Set BLOOD_BIN or explicitly opt out with WITH_BLOOD=0." >&2
+    exit 1
+  else
+    WITH_BLOOD=0
+  fi
+fi
+
 mkdir -p "$BUILD_DIR"
 
 printf '#define MAC_USE_VERSION "%s"\n' "$MAC_USE_VERSION" > "$BUILD_DIR/mac-use-version.h"
@@ -92,6 +120,10 @@ chmod +x "$BUILD_DIR/safari-ctl" "$BUILD_DIR/safari-ctld" "$BUILD_DIR/mac-ax-ctl
          "$BUILD_DIR/clip-ctl" "$BUILD_DIR/mac-files-ctl" "$BUILD_DIR/mac-apps-ctl" "$BUILD_DIR/mac-notify" \
          "$BUILD_DIR/chrome-ctl" "$BUILD_DIR/mac-use-mcp"
 
+if [[ "$WITH_BLOOD" == 1 ]]; then
+  python3 "$BLOOD_SRC/build.py" "$BLOOD_BIN" "$BUILD_DIR" "$MAC_USE_VERSION"
+fi
+
 if [[ "${INSTALL:-0}" == "1" ]]; then
   mkdir -p "$BIN_DIR" "$SHARE_DIR"
   "$BIN_DIR/safari-ctl" daemon stop >/dev/null 2>&1 || true
@@ -128,6 +160,10 @@ if [[ "${INSTALL:-0}" == "1" ]]; then
     atomic_install "$BUILD_DIR/$bin" "$BIN_DIR" "$bin" "0755"
   done
 
+  if [[ "$WITH_BLOOD" == 1 ]]; then
+    atomic_install "$BUILD_DIR/mac-use-mcp-blood" "$BIN_DIR" "mac-use-mcp-blood" "0755"
+    echo "Installed mac-use-mcp-blood $MAC_USE_VERSION to $BIN_DIR"
+  fi
   echo "Installed mac-use (safari-ctl+safari-ctld, safari_ctl_client.py, chrome-ctl, mac-ax-ctl+mac-ax-ctld, clip-ctl, mac-files-ctl, mac-apps-ctl, mac-notify, mac-use-mcp) to $BIN_DIR"
 else
   echo "Built mac-use staging binaries in $BUILD_DIR (pass INSTALL=1 to install to $BIN_DIR)"

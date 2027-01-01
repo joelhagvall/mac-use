@@ -198,7 +198,12 @@ final class BlindAppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSo
             self.writeState()
         }
         canvasWin.contentView = canvasView
-        canvasWin.orderFront(nil)
+        if CommandLine.arguments.contains("--float-canvas") {
+            canvasWin.level = .floating
+            canvasWin.orderFrontRegardless()
+        } else {
+            canvasWin.orderFront(nil)
+        }
 
         writeState()
 

@@ -1,0 +1,5 @@
+namespace bridge
+
+// Unstaged compiler checks use a development identity. The build always
+// generates this module in its private workspace from the native version.
+priv const VERSION: str = "dev"

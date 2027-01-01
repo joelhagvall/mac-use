@@ -646,13 +646,33 @@ static bool parseContentLength(const char *head, bool *hasLen, size_t *outLen) {
 
 typedef struct { int port; double timeout; } Client;
 
+// Only the pipe's command thread issues tab-list requests. Keep at most one
+// idle descriptor, never a response buffer, tab ID or positional index.
+static int gListFd = -1, gListPort;
+
+static void resetListSocket(void) {
+    if (gListFd >= 0) close(gListFd);
+    gListFd = -1;
+}
+
 static J *httpJson(const Client *cl, const char *method, const char *path, bool wantJson) {
-    Conn c;
-    if (!connOpen(&c, cl->port, cl->timeout)) return NULL;
+    bool list = gPipeMode && !strcmp(method, "GET") && !strcmp(path, "/json/list");
+    Conn c = {.fd = -1};
+    if (list && gListFd >= 0) {
+        // EOF, errors and unsolicited bytes all make an idle socket unusable.
+        struct pollfd idle = {.fd = gListFd, .events = POLLIN};
+        if (gListPort == cl->port && poll(&idle, 1, 0) == 0) {
+            c.fd = gListFd;
+            gListFd = -1;
+        } else {
+            resetListSocket();
+        }
+    }
+    if (c.fd < 0 && !connOpen(&c, cl->port, cl->timeout)) return NULL;
     c.deadline = now() + cl->timeout;
     Buf req = {0};
     bufStr(&req, method); bufStr(&req, " "); bufStr(&req, path);
-    bufFmt(&req, " HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n", cl->port);
+    bufFmt(&req, " HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: %s\r\n\r\n", cl->port, list ? "keep-alive" : "close");
     J *out = NULL;
     char *head = connSend(&c, req.p, req.n) ? connHeader(&c) : NULL;
     free(req.p);
@@ -675,6 +695,15 @@ static J *httpJson(const Client *cl, const char *method, const char *path, bool 
         goto done;
     }
     out = wantJson ? jParse(body, len) : jNew(J_NULL);
+    // Chrome serves fixed-length HTTP/1.1 arrays with persistent connections
+    // by default. A failed request is never resent, even on a reused socket.
+    if (list && out && out->type == J_ARR && hasLen && c.off == c.have &&
+        !strncmp(head, "HTTP/1.1 ", 9) && !headerValue(head, "Connection") &&
+        !headerValue(head, "Transfer-Encoding")) {
+        gListPort = cl->port;
+        gListFd = c.fd;
+        c.fd = -1;
+    }
 done:
     connClose(&c);
     return out;
@@ -1508,6 +1537,7 @@ static void browserReset(void) {
 }
 
 static void poolClearAll(void) {
+    resetListSocket();
     for (int i = 0; i < PIPE_POOL_MAX; i++) {
         if (gPool[i].inUse) poolDropSlot(&gPool[i]);
     }
@@ -1842,6 +1872,17 @@ static bool parseInt(const char *s, long long *out) {
 static J *pickTabFromList(const J *tabs, const char *target, int port) {
     if (!tabs) return NULL;
     if (!tabs->first) { setErr("No Chrome page tabs on 127.0.0.1:%d", port); return NULL; }
+    // A pinned tab must never fall back to a URL/title after the tab closes.
+    if (!strncmp(target, "id:", 3)) {
+        J *hit = NULL;
+        for (J *j = tabs->first; j; j = j->next) {
+            if (!target[3] || strcmp(jText(jGet(j, "id")), target + 3)) continue;
+            if (hit) { setErr("Duplicate Chrome tab ID"); return NULL; }
+            hit = j;
+        }
+        if (!hit) setErr("Pinned Chrome tab not found");
+        return hit;
+    }
     if (!*target || !strcmp(target, "active")) return tabs->first;
     size_t w = strspn(target, "0123456789"), t = target[w] == ':' ? strspn(target + w + 1, "0123456789") : 0;
     if (w && t && !target[w + 1 + t]) {
@@ -3372,7 +3413,7 @@ static bool strInList(const char *s, const char *const *list) {
 static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *valued, const char **values) {
     static const char *const noFlags[] = {NULL};
     static const char *const fLaunch[] = {"--headless", "--profile", NULL};
-    static const char *const fTabs[] = {"--tsv", "--urls", "--compact", NULL};
+    static const char *const fTabs[] = {"--tsv", "--urls", "--compact", "--resolve", NULL};
     static const char *const fRead[] = {"--max", "--max-text", "--compact", "--links", "--forms", "--buttons", "--selector", "--scope", "--rows", "--limit", "--main", "--meta", "--find", "--grep", "--context", NULL};
     static const char *const fReadAll[] = {"--max", "--max-text", "--compact", NULL};
     static const char *const fSnap[] = {"--max", "--max-text", "--max-refs", "--compact", "--diff", "--interactive", "--interactive-only", "--selector", "--scope", "--main", "--query", NULL};
@@ -3467,7 +3508,7 @@ static void printUsage(void) {
     const char *u =
         "Usage: chrome-ctl [--port 9222] <command> [args...]\n"
         "Commands: launch [--headless] [--profile DIR] [url], status, stop, pipe,\n"
-        "          tabs [--compact], read [--selector CSS] [--rows CSS] [--limit N] [--main] [--meta] [--find STR] [--context N] [--compact], read-all [--compact],\n"
+        "          tabs [--compact | --resolve TARGET... (pin as id:ID)], read [--selector CSS] [--rows CSS] [--limit N] [--main] [--meta] [--find STR] [--context N] [--compact], read-all [--compact],\n"
         "          snapshot [--selector CSS] [--main] [--query STR] [--compact] [--diff], snapshot-all [--compact],\n"
         "          click [--css] [--double] [--heal] [--compact] [--snapshot], select <t> <q> <opt> [--snapshot], check/uncheck <t> <q> [--snapshot],\n"
         "          fill [<json>|--set K=V] [--press KEY] [--click Q] [--snapshot],\n"
@@ -3494,6 +3535,7 @@ static void printBatchHelp(void) {
 static void printSubcmdHelp(const char *cmd) {
     const char *u = NULL;
     if (!strcmp(cmd, "batch")) { printBatchHelp(); return; }
+    else if (!strcmp(cmd, "tabs") || !strcmp(cmd, "list")) u = "Usage: chrome-ctl tabs [needle] [--urls] [--compact|--tsv]\n       chrome-ctl tabs --resolve TARGET...\nResolve 1 to 16 distinct targets to a JSON array of tab IDs. Use id:ID for exact matching.\n";
     else if (!strcmp(cmd, "inspect-resume")) u = "Usage: chrome-ctl inspect-resume <checkpoint-id> [--compact]\nInspects saved batch progress without sending browser input.\n";
     else if (!strcmp(cmd, "resume")) u = "Usage: chrome-ctl resume <checkpoint-id> [--allow-submit] [--done-when JSON] [--compact] [--snapshot [--interactive] [--compact] [--diff]] [--timeout SEC]\nResumes only uncompleted steps (or re-checks done-when) from a saved checkpoint.\n";
     else if (!strcmp(cmd, "drag-xy")) u = "Usage: chrome-ctl drag-xy <target> <x1> <y1> <x2> <y2> [--selector CSS] [--steps 10] [--allow-submit] [--timeout SEC]\n";
@@ -3621,6 +3663,31 @@ static int cmdTabs(const Client *cl, const Args *a) {
     bool urls = flag(a, "--urls");
     bool tsv = flag(a, "--tsv");
     bool compact = flag(a, "--compact");
+    if (flag(a, "--resolve")) {
+        if (urls || tsv || compact || !a->npos || a->npos > 16)
+            return usageErr("tabs --resolve TARGET... (1 to 16 distinct tabs)");
+        J *all = listTabs(cl, ""), *ids = jNew(J_ARR);
+        if (!all) return fail();
+        for (int i = 0; i < a->npos; i++) {
+            const char *target = a->pos[i];
+            if (!*target) return usageErr("tabs --resolve requires nonempty targets");
+            char pinned[36];
+            if (strlen(target) == 32 && strspn(target, "0123456789ABCDEFabcdef") == 32) {
+                snprintf(pinned, sizeof pinned, "id:%s", target);
+                target = pinned;
+            }
+            J *tab = pickTabFromList(all, target, cl->port);
+            if (!tab) return fail();
+            const char *id = jText(jGet(tab, "id"));
+            if (!*id) { setErr("Chrome tab has no ID"); return fail(); }
+            for (J *other = all->first; other; other = other->next)
+                if (other != tab && jEq(jGet(other, "id"), id)) { setErr("Duplicate Chrome tab ID"); return fail(); }
+            for (J *prior = ids->first; prior; prior = prior->next)
+                if (jEq(prior, id)) { setErr("Multiple targets resolve to the same tab"); return fail(); }
+            jPush(ids, jStr(id));
+        }
+        return printJson(ids);
+    }
     if (tsv && compact) { setErr("Cannot combine --tsv and --compact"); return usageFail(); }
     J *tabs = listTabs(cl, a->npos ? a->pos[0] : "");
     if (!tabs) return fail();
@@ -3652,10 +3719,12 @@ static int cmdTabs(const Client *cl, const Args *a) {
         return 0;
     }
     J *list = jNew(J_ARR);
-    const char *full[] = {"window", "tab", "active", "url", "title"}, *brief[] = {"window", "tab", "url"};
+    const char *full[] = {"window", "tab", "active", "url", "title", "id", NULL};
+    const char *brief[] = {"window", "tab", "url", NULL};
+    const char **fields = urls ? brief : full;
     for (J *t = tabs->first; t; t = t->next) {
         J *o = jNew(J_OBJ);
-        for (int k = 0; k < (urls ? 3 : 5); k++) { const char *key = (urls ? brief : full)[k]; jSet(o, key, jCopy(jGet(t, key))); }
+        for (int k = 0; fields[k]; k++) jSet(o, fields[k], jCopy(jGet(t, fields[k])));
         jPush(list, o);
     }
     return printJson(jSet(jSet(jSet(jNew(J_OBJ), "ok", jBool(true)), "count", jInt(countItems(list))), "tabs", list));

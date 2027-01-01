@@ -215,7 +215,17 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSou
     }
 
     private func writeJournal(result: String) {
-        let obj: [String: String] = ["result": result, "events": "\(eventCount)"]
+        // The table overlaps the right side of the window. Publish exposed
+        // points in real AX controls using AppKit's window coordinates.
+        func point(_ field: NSTextField, inset: CGFloat) -> [CGFloat] {
+            let p = field.convert(NSPoint(x: inset, y: field.bounds.midY), to: nil)
+            return [p.x, window.frame.height - p.y]
+        }
+        let obj: [String: Any] = [
+            "result": result, "events": "\(eventCount)",
+            "subjectPoint": point(subjectField, inset: 8),
+            "amountPoint": point(amountField, inset: 14)
+        ]
         if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
            let s = String(data: d, encoding: .utf8) {
             try? s.write(toFile: journalPath, atomically: true, encoding: .utf8)

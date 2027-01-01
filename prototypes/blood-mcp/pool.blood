@@ -1,0 +1,345 @@
+namespace bridge
+
+// Limit total accepted work, including cancelled calls whose worker has not
+// yet reaped its process. Excess requests are rejected before launching a CLI.
+priv const MAX_CALLS: u64 = 32
+priv const MAX_PENDING_BYTES: u64 = 16_777_216
+
+priv enum Work {
+    Prepare { id: mcp.CallId, stage: Stage },
+    Run { id: mcp.CallId, size: u64, index: u64, req: Request },
+}
+priv enum Done {
+    Checked { id: mcp.CallId, stage: Stage, error: str },
+    Finished { id: mcp.CallId, size: u64, index: u64, req: Request, result: Outcome },
+}
+
+@derive(std.Json)
+priv struct Results {
+    results: Vec<Outcome>
+    indices: Vec<u64> = []
+    retryIndices: Vec<u64> = []
+    manualIndices: Vec<u64> = []
+    resume: str = ""
+    skippedIndices: Vec<u64> = []
+    preflightError: str = ""
+}
+
+@derive(std.Json)
+priv struct ShortResults { texts: Vec<str> }
+
+priv struct Group {
+    compact: bool
+    retry: Map<u64, Request> = Map.new<u64, Request>()
+    outputs: Results
+    next: Vec<Stage>
+    workflow: bool
+    slots: u64
+    size: u64
+    remaining: u64 = 0
+    failed: bool = false
+}
+
+priv struct Load {
+    bin: str
+    retry_dir: str
+    next_sweep: u64 = 0
+    saved: Vec<Ticket> = []
+    busy: [bool; 16] = [false; 16]
+    waiting: std.VecDeque<Work> = std.VecDeque.new<Work>()
+    count: u64 = 0
+    bytes: u64 = 0
+    groups: Map<mcp.CallId, Group> = Map.new<mcp.CallId, Group>()
+}
+
+priv struct Completion { lane: u64, done: Done }
+
+priv struct Pool {
+    locks: str
+    chrome_pipe: bool
+    safari_pipe: bool
+    ax_pipe: bool
+    width: u64
+    adaptive: bool
+    lanes: Vec<std.sync.Channel<Work>>
+    finished: std.sync.Channel<Completion>
+    cancelled: std.sync.Mutex<std.Set<mcp.CallId>>
+}
+
+priv fn new_pool(width: u64, adaptive: bool) -> Pool needs { std.sys.Fs, std.sys.Env } {
+    let lanes: Vec<std.sync.Channel<Work>> = []
+    let count = if adaptive { width } else { 1u64 }
+    for _ in 0..count { lanes.push(std.sync.Channel.new<Work>(MAX_CALLS)) }
+    Pool {
+        locks: guard_dir(),
+        chrome_pipe: (std.sys.Env.var("MAC_USE_CHROME_PIPE") ?? "1") != "0",
+        safari_pipe: (std.sys.Env.var("MAC_USE_SAFARI_PIPE") ?? "1") != "0" &&
+            (std.sys.Env.var("SAFARI_CTL_NO_DAEMON") ?? "") != "1",
+        ax_pipe: (std.sys.Env.var("MAC_USE_AX_PIPE") ?? "1") != "0" &&
+            (std.sys.Env.var("MAC_AX_CTL_NO_DAEMON") ?? "") != "1",
+        width,
+        adaptive,
+        lanes: move lanes,
+        finished: std.sync.Channel.new<Completion>(MAX_CALLS),
+        cancelled: std.sync.Mutex.new<std.Set<mcp.CallId>>(std.Set.new<mcp.CallId>()),
+    }
+}
+
+priv fn close_workers(p: Pool) {
+    for i in 0..p.lanes.len() { p.lanes[i].close() }
+}
+
+priv fn release_pool(move p: Pool) {
+    let Pool { lanes, finished, cancelled, .. } = move p
+    for lane in move lanes { lane.release() }
+    finished.release()
+    let _ = cancelled.into_inner()
+}
+
+priv fn stopped(p: Pool, id: mcp.CallId) -> bool {
+    if p.width == 1 { return false }
+    p.lanes[0].is_closed() || p.cancelled.with { mut ids => ids.contains(id) }
+}
+
+// The session thread owns the FIFO. In auto mode, prefer the lowest free
+// worker so a serial stream keeps one warm process per backend. Fixed widths
+// retain their shared work queue. Only runnable stages consume workers.
+priv fn enqueue(p: Pool, mut load: Load, move job: Work) {
+    if !p.adaptive {
+        let _ = p.lanes[0].send(move job)
+        return
+    }
+    for i in 0..p.width {
+        if !load.busy[i] {
+            load.busy[i] = true
+            let _ = p.lanes[i].send(move job)
+            return
+        }
+    }
+    load.waiting.push_back(move job)
+}
+
+priv fn next_job(ch: std.sync.Channel<Work>, retire: bool) -> std.Result<Work, std.sync.RecvTimeoutError> {
+    if retire { return ch.recv_timeout(2_000_000_000) }
+    let .Ok(work) = try ch.recv() else { return .Err(.Closed) }
+    .Ok(move work)
+}
+
+priv fn worker(p: Pool, dir: str, wake: std.sys.Waker, worker_id: u64)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let lane = if p.adaptive { worker_id } else { 0u64 }
+    let chrome: Option<ReadPipe> = .None
+    let safari: Option<ReadPipe> = .None
+    let ax: Option<ReadPipe> = .None
+    defer close_pipe(move chrome)
+    defer close_pipe(move safari)
+    defer close_pipe(move ax)
+    loop {
+        // Extra workers park indefinitely after releasing their idle children.
+        // Never retire a pipe during an operation or resend an interrupted call.
+        let retire = lane > 0 && (chrome is .Some(_) || safari is .Some(_) || ax is .Some(_))
+        let received = next_job(p.lanes[lane], retire)
+        if received is .Err(.Timeout) {
+            close_pipe(chrome.take())
+            close_pipe(safari.take())
+            close_pipe(ax.take())
+            continue
+        }
+        let .Ok(job) = move received else { return }
+        if p.lanes[0].is_closed() { return }
+        let done = match move job {
+            .Prepare { id, stage } => {
+                let error: str = try { preflight(dir, mut stage.requests, p, id, mut chrome)?; "" } catch {
+                    bad => bad.message.clone(),
+                }
+                Done.Checked { id, stage: move stage, error: move error }
+            },
+            .Run { id, size, index, req } => {
+                let result = if stopped(p, id) { outcome("Cancelled", true) }
+                    else if can_pipe(p, req) {
+                        match req.program {
+                            "safari-ctl" => via_pipe(dir, req, mut safari, p, id),
+                            "mac-ax-ctl" => via_pipe(dir, req, mut ax, p, id),
+                            _ => via_pipe(dir, req, mut chrome, p, id),
+                        }
+                    }
+                    else { guarded_tool(dir, req, p, id, mut chrome) }
+                Done.Finished { id, size, index, req: move req, result: move result }
+            },
+        }
+        if p.finished.send(Completion { lane, done: move done }) is .Err(_) { return }
+        wake.wake()
+    }
+}
+
+// Only the input loop owns the session and writes responses. Internal CallId
+// values keep an old cancellation distinct from a later reuse of the wire id.
+priv fn respond(mut session: mcp.Session, id: mcp.CallId, move result: Outcome) fails { mcp.Error } {
+    let reply = Reply { content: [Block { type: "text", text: move result.text }], isError: result.isError }
+    let _ = session.reply_raw(id, mcp.JsonObject.from_typed<Reply>(reply)?)
+}
+
+// Reserve every slot before dispatch. One input frame counts once against the
+// byte budget, and its slots stay reserved until all children have been reaped.
+priv fn submit(p: Pool, mut load: Load, mut session: mcp.Session, dir: str, id: mcp.CallId,
+    grouped: bool, move batch: Batch)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { mcp.Error } {
+    if p.width == 1 {
+        let chrome: Option<ReadPipe> = .None
+        defer close_pipe(move chrome)
+        respond(mut session, id, guarded_tool(dir, batch.requests[0], p, id, mut chrome))?
+        return
+    }
+    let n = slots(batch)
+    if load.count + n > MAX_CALLS || load.bytes + batch.size > MAX_PENDING_BYTES {
+        let _ = session.reply_error(id, jsonrpc.RpcError { code: -32000, message: "Too many pending calls", data: .None })
+        return
+    }
+    if !reserve_key(p.locks, batch.key) {
+        let _ = session.reply_error(id, jsonrpc.RpcError { code: -32001, message: "Idempotency key already used or unavailable. Check prior effects. No new commands started.", data: .None })
+        return
+    }
+    load.count += n
+    load.bytes += batch.size
+    let Batch { requests, next, workflow, size, compact, .. } = move batch
+    if !grouped {
+        enqueue(p, mut load, Work.Run { id, req: requests[0].clone(), size, index: 0 })
+        return
+    }
+    let group = Group { compact, outputs: Results { results: [] }, slots: n, size, workflow, next: move next }
+    schedule(p, mut load, id, move group, Stage { requests: move requests })
+}
+
+// Only the input loop advances the stage barrier. A queued workflow never
+// holds a worker while waiting for the other workers to complete a stage.
+priv fn schedule(p: Pool, mut load: Load, id: mcp.CallId, move group: Group, move stage: Stage) {
+    if needs_check(stage.requests) {
+        load.groups.insert(id, move group)
+        enqueue(p, mut load, Work.Prepare { id, stage: move stage })
+    } else {
+        dispatch(p, mut load, id, move group, move stage)
+    }
+}
+
+priv fn dispatch(p: Pool, mut load: Load, id: mcp.CallId, move group: Group, move stage: Stage) {
+    group.remaining = stage.requests.len()
+    let Stage { requests } = move stage
+    for req in move requests {
+        let index = group.outputs.results.len()
+        group.outputs.indices.push(req.origin)
+        group.outputs.results.push(outcome("", false))
+        enqueue(p, mut load, Work.Run { id, req, size: group.size, index })
+    }
+    load.groups.insert(id, move group)
+}
+
+// Split the output budget equally so completion order cannot starve a sibling.
+priv fn record(mut group: Group, index: u64, move result: Outcome) {
+    let limit = OUT_LIMIT / group.slots
+    if result.text.len() > limit {
+        let end = std.bytes.utf8_safe_prefix_len(result.text, limit)
+        result.text = std.text.from_utf8_lossy(result.text[0..end])
+        result.truncated = true
+    }
+    group.failed = group.failed || result.isError
+    if result.truncated { group.compact = false }
+    group.outputs.results[index] = move result
+    group.remaining -= 1
+}
+
+priv fn finish_group(mut load: Load, mut session: mcp.Session, id: mcp.CallId, move group: Group, cancelled: bool)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { mcp.Error } {
+    load.count -= group.slots
+    load.bytes -= group.size
+    if cancelled { return }
+    for index in 0..group.next.len() {
+        let stage = group.next[group.next.len() - 1 - index]
+        for req in stage.requests { group.outputs.skippedIndices.push(req.origin) }
+    }
+    if group.failed && group.outputs.preflightError.is_empty() {
+        let size = group.size
+        save_failures(mut load, mut group, size)
+    }
+    // A compact reply is possible only for a complete ordered success. All
+    // other replies retain every status flag, original index and resume field.
+    if group.compact && !group.failed {
+        let short = ShortResults { texts: [] }
+        let Group { outputs, .. } = move group
+        let Results { results, .. } = move outputs
+        for r in move results {
+            let Outcome { text, .. } = move r
+            short.texts.push(move text)
+        }
+        respond(mut session, id, outcome(std.json.encode(short), false))?
+        return
+    }
+    respond(mut session, id, outcome(std.json.encode(group.outputs), group.failed))?
+}
+
+priv fn collect_finished(p: Pool, mut load: Load, mut session: mcp.Session)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { mcp.Error } {
+    while p.finished.try_recv() is .Ok(completion) {
+        let Completion { lane, done } = move completion
+        if p.adaptive {
+            if load.waiting.pop_front() is .Some(job) {
+                let _ = p.lanes[lane].send(move job)
+            } else {
+                load.busy[lane] = false
+            }
+        }
+        match move done {
+            .Checked { id, stage, error } => {
+                let cancelled = p.cancelled.with { mut ids => ids.remove(id) }
+                let .Some(group) = load.groups.remove(id) else { continue }
+                if cancelled || !error.is_empty() {
+                    if !group.workflow && !cancelled {
+                        load.count -= group.slots
+                        load.bytes -= group.size
+                        respond(mut session, id, outcome("Preflight failed. No actions started. $error", true))?
+                    } else {
+                        group.failed = true
+                        group.outputs.preflightError = move error
+                        for r in stage.requests { group.outputs.skippedIndices.push(r.origin) }
+                        finish_group(mut load, mut session, id, move group, cancelled)?
+                    }
+                } else {
+                    dispatch(p, mut load, id, move group, move stage)
+                }
+            },
+            .Finished { id, size, index, req, result } => {
+                if load.groups.remove(id) is .Some(group) {
+                    let limit = OUT_LIMIT / group.slots
+                    if !result.isError && group.workflow &&
+                        ((!req.check.kind.is_empty() && (result.truncated || result.text.len() > limit || !passes(req.check, result.text)))
+                        || !bind_future(mut group.next, req.origin, result, limit)) {
+                        result.isError = true
+                        result.checkFailed = true
+                    }
+                    if result.isError && (result.retryable || read_only(req)) {
+                        result.retryable = true
+                        group.retry.insert(index, move req)
+                    }
+                    record(mut group, index, move result)
+                    if group.remaining > 0 {
+                        load.groups.insert(id, move group)
+                        continue
+                    }
+                    let cancelled = p.cancelled.with { mut ids => ids.remove(id) }
+                    if !cancelled && !group.failed && !group.next.is_empty() {
+                        if (try group.next.pop()) is .Ok(stage) {
+                            schedule(p, mut load, id, move group, move stage)
+                            continue
+                        }
+                    }
+                    finish_group(mut load, mut session, id, move group, cancelled)?
+                } else {
+                    load.count -= 1
+                    load.bytes -= size
+                    if !p.cancelled.with({ mut ids => ids.remove(id) }) {
+                        respond(mut session, id, move result)?
+                    }
+                }
+            },
+        }
+    }
+}

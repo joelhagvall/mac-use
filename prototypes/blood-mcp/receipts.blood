@@ -1,0 +1,109 @@
+namespace bridge
+
+// Parallel read receipts are empty files. Bind the name to the nonce, exact parsed
+// requests (including their original indices) and the CLI and working directories.
+// Only the process that renamed the marker owns it, even for the RAM copy.
+priv const RETRY_NS: u64 = 300_000_000_000
+priv const BAD_TOKEN: str = "Unknown, expired, mismatched or consumed resume token. Check state before acting."
+
+priv fn private_dir(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") { return false }
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
+    info.kind == .Dir && (info.mode & 511u16) == 448u16
+}
+
+priv fn marker(load: Load, token: str, requests: Vec<Request>) -> str needs { std.sys.Fs } {
+    if !private_dir(load.retry_dir) { return "" }
+    let .Ok(cwd) = try std.sys.Fs.stat(".") else { return "" }
+    let body = "${cwd.dev}.${cwd.inode}.${std.json.encode(load.bin)}.${std.json.encode(requests)}"
+    let digest = std.enc.hex_str(std.crypto.hmac_sha256(token, body))
+    "${load.retry_dir}/r1.$digest"
+}
+
+priv fn fresh(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
+    let now = std.sys.Clock.wall().ns
+    info.kind == .File && info.len == 0 && info.modified.ns <= now &&
+        info.modified.ns > now - RETRY_NS.to_i64()
+}
+
+priv fn sweep(mut load: Load) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < load.next_sweep { return }
+    load.next_sweep = now + 60_000_000_000
+    let .Ok(entries) = try std.sys.Fs.list(load.retry_dir) else { return }
+    let cutoff = std.sys.Clock.wall().ns - RETRY_NS.to_i64()
+    for e in entries {
+        if e.kind != .File || !(e.name.starts_with("r1.") || e.name.starts_with("w1.")) { continue }
+        let parts = std.text.split(e.name, ".")
+        if parts.len() != 2 && !(parts.len() == 3 && parts[2] == "used") { continue }
+        let bytes: [u8; 32] = [0u8; 32]
+        if parts[1].len() != 64 || (try std.enc.hex_decode(parts[1], mut bytes)) is .Err(_) { continue }
+        let path = "${load.retry_dir}/${e.name}"
+        let .Ok(info) = try std.sys.Fs.stat(path) else { continue }
+        if info.kind == .File && (info.len == 0 || parts[0] == "w1") && info.modified.ns <= cutoff {
+            std.sys.Fs.remove(path) ?? ()
+        }
+    }
+}
+
+// Preflight can replace a tab query with an ID that the client never saw.
+// Keep targeted reads in memory so their saved target cannot be re-resolved.
+priv fn restartable(r: Request) -> bool { read_only(r) && !targeted(r, true) }
+
+priv fn issue(mut load: Load, nonce: str, requests: Vec<Request>) -> str
+    needs { std.sys.Fs, std.sys.Clock } {
+    if load.retry_dir.is_empty() { return nonce.clone() }
+    let token = "r1.$nonce"
+    for r in requests {
+        if !restartable(r) { return nonce.clone() }
+        token = "$token.${r.origin}"
+    }
+    let path = marker(load, token, requests)
+    if path.is_empty() { return nonce.clone() }
+    sweep(mut load)
+    let .Ok(fd) = try std.sys.Fs.open(path, .CreateNew) else { return nonce.clone() }
+    std.sys.Fs.close(move fd) ?? ()
+    token
+}
+
+priv fn redeem(load: Load, token: str, batch: Batch)
+    needs { std.sys.Clock, std.sys.Fs } fails { Invalid } {
+    if load.count + slots(batch) > MAX_CALLS || load.bytes + batch.size > MAX_PENDING_BYTES {
+        fail Invalid { message: "Too many pending calls, resume still available" }
+    }
+    if token.starts_with("r1.") {
+        let path = marker(load, token, batch.requests)
+        if path.is_empty() || !fresh(path) { fail Invalid { message: BAD_TOKEN.clone() } }
+        consume(path)?
+    }
+}
+
+// Atomic across processes. A crash after the rename never frees the token.
+priv fn consume(path: str) needs { std.sys.Fs } fails { Invalid } {
+    let used = "$path.used"
+    let .Ok(_) = try std.sys.Fs.rename(path, used) else { fail Invalid { message: BAD_TOKEN.clone() } }
+    std.sys.Fs.remove(used) ?? ()
+}
+
+// Rebuild only allowlisted reads from client input. Validate the entire batch
+// before consuming the receipt. A wrong subset must not burn the real token.
+priv fn reclaim(mut load: Load, token: str, move batch: Batch) -> Batch
+    needs { std.sys.Clock, std.sys.Fs } fails { Invalid } {
+    if !token.starts_with("r1.") || token.len() > 84 { fail Invalid { message: BAD_TOKEN.clone() } }
+    let parts = std.text.split(token, ".")
+    if parts.len() != batch.requests.len() + 2 || parts[1].len() != 32 {
+        fail Invalid { message: BAD_TOKEN.clone() }
+    }
+    for i in 0..batch.requests.len() {
+        let parsed: Option<u64> = try std.num.parse_u64(parts[i + 2])
+        let .Some(pos) = parsed else { fail Invalid { message: BAD_TOKEN.clone() } }
+        if pos >= 16 || (i > 0 && pos <= batch.requests[i - 1].origin) || !restartable(batch.requests[i]) {
+            fail Invalid { message: BAD_TOKEN.clone() }
+        }
+        batch.requests[i].origin = pos
+    }
+    redeem(load, token, batch)?
+    load.saved.retain(|entry| entry.token != token)
+    move batch
+}

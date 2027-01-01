@@ -1,0 +1,148 @@
+namespace bridge
+
+priv const OUT_LIMIT: u64 = 2_097_152
+priv const ERR_LIMIT: u64 = 524_288
+
+@derive(std.Json)
+priv struct Block { type: str, text: str }
+
+@derive(std.Json)
+priv struct Reply { content: Vec<Block>, isError: bool }
+
+@derive(std.Json)
+priv struct Outcome { text: str, isError: bool, truncated: bool = false, retryable: bool = false, checkFailed: bool = false }
+
+priv fn outcome(move text: str, failed: bool, truncated: bool = false) -> Outcome {
+    Outcome { text, isError: failed, truncated }
+}
+
+priv struct Capture {
+    started: bool = false
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    err: std.bytes.Bytes = std.bytes.Bytes.new()
+    truncated: bool = false
+}
+
+// Drop an incomplete final scalar only after draining. Trimming earlier could
+// admit bytes from later chunks into the middle of a truncated UTF-8 string.
+priv fn captured(bytes: std.bytes.Bytes, truncated: bool) -> str {
+    let end = if truncated { std.bytes.utf8_safe_prefix_len(bytes.view_of(), bytes.len()) }
+        else { bytes.len() }
+    std.text.from_utf8_lossy(bytes.view_range(0, end))
+}
+
+priv fn pump(mut proc: std.sys.IoChild, input: [u8], mut data: Capture, deadline: u64, pool: Pool, id: mcp.CallId)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let sent = 0u64
+    if input.len() == 0 { proc.close_stdin() }
+    let stdout_open = true
+    let stderr_open = true
+    loop {
+        if stopped(pool, id) {
+            fail std.sys.IoError { kind: .BrokenPipe, path: "cancelled" }
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: "child" }
+        }
+        // Never block a cancellation behind a child that is not reading stdin.
+        if sent < input.len() {
+            let n = try { proc.write_some(input[sent..input.len()])? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+                std.sys.IoError { kind: .BrokenPipe, .. } => input.len() - sent,
+                err => fail err,
+            }
+            sent += n
+            if sent == input.len() { proc.close_stdin() }
+            else if n > 0 { continue }
+        }
+        let slice = if sent < input.len() { 500_000u64 } else { 5_000_000u64 }
+        // Some children close their output before exiting.
+        if !stdout_open && !stderr_open {
+            if proc.wait_within(slice)? is .Some(_) { return }
+            continue
+        }
+        // Each stream reader buffers the other stream. Drain both regularly.
+        if stdout_open {
+            stdout_open = try {
+                proc.read_stdout_within(mut data.out, slice)? != 0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true,
+                err => fail err,
+            }
+            if data.out.len() > OUT_LIMIT {
+                data.out.truncate(OUT_LIMIT)
+                data.truncated = true
+            }
+        }
+        if stderr_open {
+            let wait = if stdout_open { 0u64 } else { slice }
+            stderr_open = try {
+                proc.read_stderr_within(mut data.err, wait)? != 0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true,
+                err => fail err,
+            }
+            if data.err.len() > ERR_LIMIT {
+                data.err.truncate(ERR_LIMIT)
+                data.truncated = true
+            }
+        }
+    }
+}
+
+priv fn execute(dir: str, req: Request, mut data: Capture, pool: Pool, id: mcp.CallId) -> u64
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command("$dir/${req.program}")
+    for arg in req.args { std.sys.arg(mut cmd, arg) }
+    let ns = (req.seconds * 1_000_000_000.0).to_u64()
+    std.sys.timeout(mut cmd, ns)
+    let deadline = std.sys.Clock.now() + ns
+    let proc = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    data.started = true
+    try { pump(mut proc, req.input, mut data, deadline, pool, id)? } catch {
+        err => { proc.abort(); fail err }
+    }
+    match proc.wait()? {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128u64 + number.to_u64(),
+        .Unknown => 1u64,
+    }
+}
+
+priv fn run_tool(dir: str, req: Request, pool: Pool, id: mcp.CallId) -> Outcome needs { std.sys.Process, std.sys.Clock } {
+    let data = Capture {}
+    let timed_out = false
+    let code = try { execute(dir, req, mut data, pool, id)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { timed_out = true; 124u64 },
+        std.sys.IoError { kind: .NotFound | .Denied | .NotDir, .. } => {
+            let failure = outcome("mac-use binary not executable: $dir/${req.program}", true)
+            failure.retryable = !data.started
+            return failure
+        }
+        std.sys.IoError { .. } => return outcome("Failed to run ${req.program}", true),
+    }
+    let timeout = if timed_out { "Timed out after ${std.text.fmt_f64_fixed(req.seconds, 1)}s running ${req.program}" } else { "" }
+    let raw = (req.program == "mac-files-ctl" && req.args[0] == "read")
+        || (req.program == "clip-ctl" && req.args[0] == "get")
+    format_output(data, code, timeout, raw, req.program)
+}
+
+priv fn format_output(data: Capture, code: u64, timeout: str, raw: bool, program: str = "chrome-ctl") -> Outcome {
+    let text = timeout.clone()
+    let timed_out = !timeout.is_empty()
+    if timed_out {
+        if data.out.len() > 0 { text.push("\n") }
+    }
+    text.push(captured(data.out, data.truncated))
+    if data.err.len() > 0 {
+        if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+        if timed_out || data.out.len() > 0 { text.push("[stderr]\n") }
+        text.push(captured(data.err, data.truncated))
+    }
+    if text.is_empty() {
+        if code != 0 { text = "$program exited with code $code" }
+        else if !raw { text = "ok" }
+    }
+    if data.truncated { text.push("\n[output truncated]") }
+    outcome(move text, code != 0, data.truncated)
+}

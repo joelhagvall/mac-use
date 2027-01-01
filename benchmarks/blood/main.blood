@@ -1,0 +1,97 @@
+namespace lab
+
+// The harness supplies the production catalog plus the two exact sets of
+// arguments permitted on its disposable page. Never run arbitrary MCP input.
+@derive(std.Json)
+priv struct Spec {
+    name: str
+    description: str
+    schema: str
+}
+
+@derive(std.Json)
+priv struct Fixture {
+    bin: str
+    tools: Vec<Spec>
+    snapshot: Vec<str>
+    click: Vec<str>
+    app: str
+    port: str
+    url: str
+    ws: str
+    expressions: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Browser {
+    backend: str
+    args: Vec<str>
+}
+
+priv fn command(bin: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(bin)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    cmd
+}
+
+priv fn dispatch(call: mcp.Tool.Call, f: Fixture) -> mcp.Tool.Result needs { std.sys.Process } {
+    if call.name != "browser" { return mcp.Tool.Result.error("fixture only") }
+    let req = match try call.decode<Browser>() {
+        .Ok(v) => v,
+        .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+    }
+    if req.backend != "chrome" || (req.args != f.snapshot && req.args != f.click) {
+        return mcp.Tool.Result.error("unknown fixture command")
+    }
+    let cmd = command("${f.bin}/chrome-ctl", req.args)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        mcp.Tool.Result.text(out.stdout)
+    } catch {
+        std.sys.Nonzero { output } => mcp.Tool.Result.error(output.stderr),
+        std.sys.IoError { .. } => mcp.Tool.Result.error("process failed"),
+    }
+}
+
+priv fn serve(f: Fixture) needs { std.sys.Process, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for spec in f.tools {
+        let schema = mcp.Schema.parse(spec.schema)?
+        tools.push(mcp.Tool.new(spec.name.clone(), spec.description.clone(), move schema))
+    }
+    let catalog = mcp.Catalog.new(tools: move tools)?
+    let session = mcp.Session.new(mcp.Session.Config.new("mac-use-lab", "0.1.0"), move catalog)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                let out = dispatch(call, f)
+                let _ = session.reply_tool(call.id, move out)
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            if args.len() != 2 || !(args[0] == "mcp" || args[0] == "workflow" || args[0] == "cdp") {
+                std.sys.Stdio.write_out("Usage: lab <mcp|cdp|workflow> <fixture.json> (via bench.py)\n")?
+                return if args.len() == 1 && args[0] == "--help" { 0 } else { 2 }
+            }
+            let f = std.json.decode<Fixture>(std.sys.Fs.read_text(args[1])?)?
+            if args[0] == "mcp" { serve(f)? }
+            else if args[0] == "workflow" { workflow(f)? }
+            else { return direct(f) }
+            0
+        } catch {
+            mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+            mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+            _ => { std.sys.Stdio.eprintln("fixture failed"); 1 }
+        }
+    }
+}

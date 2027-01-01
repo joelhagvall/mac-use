@@ -1377,7 +1377,12 @@ class TestBuildAndSetup(unittest.TestCase):
             'MAC_USE_MCP_BIN="$PWD/build/mac-use-mcp-blood" python3 tests/test_all.py --ci',
         ):
             self.assertIn(cmd, commands)
-        self.assertTrue(any("blood test --frozen" in line for line in commands))
+        cold_cache = 'echo "BLOOD_PKG_CACHE=$RUNNER_TEMP/blood-packages" >> "$GITHUB_ENV"'
+        models = "(cd benchmarks/blood && blood pkg fetch && git diff --exit-code -- package.lock && blood test --frozen)"
+        offline = 'echo "BLOOD_OFFLINE=1" >> "$GITHUB_ENV"'
+        self.assertLess(commands.index(cold_cache), commands.index("WITH_BLOOD=1 ./build.sh"))
+        self.assertLess(commands.index(models), commands.index(offline))
+        self.assertLess(commands.index(offline), commands.index("python3 -W error::ResourceWarning -m unittest tests/test_setup_build.py"))
         stress = next(run for run in runs if "group_safety.py" in run)
         self.assertIn("python3 -W error::ResourceWarning benchmarks/blood/test_performance.py", commands)
         self.assertIn("python3 -W error::ResourceWarning benchmarks/blood/performance.py --n 64", commands)

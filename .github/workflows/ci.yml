@@ -32,6 +32,7 @@ jobs:
           echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  compiler.tar.gz" | shasum -a 256 -c -
           tar -xzf compiler.tar.gz
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          echo "BLOOD_PKG_CACHE=$RUNNER_TEMP/blood-packages" >> "$GITHUB_ENV"
 
       - name: Build native binaries and Blood MCP
         run: WITH_BLOOD=1 ./build.sh
@@ -39,7 +40,8 @@ jobs:
       - name: Blood MCP protocol, concurrency and recovery
         run: |
           python3 -W error::ResourceWarning prototypes/blood-mcp/test_server.py
-          (cd benchmarks/blood && blood pkg fetch --frozen && blood test --frozen)
+          (cd benchmarks/blood && blood pkg fetch && git diff --exit-code -- package.lock && blood test --frozen)
+          echo "BLOOD_OFFLINE=1" >> "$GITHUB_ENV"
 
       - name: Headless checkpoint recovery and Blood worker stress
         timeout-minutes: 3

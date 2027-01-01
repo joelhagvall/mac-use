@@ -23,7 +23,7 @@ The [server tests](prototypes/blood-mcp/AGENTS.md) cover the protocol, cancellat
 ```bash
 WITH_BLOOD=1 ./build.sh
 python3 -W error::ResourceWarning prototypes/blood-mcp/test_server.py
-(cd benchmarks/blood && blood pkg fetch --frozen && blood test --frozen)
+(cd benchmarks/blood && blood pkg fetch && blood test --frozen)
 CI=1 python3 -W error::ResourceWarning benchmarks/blood/replay.py chrome
 python3 benchmarks/blood/test_performance.py
 CI=1 python3 benchmarks/blood/performance.py --n 64

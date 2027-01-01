@@ -26,8 +26,11 @@ def build(compiler, output, version):
         shutil.copyfile(source / name, package / name)
     (package / "version.blood").write_text(
         'namespace bridge\n\npriv const VERSION: str = "' + version + '"\n')
-    for args in (["pkg", "fetch"], ["lint"]):
-        subprocess.run([compiler, *args, "--frozen"], check=True, cwd=package)
+    # Blood's --frozen requires cached packages even for the fetch command.
+    subprocess.run([compiler, "pkg", "fetch"], check=True, cwd=package)
+    if (package / "package.lock").read_bytes() != (source / "package.lock").read_bytes():
+        raise RuntimeError("Blood fetch changed the staged package.lock. Check the pinned dependencies.")
+    subprocess.run([compiler, "lint", "--frozen"], check=True, cwd=package)
     with tempfile.TemporaryDirectory(dir=output, prefix=".blood-") as stage:
         binary = Path(stage) / "mac-use-mcp-blood"
         subprocess.run([compiler, "build", "bridge.main", "--release", "--frozen", "-o", binary],

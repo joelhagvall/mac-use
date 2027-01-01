@@ -5,7 +5,7 @@ From the repository root, put [Blood 0.0.28](../../SETUP.md#blood-mcp) on PATH. 
 ## Check concurrent calls and recovery
 
 ```bash
-(cd benchmarks/blood && blood pkg fetch --frozen && blood test --frozen --show-output)
+(cd benchmarks/blood && blood pkg fetch && blood test --frozen --show-output)
 CI=1 python3 benchmarks/blood/replay.py chrome
 CI=1 python3 benchmarks/blood/group_safety.py --ci --jobs auto --rounds 32
 ```

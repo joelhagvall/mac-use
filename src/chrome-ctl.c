@@ -2601,9 +2601,9 @@ static J *readTabEx(Conn *c, long long max, bool links, bool forms, bool buttons
             "const raw=document.body?(document.body.innerText||''):'';"
             "const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
             "const title=fix(document.title||''),sliced=cut(text,max),trunc=text.length>max;"
-            "const out={ok:true,url:location.href,title,readyState:document.readyState,textLength:text.length,text:sliced,truncated:trunc};"
-            "const hs=document.querySelectorAll('h1');for(let i=0;i<hs.length&&i<16;i++){const h=hs[i];const st=getComputedStyle(h);if(st.display==='none'||st.visibility==='hidden')continue;const r=h.getBoundingClientRect();if(!(r.width>0&&r.height>0))continue;const ht=fix((h.innerText||h.textContent||'').replace(/\\s+/g,' ').trim());if(ht){if(ht!==title)out.h1=cut(ht,200);break;}}"
-            "if(cmp){const hdr='# '+title+' | '+location.href+(trunc?' [trunc]':'');out.compact=sliced?(hdr+'\\n'+sliced):hdr;}"
+            "let h1='',vh1=[];const hs=document.querySelectorAll('h1');for(let i=0;i<hs.length&&i<16;i++){const h=hs[i];const st=getComputedStyle(h);if(st.display==='none'||st.visibility==='hidden')continue;const r=h.getBoundingClientRect();if(!(r.width>0&&r.height>0))continue;const ht=fix((h.innerText||h.textContent||'').replace(/\\s+/g,' ').trim());if(!ht)continue;vh1.push(ht);const idl=(h.id||'').toLowerCase(),ipl=(h.getAttribute('itemprop')||'').toLowerCase();if(!h1&&(idl==='title'||ipl==='headline'||ipl==='name'))h1=ht;}if(!h1&&vh1.length)h1=vh1[vh1.length===1?0:vh1.length-1];if(h1===title)h1='';if(h1)h1=cut(h1,200);"
+            "const out=h1?{ok:true,url:location.href,title,h1,readyState:document.readyState,textLength:text.length,text:sliced,truncated:trunc}:{ok:true,url:location.href,title,readyState:document.readyState,textLength:text.length,text:sliced,truncated:trunc};"
+            "if(cmp){const hdr='# '+title+' | '+location.href+(trunc?' [trunc]':'');const body=h1?(sliced?('h1: '+h1+'\\n'+sliced):('h1: '+h1)):sliced;out.compact=body?(hdr+'\\n'+body):hdr;}"
             "return out;"
             "})()");
         raw = evalJs(c, js.p, js.n);
@@ -5249,7 +5249,7 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
                 break;
             }
             Buf js = {0};
-            bufStr(&js, "window.__sctl.runDomBatch(");
+            bufStr(&js, "window.__sctl.runDomBatchAsync(");
             jDump(&js, chunk, -1);
             bufFmt(&js, ", %s)", boolText(allowSubmit));
             bool chunkMut = chromeBatchHasMutating(chunk);
@@ -7656,7 +7656,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
             }
             free(snapJs.p);
         } else {
-            bufStr(&js, "window.__sctl.runDomBatch(");
+            bufStr(&js, "window.__sctl.runDomBatchAsync(");
             jDump(&js, parsedBatch, -1);
             bufFmt(&js, ", %s)", boolText(flag(&a, "--allow-submit")));
             if (wantSnap || waitUntilStr) {

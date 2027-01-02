@@ -1921,6 +1921,14 @@
   };
 
   const firePointerClick = (el, allowSubmit, isDouble) => {
+    if ((el.tagName || '').toUpperCase() === 'LI' && el.children && el.children.length === 1) {
+      const child = el.firstElementChild;
+      const cTag = (child && child.tagName || '').toUpperCase();
+      if ((cTag === 'A' || cTag === 'BUTTON') && isVisible(child) && !isDisabledControl(child) &&
+          !isInert(child, createModalContext()) && !checkSubmitGuard(child, allowSubmit === true)) {
+        el = child;
+      }
+    }
     const doc = el.ownerDocument || document;
     const win = doc.defaultView || window;
     // G2: Snapshot sensitivity before any pointer/mouse event can detach el from a sensitive ancestor.
@@ -2235,6 +2243,14 @@
     }
     el.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
+    if (tag === 'INPUT' && String(el.type || '').toLowerCase() === 'range') {
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+      const upOpts = { bubbles: true, cancelable: true, composed: true, view: win, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, buttons: 0 };
+      if (typeof win.PointerEvent === 'function') {
+        el.dispatchEvent(new win.PointerEvent('pointerup', upOpts));
+      }
+      el.dispatchEvent(new win.MouseEvent('mouseup', upOpts));
+    }
     el.dispatchEvent(new win.Event('blur', { bubbles: true, composed: true }));
     const sens = wasSens || isSensitiveInput(el) || hasSensitiveAncestor(el);
     return { mode: 'input', value: sens ? '[REDACTED]' : safeSlice(el.value || '', 80), redacted: sens || undefined, length: (el.value || '').length };
@@ -2758,6 +2774,7 @@
     else if (e.bold === 'mixed') s += ' bold=mixed';
     if (e.options && e.options.length > 0) s += ' opts=[' + e.options.join('|') + ']';
     if (e.required) s += ' req';
+    if (e.haspopup) s += ' haspopup';
     if (e.disabled) s += ' dis';
     if (e.guarded) s += ' guarded';
     if (e.inShadow) s += ' shadow';
@@ -3091,6 +3108,8 @@
       }
       if (el.disabled || ((isFormTag || tag === 'button') && isNativelyDisabledControl(el)) || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) entry.disabled = true;
       if ((isFormTag && el.required) || (el.getAttribute && el.getAttribute('aria-required') === 'true')) entry.required = true;
+      const ahp = el.getAttribute && el.getAttribute('aria-haspopup');
+      if (ahp && ahp !== 'false') entry.haspopup = true;
       guardCtx.hasLabelFor = docHasLabelFor || inDeep;
       guardCtx.preText = isFormTag ? undefined : rawText;
       guardCtx.noShadow = !hasShadowOrFrame && !inDeep;
@@ -3597,10 +3616,6 @@
       ok: true,
       url: location.href,
       title: sanitizeSurrogates(document.title),
-      readyState: document.readyState,
-      textLength: 0,
-      text: '',
-      truncated: false,
     };
     try {
       const h1Root = scopeEl || document;
@@ -3610,16 +3625,25 @@
         const qh1 = h1Root.querySelectorAll('h1');
         for (let qi = 0; qi < qh1.length && h1Cands.length < 16; qi++) h1Cands.push(qh1[qi]);
       }
+      const visH1 = [];
+      let bestH1 = '';
       for (let hi = 0; hi < h1Cands.length; hi++) {
         const h1El = h1Cands[hi];
         if (!isVisible(h1El) || isSensitiveBodyNode(h1El) || hasSensitiveAncestor(h1El)) continue;
         const h1Txt = safeSlice(collapseWs(h1El.innerText || h1El.textContent || ''), 200);
-        if (h1Txt) {
-          if (h1Txt !== out.title) out.h1 = h1Txt;
-          break;
-        }
+        if (!h1Txt) continue;
+        visH1.push(h1Txt);
+        const idLow = String(h1El.id || '').toLowerCase();
+        const ipLow = String((h1El.getAttribute && h1El.getAttribute('itemprop')) || '').toLowerCase();
+        if (!bestH1 && (idLow === 'title' || ipLow === 'headline' || ipLow === 'name')) bestH1 = h1Txt;
       }
+      if (!bestH1 && visH1.length > 0) bestH1 = visH1[visH1.length === 1 ? 0 : visH1.length - 1];
+      if (bestH1 && bestH1 !== out.title) out.h1 = bestH1;
     } catch (e) {}
+    out.readyState = document.readyState;
+    out.textLength = 0;
+    out.text = '';
+    out.truncated = false;
     if (scopeSel) {
       out.selector = scopeSel;
       if (scopeEls && scopeEls.length > 1) out.matchCount = scopeEls.length;
@@ -3772,6 +3796,9 @@
         + (findStr ? (' [find=' + compactQuote(findStr) + ' matches=' + (out.findMatches || 0) + ']') : '')
         + (out.truncated ? ' [trunc]' : '');
       let body = out.text;
+      if (!findStr && out.h1) {
+        body = body ? ('h1: ' + out.h1 + '\n' + body) : ('h1: ' + out.h1);
+      }
       if (!findStr && pageMeta && body.indexOf(pageMeta) === -1) {
         body = body ? ('meta: ' + pageMeta + '\n' + body) : ('meta: ' + pageMeta);
       }
@@ -5061,6 +5088,34 @@
     return safeStringify({ ok: true, coalesced: steps.length, url: location.href, receipt });
   };
 
+  const runDomBatchAsync = (steps, allowSubmit) => {
+    const verr = validateDomBatchSteps(steps);
+    if (verr) return safeStringify(verr);
+    let mutCount = 0;
+    for (let i = 0; i < steps.length; i++) {
+      const op = steps[i] && steps[i].op;
+      if (op !== 'read' && op !== 'snapshot') mutCount++;
+    }
+    if (mutCount < 2) return runDomBatch(steps, allowSubmit);
+    return (async () => {
+      const receipt = [];
+      let prevMut = false;
+      for (let i = 0; i < steps.length; i++) {
+        const s = steps[i];
+        const op = s && s.op;
+        const isMut = op !== 'read' && op !== 'snapshot';
+        if (prevMut && isMut) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
+        const stepIdx = s._stepIdx !== undefined ? s._stepIdx : i;
+        const failObj = execOneDomBatchStep(s, stepIdx, i + 1 >= steps.length, allowSubmit, receipt);
+        if (failObj) return safeStringify(failObj);
+        prevMut = isMut;
+      }
+      return safeStringify({ ok: true, coalesced: steps.length, url: location.href, receipt });
+    })();
+  };
+
   const resolveTargetForOs = (query, isCss, literalText, strict, modalCtx) => {
     if (!query) return { ok: false, error: 'NOT_FOUND', query };
     if (isRefSpec(query)) {
@@ -5276,7 +5331,7 @@
     }
     let dropX = toRect.vx;
     let dropY = toRect.vy;
-    const sameList = (r1.el.parentElement && r1.el.parentElement === r2.el.parentElement) ||
+    const sameList = ((r1.el.tagName || '').toUpperCase() === 'LI' && (r2.el.tagName || '').toUpperCase() === 'LI' && r1.el.parentElement === r2.el.parentElement) ||
       ((r1.el.classList && r1.el.classList.contains('ui-sortable-handle')) &&
        (r2.el.classList && r2.el.classList.contains('ui-sortable-handle')));
     if (sameList) {
@@ -6117,6 +6172,6 @@
     return safeStringify({ ok: failed.length === 0, failedChecks: failed, url: location.href });
   };
 
-  window.__sctl = { v: 7, build: WANTED_BUILD, safeStringify, computeTextLineDiff, snapshot, read, click, setChecked, fill, select, pickOption, press, preparePressForCdp, scroll, upload, runDomBatch, checkWaitState, checkDoneWhen, locateForOs, locatePairForOs, net, scrollInfo, obstacles, dismiss, dismissStatus, guardAtPoint };
+  window.__sctl = { v: 7, build: WANTED_BUILD, safeStringify, computeTextLineDiff, snapshot, read, click, setChecked, fill, select, pickOption, press, preparePressForCdp, scroll, upload, runDomBatch, runDomBatchAsync, checkWaitState, checkDoneWhen, locateForOs, locatePairForOs, net, scrollInfo, obstacles, dismiss, dismissStatus, guardAtPoint };
   return 'ok';
 })();

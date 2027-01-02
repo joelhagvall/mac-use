@@ -10710,12 +10710,17 @@ def test_v0127_interaction_precision_and_timing():
       .ui-sortable-handle { height: 24px; margin: 2px 0; background: #eee; }
     </style></head><body>
       <h1 style="display:none">Hidden Title</h1>
-      <h1>Main Heading</h1>
+      <h1 id="rfcnum">Doc 9110</h1>
+      <h1 id="title">Main Heading</h1>
       <input id="ft" type="text" onfocus="document.getElementById('fstat').textContent='FOCUSED'">
       <div id="fstat">IDLE</div>
-      <div id="menu" role="menuitem" onmouseenter="setTimeout(()=>{document.getElementById('sub').style.display='block';}, 120)">ParentMenu</div>
+      <div id="menu" role="menuitem" aria-haspopup="true" onmouseenter="setTimeout(()=>{document.getElementById('sub').style.display='block';}, 120)">ParentMenu</div>
       <div id="sub"><button id="subbtn" onclick="document.getElementById('mstat').textContent='SUB_OK'">SubItem</button></div>
       <div id="mstat">NONE</div>
+      <ul role="tablist"><li id="tabli" role="tab"><a href="#t1" role="presentation" onclick="event.preventDefault();document.getElementById('tstat').textContent='TAB_OK'">Tab 1</a></li></ul>
+      <div id="tstat">WAIT</div>
+      <input id="rng" type="range" min="0" max="100" value="10" onmouseup="document.getElementById('rstat').textContent='RNG_'+this.value">
+      <div id="rstat">INIT</div>
       <span id="sl" tabindex="0" class="ui-slider-handle" onkeydown="if(event.key==='ArrowDown'){window._sv=(window._sv||10)-1;document.getElementById('sval').textContent=window._sv;}"></span>
       <div id="sval">10</div>
       <a class="ui-spinner-button ui-spinner-up" role="button" onclick="window._sp=(window._sp||0)+1;document.getElementById('spval').textContent=window._sp"><span class="ui-icon ui-icon-triangle-1-n"></span></a>
@@ -10728,6 +10733,9 @@ def test_v0127_interaction_precision_and_timing():
       <ul id="list"><li class="ui-sortable-handle" id="i1">Alpha</li><li class="ui-sortable-handle" id="i2">Beta</li></ul>
       <div id="dstat">0</div>
       <div id="hscroll"><span class="box">B1</span><span class="box">B2</span><span class="box">B3</span><span class="box">B4</span></div>
+      <button id="b1" onclick="setTimeout(()=>{window._bSel=1;},0)">Peg1</button>
+      <button id="b2" onclick="if(window._bSel===1)document.getElementById('bstat').textContent='BATCH_ASYNC_OK'">Peg2</button>
+      <div id="bstat">WAIT</div>
       <div id="kstat">NO_CHORD</div>
       <script>
         let held = new Set();
@@ -10788,13 +10796,22 @@ def test_v0127_interaction_precision_and_timing():
 
             assert cc("open", f"http://127.0.0.1:{srv_port}/", "--wait").returncode == 0
 
-            # 1. Zero-inject read extracts visible h1 (skipping hidden h1) when different from title
-            r0 = json.loads(cc("read", "active", "--max", "2000").stdout)
-            assert r0.get("h1") == "Main Heading", r0
+            # 1. Zero-inject read extracts visible h1 (skipping hidden h1) before text and in --compact
+            r0_raw = cc("read", "active", "--max", "2000").stdout
+            r0 = json.loads(r0_raw)
+            assert r0.get("h1") == "Main Heading" and r0_raw.index('"h1"') < r0_raw.index('"text"'), r0_raw[:300]
+            rc0 = cc("read", "active", "--max", "2000", "--compact").stdout
+            assert "h1: Main Heading" in rc0, rc0
 
-            # 2. Snapshot exposes slider, sortable draggables, and directional icon-only spinner labels
+            # 2. Snapshot exposes slider, sortable draggables, haspopup, and directional icon-only spinner labels
             snap = cc("snapshot", "active", "--interactive", "--compact").stdout
-            assert "slider#sl" in snap and '"up"' in snap and '"down"' in snap and 'draggable#i1 "Alpha"' in snap, snap
+            assert "slider#sl" in snap and '"up"' in snap and '"down"' in snap and 'draggable#i1 "Alpha"' in snap and "haspopup" in snap, snap
+
+            # 2b. Clicking <li role="tab"> delegates to inner <a> click handler; fill on range fires mouseup
+            assert cc("click", "active", "#tabli").returncode == 0
+            assert cc("eval", "active", "document.getElementById('tstat').textContent").stdout.strip() == "TAB_OK"
+            assert cc("fill", "active", '{"#rng":"75"}').returncode == 0
+            assert cc("eval", "active", "document.getElementById('rstat').textContent").stdout.strip() == "RNG_75"
 
             # 3. Unfocused tab click fires focus event
             assert cc("click", "active", "#ft").returncode == 0
@@ -10832,6 +10849,11 @@ def test_v0127_interaction_precision_and_timing():
             p_dr = cc("drag", "active", "#i1", "#i2", "--css")
             assert p_dr.returncode == 0 and json.loads(p_dr.stdout).get("action") == "drag", (p_dr.returncode, p_dr.stdout, p_dr.stderr)
             assert cc("eval", "active", "document.getElementById('dstat').textContent").stdout.strip() == "DRAG_OK"
+
+            # 8b. runDomBatchAsync yields macrotask between consecutive mutations (React 18/19 state flush)
+            p_ba = cc("batch", "active", json.dumps([{"op": "click", "selector": "#b1"}, {"op": "click", "selector": "#b2"}]))
+            assert p_ba.returncode == 0 and json.loads(p_ba.stdout).get("ok") is True, (p_ba.returncode, p_ba.stdout, p_ba.stderr)
+            assert cc("eval", "active", "document.getElementById('bstat').textContent").stdout.strip() == "BATCH_ASYNC_OK"
 
             # 9. scroll auto-detects overflow-x container and supports right/end
             p_sc = cc("scroll", "active", "right", "350")

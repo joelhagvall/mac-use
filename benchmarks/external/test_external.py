@@ -27,6 +27,8 @@ class Policy(unittest.TestCase):
             self.assertFalse(gate.allowed(request(op, "active"), True))
         self.assertTrue(gate.allowed(request("snapshot", "active", "--compact"), True))
         self.assertTrue(gate.allowed(request("screenshot", "active", "view.png"), True))
+        self.assertTrue(gate.allowed(request("screenshot", "active", "view.png", "--selector", "#area"), False))
+        self.assertFalse(gate.allowed(request("screenshot", "active", "../escape.png", "--selector", "#area"), False))
         self.assertFalse(gate.allowed(request("screenshot", "active", "view.png", "../extra"), False))
         self.assertTrue(gate.allowed(request("click", "active", "@e3", "--allow-submit"), False))
         self.assertFalse(gate.allowed(request("click", "active", "#button", "--allow-submit"), False))
@@ -56,6 +58,13 @@ class Policy(unittest.TestCase):
         self.assertFalse(gate.allowed(request("wait", "active", "window.secret"), False))
         self.assertFalse(gate.allowed(request("wait", "active", "--ms", "99999"), False))
         self.assertFalse(gate.allowed(request("hover", "active", "@e1"), True))
+        # Safe declarative batch allowed locally, blocked on live, dangerous ops blocked
+        self.assertTrue(gate.allowed(request("batch", "active", '[{"op":"click","ref":"@e1"},{"op":"click","ref":"@e2"}]', "--snapshot", "--compact"), False))
+        self.assertFalse(gate.allowed(request("batch", "active", '[{"op":"click","ref":"@e1"}]'), True))
+        self.assertFalse(gate.allowed(request("batch", "active", '[{"op":"eval","js":"1"}]'), False))
+        self.assertFalse(gate.allowed(request("batch", "active", '[{"op":"navigate","url":"http://x"}]'), False))
+        self.assertFalse(gate.allowed(request("batch", "active", '[{"op":"click","query":"Submit","allowSubmit":true}]'), False))
+        self.assertTrue(gate.allowed(request("batch", "active", '[{"op":"click","ref":"@e1","allowSubmit":true}]', "--allow-submit"), False))
         # Playwright policy parity
         self.assertTrue(gate.allowed({"name": "browser_snapshot", "arguments": {}}, True, arm="playwright"))
         self.assertFalse(gate.allowed({"name": "browser_click", "arguments": {}}, True, arm="playwright"))

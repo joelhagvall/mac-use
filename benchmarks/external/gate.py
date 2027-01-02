@@ -8,7 +8,9 @@ from pathlib import Path
 
 READ = {"read", "snapshot", "screenshot"}
 ACT = {"click", "fill", "press", "select", "check", "uncheck", "click-xy", "drag-xy",
-       "drag", "hover", "scroll", "reload", "wait"}
+       "drag", "hover", "scroll", "reload", "wait", "batch"}
+BATCH_OPS = {"click", "dblclick", "check", "uncheck", "fill", "select", "press",
+             "scroll", "sleep", "click-xy", "drag-xy", "snapshot", "read"}
 FLAGS = {"--main", "--interactive", "--compact", "--diff", "--max", "--rows", "--limit",
          "--find", "--context", "--meta", "--query", "--selector", "--full-page"}
 LOCAL = {"--snapshot", "--heal", "--double", "--css", "--press", "--click", "--set",
@@ -50,10 +52,32 @@ def allowed(params, live, arm="blood", task_url=""):
             or len(a) < 2 or a[1] != "active" or a[0] not in (READ if live else READ | ACT)):
         return False
     if a[0] == "screenshot":
-        return a[2:] in (["view.png"], ["view.png", "--full-page"])
+        rest = a[2:]
+        if rest in (["view.png"], ["view.png", "--full-page"]):
+            return True
+        return len(rest) == 3 and rest[0] == "view.png" and rest[1] == "--selector" and bool(rest[2]) and not rest[2].startswith("-")
     if a[0] == "wait":
         # Only allow bounded sleep (`wait active --ms N`), never arbitrary JS evaluation.
         return len(a) == 4 and a[2] == "--ms" and a[3].isdigit() and 1 <= int(a[3]) <= 30000
+    if a[0] == "batch":
+        if len(a) < 3 or a[2] == "-":
+            return False
+        try:
+            steps = json.loads(a[2])
+        except ValueError:
+            return False
+        if not isinstance(steps, list) or not (1 <= len(steps) <= 100):
+            return False
+        for step in steps:
+            if not isinstance(step, dict) or step.get("op") not in BATCH_OPS:
+                return False
+            if step.get("allowSubmit") and (step.get("op") != "click" or not str(step.get("ref") or step.get("query") or "").startswith("@e")):
+                return False
+            if step.get("op") == "sleep":
+                ms = step.get("ms")
+                if not isinstance(ms, (int, float)) or not (0 <= ms <= 15000):
+                    return False
+        return all(not v.startswith("--") or v in (FLAGS | LOCAL) for v in a[3:])
     if any(v.startswith("--") and v not in (FLAGS if live else FLAGS | LOCAL) for v in a[2:]):
         return False
     if "--allow-submit" in a and (a[0] != "click" or len(a) < 3 or not a[2].startswith("@e")):

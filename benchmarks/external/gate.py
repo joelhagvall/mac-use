@@ -10,7 +10,7 @@ READ = {"read", "snapshot", "screenshot"}
 ACT = {"click", "fill", "press", "select", "check", "uncheck", "click-xy", "drag-xy",
        "drag", "hover", "scroll", "reload", "wait", "batch"}
 BATCH_OPS = {"click", "dblclick", "check", "uncheck", "fill", "select", "press",
-             "scroll", "sleep", "click-xy", "drag-xy", "snapshot", "read"}
+             "scroll", "sleep", "click-xy", "drag-xy", "drag", "hover", "snapshot", "read"}
 FLAGS = {"--main", "--interactive", "--compact", "--diff", "--max", "--rows", "--limit",
          "--find", "--context", "--meta", "--query", "--selector", "--full-page"}
 LOCAL = {"--snapshot", "--heal", "--double", "--css", "--press", "--click", "--set",
@@ -53,9 +53,24 @@ def allowed(params, live, arm="blood", task_url=""):
         return False
     if a[0] == "screenshot":
         rest = a[2:]
-        if rest in (["view.png"], ["view.png", "--full-page"]):
-            return True
-        return len(rest) == 3 and rest[0] == "view.png" and rest[1] == "--selector" and bool(rest[2]) and not rest[2].startswith("-")
+        name = None
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--full-page":
+                i += 1
+            elif tok == "--selector":
+                if i + 1 >= len(rest) or not rest[i + 1] or rest[i + 1].startswith("-"):
+                    return False
+                i += 2
+            elif tok.startswith("-") or name is not None:
+                return False
+            else:
+                name = tok
+                i += 1
+        if not name or not name.endswith(".png") or Path(name).name != name or name.startswith(".") or "/" in name or "\\" in name:
+            return False
+        return True
     if a[0] == "wait":
         # Only allow bounded sleep (`wait active --ms N`), never arbitrary JS evaluation.
         return len(a) == 4 and a[2] == "--ms" and a[3].isdigit() and 1 <= int(a[3]) <= 30000
@@ -66,13 +81,15 @@ def allowed(params, live, arm="blood", task_url=""):
             steps = json.loads(a[2])
         except ValueError:
             return False
-        if not isinstance(steps, list) or not (1 <= len(steps) <= 100):
+        if not isinstance(steps, list) or not (1 <= len(steps) <= 256):
             return False
         for step in steps:
             if not isinstance(step, dict) or step.get("op") not in BATCH_OPS:
                 return False
-            if step.get("allowSubmit") and (step.get("op") != "click" or not str(step.get("ref") or step.get("query") or "").startswith("@e")):
-                return False
+            if step.get("allowSubmit"):
+                ok_sub = (step.get("op") == "click" and str(step.get("ref") or step.get("query") or "").startswith("@e"))
+                if not ok_sub:
+                    return False
             if step.get("op") == "sleep":
                 ms = step.get("ms")
                 if not isinstance(ms, (int, float)) or not (0 <= ms <= 15000):

@@ -32,7 +32,7 @@ For the C server, set `command` to `mac-use-mcp` and `args` to `[]`. Reconnect a
 
 With multiple workers, Blood can reuse the same Chrome process for reads and for `click`, `fill`, `press`, `select`, `check`, `uncheck`, `hover` and `scroll`. Each write still requires a pinned tab and its lock. Commands with stdin use a separate process. Set `MAC_USE_CHROME_PIPE=0` to disable reuse.
 
-Chrome also supports `hover` (with adaptive settle for delayed submenus), `drag <from> <to>`, `click`/`click-xy` `--hold-ms MS`, `click`/`press` `--count N`, hardware CDP key chords such as `press active Control+Shift+Y`, horizontal container scrolling (`scroll active left|right|start|end [px]`), `reload --wait` and `wait active --ms MS`.
+Chrome also supports `hover` (with adaptive settle for delayed submenus), `drag <from> <to>`, `click`/`click-xy` `--hold-ms MS`, `click`/`press` `--count N`, hardware CDP key chords such as `press active Control+Shift+Y`, horizontal container scrolling (`scroll active left|right|start|end [px]`), `reload --wait`, `wait active --ms MS`, `screenshot --selector CSS` (visible-first matching and 3x zoom on tiny `<img>` elements), and `batch` steps with `drag`, `hover` and `count`.
 
 After a snapshot, use `--snapshot --compact --diff` to see changes. The diff header keeps the generation and truncation flags. It repeats the title and URL when either changes. Omit `--compact` for the JSON fields.
 

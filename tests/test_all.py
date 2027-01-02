@@ -10616,9 +10616,11 @@ def test_v0116_ergonomics_and_calendar_fast_path():
       <div id="out">Init</div>
     </body></html>"""
 
+    small_html = """<!doctype html><html><head><title>pkg · PyPI</title></head><body style="margin:0"><div id="wrap" style="width:160px;height:200px;background:#eef"><h1>pkg 2.0</h1><h1>Readme</h1></div></body></html>"""
+
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = html.encode("utf-8")
+            body = (small_html if self.path == "/small" else html).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -10708,6 +10710,7 @@ def test_v0127_interaction_precision_and_timing():
       #sub { display: none; }
       .ui-slider-handle, .ui-spinner-button { display: inline-block; width: 16px; height: 16px; }
       .ui-sortable-handle { height: 24px; margin: 2px 0; background: #eee; }
+      .alink { cursor: pointer; color: blue; text-decoration: underline; }
     </style></head><body>
       <h1 style="display:none">Hidden Title</h1>
       <h1 id="rfcnum">Doc 9110</h1>
@@ -10733,9 +10736,14 @@ def test_v0127_interaction_precision_and_timing():
       <ul id="list"><li class="ui-sortable-handle" id="i1">Alpha</li><li class="ui-sortable-handle" id="i2">Beta</li></ul>
       <div id="dstat">0</div>
       <div id="hscroll"><span class="box">B1</span><span class="box">B2</span><span class="box">B3</span><span class="box">B4</span></div>
+      <div style="display:none"><img class="visimg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="40" height="40"></div>
+      <div><img class="visimg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="48" height="48"></div>
       <button id="b1" onclick="setTimeout(()=>{window._bSel=1;},0)">Peg1</button>
       <button id="b2" onclick="if(window._bSel===1)document.getElementById('bstat').textContent='BATCH_ASYNC_OK'">Peg2</button>
       <div id="bstat">WAIT</div>
+      <span class="alink" onclick="document.getElementById('astat').textContent='ALINK_OK'">CssLink</span>
+      <div id="astat">IDLE</div>
+      <p role="tab" id="ptabwrap"><button id="ptabbtn">InnerBtn</button></p>
       <div id="kstat">NO_CHORD</div>
       <script>
         let held = new Set();
@@ -10762,9 +10770,11 @@ def test_v0127_interaction_precision_and_timing():
       </script>
     </body></html>"""
 
+    small_html = """<!doctype html><html><head><title>pkg · PyPI</title></head><body style="margin:0"><div id="wrap" style="width:160px;height:200px;background:#eef"><h1>pkg 2.0</h1><h1>Readme</h1></div></body></html>"""
+
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = html.encode("utf-8")
+            body = (small_html if self.path == "/small" else html).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -10803,9 +10813,12 @@ def test_v0127_interaction_precision_and_timing():
             rc0 = cc("read", "active", "--max", "2000", "--compact").stdout
             assert "h1: Main Heading" in rc0, rc0
 
-            # 2. Snapshot exposes slider, sortable draggables, haspopup, and directional icon-only spinner labels
+            # 2. Snapshot exposes slider, sortable draggables, haspopup, directional spinner labels, CSS-pointer leaf span, and skips redundant p[role=tab] wrapping a button
             snap = cc("snapshot", "active", "--interactive", "--compact").stdout
             assert "slider#sl" in snap and '"up"' in snap and '"down"' in snap and 'draggable#i1 "Alpha"' in snap and "haspopup" in snap, snap
+            assert '"CssLink"' in snap and "ptabwrap" not in snap and "button#ptabbtn" in snap, snap
+            assert cc("click", "active", "CssLink").returncode == 0
+            assert cc("eval", "active", "document.getElementById('astat').textContent").stdout.strip() == "ALINK_OK"
 
             # 2b. Clicking <li role="tab"> delegates to inner <a> click handler; fill on range fires mouseup
             assert cc("click", "active", "#tabli").returncode == 0
@@ -10850,10 +10863,35 @@ def test_v0127_interaction_precision_and_timing():
             assert p_dr.returncode == 0 and json.loads(p_dr.stdout).get("action") == "drag", (p_dr.returncode, p_dr.stdout, p_dr.stderr)
             assert cc("eval", "active", "document.getElementById('dstat').textContent").stdout.strip() == "DRAG_OK"
 
-            # 8b. runDomBatchAsync yields macrotask between consecutive mutations (React 18/19 state flush)
-            p_ba = cc("batch", "active", json.dumps([{"op": "click", "selector": "#b1"}, {"op": "click", "selector": "#b2"}]))
+            # 8b. runDomBatchAsync yields macrotask between consecutive mutations (React 18/19 state flush) + batch drag/hover + batch count
+            p_ba = cc("batch", "active", json.dumps([
+                {"op": "click", "selector": "#b1"},
+                {"op": "click", "selector": "#b2"},
+                {"op": "click", "selector": ".ui-spinner-up", "css": True, "count": 2},
+                {"op": "press", "key": "ArrowDown", "selector": "#sl", "count": 2},
+                {"op": "drag", "from": "#i1", "to": "#i2", "css": True},
+                {"op": "hover", "selector": "#menu"},
+            ]))
             assert p_ba.returncode == 0 and json.loads(p_ba.stdout).get("ok") is True, (p_ba.returncode, p_ba.stdout, p_ba.stderr)
             assert cc("eval", "active", "document.getElementById('bstat').textContent").stdout.strip() == "BATCH_ASYNC_OK"
+            assert cc("eval", "active", "document.getElementById('spval').textContent").stdout.strip() == "5"
+            assert cc("eval", "active", "document.getElementById('sval').textContent").stdout.strip() == "4"
+            assert cc("batch", "active", json.dumps([{"op": "click", "selector": "#paybtn", "count": 2, "allowSubmit": True}]), "--allow-submit").returncode == 1
+
+            # 8c. screenshot --selector skips display:none match at 1:1 CSS scale; smallContent hint + first-visible h1 on /small
+            shot_path = os.path.join(td, "visimg.png")
+            p_sh = cc("screenshot", "active", shot_path, "--selector", ".visimg")
+            sh_d = json.loads(p_sh.stdout)
+            assert p_sh.returncode == 0 and sh_d.get("ok") is True and sh_d.get("bytes", 0) > 60 and sh_d.get("clip", {}).get("width") == 48, sh_d
+            full_path = os.path.join(td, "full.png")
+            sh_full = json.loads(cc("screenshot", "active", full_path).stdout)
+            assert sh_full.get("ok") is True and "smallContent" not in sh_full, sh_full
+            assert cc("navigate", "active", f"http://127.0.0.1:{srv_port}/small", "--wait").returncode == 0
+            sh_sm = json.loads(cc("screenshot", "active", full_path).stdout)
+            assert sh_sm.get("ok") is True and sh_sm.get("smallContent", {}).get("selector") == "#wrap", sh_sm
+            r_sm = json.loads(cc("read", "active", "--max", "2000").stdout)
+            assert r_sm.get("h1") == "pkg 2.0", r_sm
+            assert cc("navigate", "active", f"http://127.0.0.1:{srv_port}/", "--wait").returncode == 0
 
             # 9. scroll auto-detects overflow-x container and supports right/end
             p_sc = cc("scroll", "active", "right", "350")

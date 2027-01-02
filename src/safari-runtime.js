@@ -2357,9 +2357,12 @@
   );
 
   // Event listeners are not introspectable. Require an explicit pointer on
-  // the control itself, not an inherited cursor on each decorative child.
-  const isPointerControl = (el) => {
-    if (!el.hasAttribute('style') || el.style?.cursor !== 'pointer' || el.isContentEditable) return false;
+  // the control itself (inline style, or bounded CSS rule on leaf elements),
+  // not an inherited cursor on each decorative child.
+  const isPointerControl = (el, cssPointerSet) => {
+    const hasInline = el.hasAttribute('style') && el.style?.cursor === 'pointer';
+    const hasCss = !hasInline && Boolean(cssPointerSet && cssPointerSet.has(el) && el.childElementCount === 0);
+    if ((!hasInline && !hasCss) || el.isContentEditable) return false;
     const style = el.ownerDocument.defaultView.getComputedStyle(el);
     if (style.cursor !== 'pointer' || style.pointerEvents === 'none' || isDelegationRoot(el)) return false;
     if (el.querySelector('button, a[href], input, textarea, select, [role], [contenteditable]')) return false;
@@ -2378,16 +2381,28 @@
     return Boolean(el.getAttribute && el.getAttribute('draggable') === 'true');
   };
 
+  const isRedundantTabWrapper = (el, tag) => {
+    if (tag !== 'P' && tag !== 'DIV') return false;
+    const role = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
+    if (role !== 'tab') return false;
+    if (!el.querySelector || !el.querySelector('button')) return false;
+    const ch = el.childNodes;
+    for (let i = 0; i < ch.length; i++) {
+      if (ch[i].nodeType === 3 && /\S/.test(ch[i].nodeValue || '')) return false;
+    }
+    return true;
+  };
+
   // Keep the common case layout-free on large DOMs.
-  const isInteractiveEl = (el, checkWidgets) => {
+  const isInteractiveEl = (el, checkWidgets, cssPointerSet) => {
     const tag = (el.tagName || '').toUpperCase();
     if (tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'SUMMARY') return true;
     if (tag === 'A' && hasAnchorHref(el)) return true;
     if (tag === 'INPUT') return (el.type || '').toLowerCase() !== 'hidden';
-    if (hasRoleInSet(el, INTERACTIVE_ROLES)) return true;
+    if (hasRoleInSet(el, INTERACTIVE_ROLES)) return !isRedundantTabWrapper(el, tag);
     if (el.hasAttribute && el.hasAttribute('contenteditable')) return isContentEditableEl(el);
     if (checkWidgets !== false && isFocusableWidget(el)) return true;
-    return (tag === 'DIV' || tag === 'SPAN') && isPointerControl(el);
+    return (tag === 'DIV' || tag === 'SPAN') && isPointerControl(el, cssPointerSet);
   };
 
   // H7: Redact sensitive contenteditable/ARIA-textbox values and extract visible text across open Shadow DOM & same-origin iframes.
@@ -2948,6 +2963,32 @@
     const docHasCe = Boolean(document.querySelector && document.querySelector('[contenteditable]'));
     const docHasInert = Boolean(document.querySelector && document.querySelector('[inert]'));
     const docHasWidgets = Boolean(document.querySelector && document.querySelector('[draggable="true"], .ui-slider-handle, .ui-sortable-handle, .ui-draggable-handle'));
+    let cssPointerSet = null;
+    try {
+      const sheets = document.styleSheets;
+      if (sheets && sheets.length > 0 && sheets.length <= 16) {
+        const sels = [];
+        let scanned = 0;
+        for (let si = 0; si < sheets.length && scanned < 100 && sels.length < 16; si++) {
+          let rules;
+          try { rules = sheets[si].cssRules; } catch (e) { continue; }
+          if (!rules) continue;
+          for (let ri = 0; ri < rules.length && scanned < 100 && sels.length < 16; ri++, scanned++) {
+            const rule = rules[ri];
+            if (rule && rule.selectorText && rule.style && rule.style.cursor === 'pointer') {
+              sels.push(rule.selectorText);
+            }
+          }
+        }
+        if (sels.length > 0) {
+          const matched = (scopeEl || document).querySelectorAll(sels.join(','));
+          if (matched && matched.length > 0 && matched.length <= 80) {
+            cssPointerSet = new WeakSet();
+            for (let mi = 0; mi < matched.length; mi++) cssPointerSet.add(matched[mi]);
+          }
+        }
+      }
+    } catch (e) {}
     const docHasSensBodyCand = Boolean(
       window.__sctlEverSensitiveAny || docHasCe ||
       (document.querySelector && document.querySelector('select, [role]'))
@@ -3139,7 +3180,7 @@
           sensCeNodes.push(el);
         }
         if (truncatedRefs) return true; // keep walking for crossOriginFrames, deep modals & sensCeNodes without touching layout!
-        if (!isInteractiveEl(el, docHasWidgets || meta.inShadow || meta.inFrame)) return true;
+        if (!isInteractiveEl(el, docHasWidgets || meta.inShadow || meta.inFrame, cssPointerSet)) return true;
         if ((docHasInert || modalCtx.byDoc.size > 0 || meta.inShadow || meta.inFrame) && isInert(el, modalCtx)) return true;
         pushInteractiveRef(el, meta, root);
         return true;
@@ -3637,7 +3678,7 @@
         const ipLow = String((h1El.getAttribute && h1El.getAttribute('itemprop')) || '').toLowerCase();
         if (!bestH1 && (idLow === 'title' || ipLow === 'headline' || ipLow === 'name')) bestH1 = h1Txt;
       }
-      if (!bestH1 && visH1.length > 0) bestH1 = visH1[visH1.length === 1 ? 0 : visH1.length - 1];
+      if (!bestH1 && visH1.length > 0) bestH1 = visH1[0];
       if (bestH1 && bestH1 !== out.title) out.h1 = bestH1;
     } catch (e) {}
     out.readyState = document.readyState;
@@ -4970,7 +5011,7 @@
         Boolean(allowSubmit === true && s.allowSubmit === true),
         s.fallback || '',
         Boolean(s.fallbackCss),
-        { literalText: Boolean(s.literalText), strict: Boolean(s.strict), heal: Boolean(s.heal), doubleClick: op === 'dblclick' || Boolean(s.double || s.doubleClick), scopeSelector: scopeSel }
+        { literalText: Boolean(s.literalText), strict: Boolean(s.strict), heal: Boolean(s.heal), doubleClick: op === 'dblclick' || Boolean(s.double || s.doubleClick), scopeSelector: scopeSel, count: s.count }
       ));
       receipt.push(Object.assign({ step: stepIdx, op }, r));
       if (!r.ok) return makeBatchFailObj(stepIdx, r, receipt);
@@ -5055,7 +5096,7 @@
       return null;
     }
     if (op === 'press') {
-      const r = JSON.parse(press(s.key, s.ref || s.selector || '', s.modifiers || {}, Boolean(allowSubmit === true && s.allowSubmit === true)));
+      const r = JSON.parse(press(s.key, s.ref || s.selector || '', s.modifiers || {}, Boolean(allowSubmit === true && s.allowSubmit === true), s.count));
       receipt.push(Object.assign({ step: stepIdx, op }, r));
       if (!r.ok) return makeBatchFailObj(stepIdx, r, receipt);
       return null;

@@ -2366,13 +2366,54 @@
     )
   );
 
+  const collectCssPointerSet = (root) => {
+    try {
+      const doc = (root && root.nodeType === 9) ? root : ((root && root.ownerDocument) || document);
+      const sheets = doc && doc.styleSheets;
+      if (!sheets || sheets.length === 0 || sheets.length > 16) return null;
+      const sels = [];
+      let scanned = 0;
+      for (let si = 0; si < sheets.length && scanned < 100 && sels.length < 16; si++) {
+        let rules;
+        try { rules = sheets[si].cssRules; } catch (e) { continue; }
+        if (!rules) continue;
+        for (let ri = 0; ri < rules.length && scanned < 100 && sels.length < 16; ri++, scanned++) {
+          const rule = rules[ri];
+          if (rule && rule.selectorText && rule.style && rule.style.cursor === 'pointer') {
+            sels.push(rule.selectorText);
+          }
+        }
+      }
+      if (sels.length === 0) return null;
+      const scope = (root && root.querySelectorAll) ? root : doc;
+      const matched = scope.querySelectorAll(sels.join(','));
+      if (!matched || matched.length === 0) return null;
+      const leaves = [];
+      for (let mi = 0; mi < matched.length; mi++) {
+        const m = matched[mi];
+        const t = (m.tagName || '').toUpperCase();
+        if ((t === 'DIV' || t === 'SPAN') && m.childElementCount === 0) {
+          leaves.push(m);
+          if (leaves.length > 80) return null;
+        }
+      }
+      if (leaves.length === 0) return null;
+      const set = new WeakSet();
+      for (let li = 0; li < leaves.length; li++) set.add(leaves[li]);
+      return { set, list: leaves };
+    } catch (e) {
+      return null;
+    }
+  };
+
   // Event listeners are not introspectable. Require an explicit pointer on
-  // the control itself (inline style, or bounded CSS rule on leaf elements),
+  // the control itself (inline style, standard cursor-pointer class, or bounded CSS rule on leaf elements),
   // not an inherited cursor on each decorative child.
   const isPointerControl = (el, cssPointerSet) => {
     const hasInline = el.hasAttribute('style') && el.style?.cursor === 'pointer';
-    const hasCss = !hasInline && Boolean(cssPointerSet && cssPointerSet.has(el) && el.childElementCount === 0);
-    if ((!hasInline && !hasCss) || el.isContentEditable) return false;
+    const hasClassPtr = !hasInline && Boolean(el.childElementCount === 0 && el.classList && el.classList.contains('cursor-pointer'));
+    const hasCss = !hasInline && !hasClassPtr && Boolean(cssPointerSet && cssPointerSet.has(el) && el.childElementCount === 0);
+    if ((!hasInline && !hasClassPtr && !hasCss) || el.isContentEditable) return false;
     const style = el.ownerDocument.defaultView.getComputedStyle(el);
     if (style.cursor !== 'pointer' || style.pointerEvents === 'none' || isDelegationRoot(el)) return false;
     if (el.querySelector('button, a[href], input, textarea, select, [role], [contenteditable]')) return false;
@@ -2395,10 +2436,29 @@
     if (tag !== 'P' && tag !== 'DIV') return false;
     const role = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
     if (role !== 'tab') return false;
-    if (!el.querySelector || !el.querySelector('button')) return false;
+    let soleBtn = null;
     const ch = el.childNodes;
     for (let i = 0; i < ch.length; i++) {
-      if (ch[i].nodeType === 3 && /\S/.test(ch[i].nodeValue || '')) return false;
+      const n = ch[i];
+      if (n.nodeType === 3) {
+        if (/\S/.test(n.nodeValue || '')) return false;
+      } else if (n.nodeType === 1) {
+        const ct = (n.tagName || '').toUpperCase();
+        if (ct === 'BR') continue;
+        if (ct === 'BUTTON' && !soleBtn) {
+          soleBtn = n;
+        } else {
+          return false;
+        }
+      }
+    }
+    if (!soleBtn) return false;
+    if (!isVisible(soleBtn) || isDisabledControl(soleBtn)) return false;
+    const wrapHasLabel = Boolean(el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('title')));
+    if (wrapHasLabel) {
+      const wTxt = getElText(el).toLowerCase();
+      const bTxt = getElText(soleBtn).toLowerCase();
+      if (!bTxt || (wTxt && wTxt !== bTxt)) return false;
     }
     return true;
   };
@@ -2973,32 +3033,8 @@
     const docHasCe = Boolean(document.querySelector && document.querySelector('[contenteditable]'));
     const docHasInert = Boolean(document.querySelector && document.querySelector('[inert]'));
     const docHasWidgets = Boolean(document.querySelector && document.querySelector('[draggable="true"], .ui-slider-handle, .ui-sortable-handle, .ui-draggable-handle'));
-    let cssPointerSet = null;
-    try {
-      const sheets = document.styleSheets;
-      if (sheets && sheets.length > 0 && sheets.length <= 16) {
-        const sels = [];
-        let scanned = 0;
-        for (let si = 0; si < sheets.length && scanned < 100 && sels.length < 16; si++) {
-          let rules;
-          try { rules = sheets[si].cssRules; } catch (e) { continue; }
-          if (!rules) continue;
-          for (let ri = 0; ri < rules.length && scanned < 100 && sels.length < 16; ri++, scanned++) {
-            const rule = rules[ri];
-            if (rule && rule.selectorText && rule.style && rule.style.cursor === 'pointer') {
-              sels.push(rule.selectorText);
-            }
-          }
-        }
-        if (sels.length > 0) {
-          const matched = (scopeEl || document).querySelectorAll(sels.join(','));
-          if (matched && matched.length > 0 && matched.length <= 80) {
-            cssPointerSet = new WeakSet();
-            for (let mi = 0; mi < matched.length; mi++) cssPointerSet.add(matched[mi]);
-          }
-        }
-      }
-    } catch (e) {}
+    const cssPtr = collectCssPointerSet(scopeEl || document);
+    const cssPointerSet = cssPtr ? cssPtr.set : null;
     const docHasSensBodyCand = Boolean(
       window.__sctlEverSensitiveAny || docHasCe ||
       (document.querySelector && document.querySelector('select, [role]'))
@@ -3681,7 +3717,7 @@
       for (let hi = 0; hi < h1Cands.length; hi++) {
         const h1El = h1Cands[hi];
         if (!isVisible(h1El) || isSensitiveBodyNode(h1El) || hasSensitiveAncestor(h1El)) continue;
-        const h1Txt = safeSlice(collapseWs(h1El.innerText || h1El.textContent || ''), 200);
+        const h1Txt = safeSlice(collapseWs(extractRedactedBodyText(null, true, h1El)), 200);
         if (!h1Txt) continue;
         visH1.push(h1Txt);
         const idLow = String(h1El.id || '').toLowerCase();
@@ -4008,6 +4044,7 @@
         for (let i = 0; i < nl.length; i++) {
           const e = nl[i];
           if (!inScope(e) || !isVisible(e) || isInert(e, modalCtx)) continue;
+          if (isRedundantTabWrapper(e, (e.tagName || '').toUpperCase())) continue;
           const texts = getClickMatchTexts(e);
           if (texts.length === 0) continue;
           let tier = 0;
@@ -4106,8 +4143,20 @@
       }
       // Do not turn a partial/regex miss into an inferred pointer click.
       if (hits.length === 0 && qLower) {
-        hits = queryAllDeep('div[style], span[style]').filter(e =>
-          inScope(e) && isPointerControl(e) && isVisible(e) && !isInert(e, modalCtx) &&
+        const cssPtr = collectCssPointerSet(document);
+        const cssPtrSet = cssPtr ? cssPtr.set : null;
+        const candList = queryAllDeep('div[style], span[style], div.cursor-pointer, span.cursor-pointer');
+        const seenPtr = new Set(candList);
+        if (cssPtr && cssPtr.list) {
+          for (let ci = 0; ci < cssPtr.list.length; ci++) {
+            if (!seenPtr.has(cssPtr.list[ci])) {
+              seenPtr.add(cssPtr.list[ci]);
+              candList.push(cssPtr.list[ci]);
+            }
+          }
+        }
+        hits = candList.filter(e =>
+          inScope(e) && isPointerControl(e, cssPtrSet) && isVisible(e) && !isInert(e, modalCtx) &&
           getClickMatchTexts(e).some(t => t.toLowerCase() === qLower));
       }
       if (hits.length === 0 && !literalText && typeof q === 'string' &&
@@ -4970,8 +5019,11 @@
     if (resObj && resObj.error) bOut.error = resObj.error;
     if (resObj && resObj.blocked) bOut.blocked = true;
     if (resObj && resObj.reason) bOut.reason = resObj.reason;
-    if (resObj && resObj.indeterminate) bOut.indeterminate = true;
     if (resObj && resObj.clicksDelivered !== undefined) bOut.clicksDelivered = resObj.clicksDelivered;
+    if (resObj && resObj.pressesDelivered !== undefined) bOut.pressesDelivered = resObj.pressesDelivered;
+    if (resObj && (resObj.indeterminate || (resObj.clicksDelivered > 0) || (resObj.pressesDelivered > 0))) {
+      bOut.indeterminate = true;
+    }
     if (resObj && resObj.blocked && resObj.reason === 'SUBMIT_GUARD') {
       bOut.hint = 'Check completed steps before continuing. Only for the exact action and target explicitly requested by the user, pass --allow-submit on CLI AND "allowSubmit": true on this step.';
     }
@@ -5198,6 +5250,7 @@
     for (let i = 0; i < nl.length; i++) {
       const e = nl[i];
       if (!isVisible(e) || isInert(e, mctx)) continue;
+      if (isRedundantTabWrapper(e, (e.tagName || '').toUpperCase())) continue;
       const txt = getElText(e);
       if (!txt) continue;
       if (txt.toLowerCase() === qLower) exact.push(e);

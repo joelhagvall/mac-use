@@ -1415,6 +1415,10 @@ def test_safari_readonly_batch_guards_and_validation():
         json.dumps([{"op": "fill", "checks": ["   "]}]),
         json.dumps([{"op": "fill", "values": {"": "bad"}}]),
         json.dumps([{"op": "press", "key": "Enter", "modifiers": {"meta": "yes"}}]),
+        json.dumps([{"op": "click", "ref": "@e1", "count": 1.5}]),
+        json.dumps([{"op": "click", "ref": "@e1", "count": 201}]),
+        json.dumps([{"op": "scroll", "dir": "down", "count": 2}]),
+        json.dumps([{"op": "click", "ref": "@e1", "count": 2, "allowSubmit": True}]),
     ]
     for bb in bad_batches:
         pb, _ = run([SAFARI_BIN, "batch", "__schema_validation_only_nonexistent__", bb, "--allow-submit"])
@@ -10616,11 +10620,9 @@ def test_v0116_ergonomics_and_calendar_fast_path():
       <div id="out">Init</div>
     </body></html>"""
 
-    small_html = """<!doctype html><html><head><title>pkg · PyPI</title></head><body style="margin:0"><div id="wrap" style="width:160px;height:200px;background:#eef"><h1>pkg 2.0</h1><h1>Readme</h1><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="60" height="100"></div></body></html>"""
-
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = (small_html if self.path == "/small" else html).encode("utf-8")
+            body = html.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -10711,15 +10713,19 @@ def test_v0127_interaction_precision_and_timing():
       .ui-slider-handle, .ui-spinner-button { display: inline-block; width: 16px; height: 16px; }
       .ui-sortable-handle { height: 24px; margin: 2px 0; background: #eee; }
       .alink { cursor: pointer; color: blue; text-decoration: underline; }
+      .cursor-pointer { cursor: pointer; }
     </style></head><body>
       <h1 style="display:none">Hidden Title</h1>
+      <h1 style="opacity:0">Transparent Title</h1>
       <h1 id="rfcnum">Doc 9110</h1>
-      <h1 id="title">Main Heading</h1>
+      <h1 id="title">Main Heading <span role="textbox" aria-label="Password">SECRET_H1_99</span></h1>
       <input id="ft" type="text" onfocus="document.getElementById('fstat').textContent='FOCUSED'">
       <div id="fstat">IDLE</div>
       <div id="menu" role="menuitem" aria-haspopup="true" onmouseenter="setTimeout(()=>{document.getElementById('sub').style.display='block';}, 120)">ParentMenu</div>
       <div id="sub"><button id="subbtn" onclick="document.getElementById('mstat').textContent='SUB_OK'">SubItem</button></div>
-      <div id="mstat">NONE</div>
+      <div id="menu2" role="menuitem" aria-haspopup="true" onmouseenter="setTimeout(()=>{document.getElementById('sub2').style.display='block';}, 120)">MenuTwo</div>
+      <div id="sub2" style="display:none"><button id="subbtn2" onclick="document.getElementById('mstat2').textContent='SUB2_OK'">SubItemTwo</button></div>
+      <div id="mstat">NONE</div><div id="mstat2">NONE</div>
       <ul role="tablist"><li id="tabli" role="tab"><a href="#t1" role="presentation" onclick="event.preventDefault();document.getElementById('tstat').textContent='TAB_OK'">Tab 1</a></li></ul>
       <div id="tstat">WAIT</div>
       <input id="rng" type="range" min="0" max="100" value="10" onmouseup="document.getElementById('rstat').textContent='RNG_'+this.value">
@@ -10737,15 +10743,32 @@ def test_v0127_interaction_precision_and_timing():
       <div id="dstat">0</div>
       <div id="hscroll"><span class="box">B1</span><span class="box">B2</span><span class="box">B3</span><span class="box">B4</span></div>
       <div style="display:none"><img class="visimg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="40" height="40"></div>
+      <div style="opacity:0"><img class="visimg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="32" height="32"></div>
       <div><img class="visimg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="48" height="48"></div>
       <button id="b1" onclick="setTimeout(()=>{window._bSel=1;},0)">Peg1</button>
       <button id="b2" onclick="if(window._bSel===1)document.getElementById('bstat').textContent='BATCH_ASYNC_OK'">Peg2</button>
       <div id="bstat">WAIT</div>
-      <span class="alink" onclick="document.getElementById('astat').textContent='ALINK_OK'">CssLink</span>
+      <button id="asyncbtn" onclick="setTimeout(()=>{document.getElementById('asyncout').textContent='ASYNC_XY_OK';}, 120)">AsyncXY</button>
+      <div id="asyncout">INIT</div>
+      <button id="detachbtn">DetachPress</button>
+      <span class="alink" id="alinkEl">CssLink</span>
       <div id="astat">IDLE</div>
+      <div class="cursor-pointer" id="twEl">Touch Me</div>
+      <div class="cursor-pointer" id="twDelEl">Delete Account</div>
+      <div id="twstat">IDLE</div><div id="twdel">SAFE</div>
       <p role="tab" id="ptabwrap"><button id="ptabbtn">InnerBtn</button></p>
+      <div id="ptabstat">IDLE</div>
+      <input id="op0in" type="checkbox" style="opacity:0;width:24px;height:24px">
+      <div role="tab" id="closabletab"><span>main.c</span><button id="closetabbtn" aria-label="Close">x</button></div>
+      <div role="tab" id="icontab" aria-label="Settings"><button style="width:16px;height:16px"></button></div>
+      <div role="tab" id="hiddentabwrap" style="width:40px;height:20px"><button style="display:none">HiddenBtn</button></div>
       <div id="kstat">NO_CHORD</div>
       <script>
+        document.getElementById('alinkEl').addEventListener('click', () => { document.getElementById('astat').textContent = 'ALINK_OK'; });
+        document.getElementById('twEl').addEventListener('click', () => { document.getElementById('twstat').textContent = 'TW_OK'; });
+        document.getElementById('twDelEl').addEventListener('click', () => { document.getElementById('twdel').textContent = 'DELETED'; });
+        document.getElementById('ptabbtn').addEventListener('click', () => { document.getElementById('ptabstat').textContent = 'PTAB_OK'; });
+        document.getElementById('detachbtn').addEventListener('keydown', () => { document.getElementById('detachbtn').remove(); });
         let held = new Set();
         let pending = null;
         window.addEventListener('keydown', (e) => {
@@ -10770,11 +10793,12 @@ def test_v0127_interaction_precision_and_timing():
       </script>
     </body></html>"""
 
-    small_html = """<!doctype html><html><head><title>pkg · PyPI</title></head><body style="margin:0"><div id="wrap" style="width:160px;height:200px;background:#eef"><h1>pkg 2.0</h1><h1>Readme</h1><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="60" height="100"></div></body></html>"""
+    small_html = """<!doctype html><html><head><title>pkg · PyPI</title></head><body style="margin:0"><div id="wrap" style="width:160px;height:200px;background:#eef"><h1 style="width:50px;height:20px"><span style="display:none">HiddenH1Child</span></h1><h1>pkg 2.0</h1><h1>Readme</h1><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="60" height="100"></div></body></html>"""
+    small_two_img_html = """<!doctype html><html><body style="margin:0"><div id="wrap" style="width:240px;height:200px;background:#eef"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="220" height="90"><img id="tinyRef" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="50" height="50"></div></body></html>"""
 
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = (small_html if self.path == "/small" else html).encode("utf-8")
+            body = (small_html if self.path == "/small" else (small_two_img_html if self.path == "/small2" else html)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -10806,19 +10830,29 @@ def test_v0127_interaction_precision_and_timing():
 
             assert cc("open", f"http://127.0.0.1:{srv_port}/", "--wait").returncode == 0
 
-            # 1. Zero-inject read extracts visible h1 (skipping hidden h1) before text and in --compact
+            # 1. Read extracts visible h1 (skipping hidden/transparent h1) and redacts nested sensitive textbox in JSON and --compact
             r0_raw = cc("read", "active", "--max", "2000").stdout
             r0 = json.loads(r0_raw)
-            assert r0.get("h1") == "Main Heading" and r0_raw.index('"h1"') < r0_raw.index('"text"'), r0_raw[:300]
+            assert "Main Heading" in r0.get("h1", "") and "SECRET_H1_99" not in r0_raw and r0_raw.index('"h1"') < r0_raw.index('"text"'), r0_raw[:350]
             rc0 = cc("read", "active", "--max", "2000", "--compact").stdout
-            assert "h1: Main Heading" in rc0, rc0
+            assert "h1: Main Heading" in rc0 and "SECRET_H1_99" not in rc0, rc0
 
-            # 2. Snapshot exposes slider, sortable draggables, haspopup, directional spinner labels, CSS-pointer leaf span, and skips redundant p[role=tab] wrapping a button
+            # 2. Snapshot exposes slider, sortable draggables, haspopup, directional spinner labels, addEventListener CSS/Tailwind pointer controls,
+            #    skips redundant visible-button p[role=tab] wrapper, and keeps closable/hidden-button tabs intact
             snap = cc("snapshot", "active", "--interactive", "--compact").stdout
             assert "slider#sl" in snap and '"up"' in snap and '"down"' in snap and 'draggable#i1 "Alpha"' in snap and "haspopup" in snap, snap
-            assert '"CssLink"' in snap and "ptabwrap" not in snap and "button#ptabbtn" in snap, snap
+            assert '"CssLink"' in snap and '"Touch Me"' in snap and '"Delete Account" guarded' in snap, snap
+            assert "ptabwrap" not in snap and "button#ptabbtn" in snap and "tab#closabletab" in snap and "tab#icontab" in snap and "tab#hiddentabwrap" in snap, snap
             assert cc("click", "active", "CssLink").returncode == 0
             assert cc("eval", "active", "document.getElementById('astat').textContent").stdout.strip() == "ALINK_OK"
+            assert cc("click", "active", "Touch Me").returncode == 0
+            assert cc("eval", "active", "document.getElementById('twstat').textContent").stdout.strip() == "TW_OK"
+            assert cc("click", "active", "InnerBtn", "--strict").returncode == 0
+            assert cc("eval", "active", "document.getElementById('ptabstat').textContent").stdout.strip() == "PTAB_OK"
+            assert cc("hover", "active", "InnerBtn", "--strict").returncode == 0
+            p_tw_blk = cc("click", "active", "Delete Account")
+            assert p_tw_blk.returncode == 3 and json.loads(p_tw_blk.stdout).get("reason") == "SUBMIT_GUARD", p_tw_blk.stdout
+            assert cc("eval", "active", "document.getElementById('twdel').textContent").stdout.strip() == "SAFE"
 
             # 2b. Clicking <li role="tab"> delegates to inner <a> click handler; fill on range fires mouseup
             assert cc("click", "active", "#tabli").returncode == 0
@@ -10865,7 +10899,8 @@ def test_v0127_interaction_precision_and_timing():
             assert p_dr.returncode == 0 and json.loads(p_dr.stdout).get("action") == "drag", (p_dr.returncode, p_dr.stdout, p_dr.stderr)
             assert cc("eval", "active", "document.getElementById('dstat').textContent").stdout.strip() == "DRAG_OK"
 
-            # 8b. runDomBatchAsync yields macrotask between consecutive mutations (React 18/19 state flush) + batch drag/hover + batch count
+            # 8b. runDomBatchAsync yields macrotask between mutations + batch drag/hover (2 delayed hovers!) + batch count (up to 200, reject 201 and check count) + indeterminate on partial press
+            assert cc("eval", "active", "document.getElementById('dstat').textContent='0';document.getElementById('sub').style.display='none';document.getElementById('mstat').textContent='NONE';'ok'").returncode == 0
             p_ba = cc("batch", "active", json.dumps([
                 {"op": "click", "selector": "#b1"},
                 {"op": "click", "selector": "#b2"},
@@ -10873,18 +10908,34 @@ def test_v0127_interaction_precision_and_timing():
                 {"op": "press", "key": "ArrowDown", "selector": "#sl", "count": 2},
                 {"op": "drag", "from": "#i1", "to": "#i2", "css": True},
                 {"op": "hover", "selector": "#menu"},
+                {"op": "click", "selector": "#subbtn"},
+                {"op": "hover", "selector": "#menu2"},
+                {"op": "click", "selector": "#subbtn2"},
             ]))
             assert p_ba.returncode == 0 and json.loads(p_ba.stdout).get("ok") is True, (p_ba.returncode, p_ba.stdout, p_ba.stderr)
             assert cc("eval", "active", "document.getElementById('bstat').textContent").stdout.strip() == "BATCH_ASYNC_OK"
+            assert cc("eval", "active", "document.getElementById('dstat').textContent").stdout.strip() == "DRAG_OK"
+            assert cc("eval", "active", "document.getElementById('mstat').textContent").stdout.strip() == "SUB_OK"
+            assert cc("eval", "active", "document.getElementById('mstat2').textContent").stdout.strip() == "SUB2_OK"
             assert cc("eval", "active", "document.getElementById('spval').textContent").stdout.strip() == "5"
             assert cc("eval", "active", "document.getElementById('sval').textContent").stdout.strip() == "4"
             assert cc("batch", "active", json.dumps([{"op": "click", "selector": "#paybtn", "count": 2, "allowSubmit": True}]), "--allow-submit").returncode == 1
+            assert cc("batch", "active", json.dumps([{"op": "check", "selector": "#ft", "count": 2}])).returncode == 1
+            assert cc("press", "active", "ArrowDown", "#sl", "--count", "200").returncode == 0
+            assert cc("press", "active", "ArrowDown", "#sl", "--count", "201").returncode == 1
+            p_ind = cc("batch", "active", json.dumps([{"op": "press", "key": "a", "selector": "#detachbtn", "count": 3}]))
+            ind_d = json.loads(p_ind.stdout)
+            assert p_ind.returncode == 3 and ind_d.get("pressesDelivered") == 1 and ind_d.get("indeterminate") is True, ind_d
 
-            # 8c. screenshot --selector skips display:none match at 1:1 CSS scale; smallContent hint + first-visible h1 on /small
+            # 8c. screenshot --selector skips display:none & opacity:0 matches, reports scale & effective dpr matching PNG width; smallContent imgSelector specificity; click-xy adaptive settle
+            import struct
             shot_path = os.path.join(td, "visimg.png")
             p_sh = cc("screenshot", "active", shot_path, "--selector", ".visimg")
             sh_d = json.loads(p_sh.stdout)
-            assert p_sh.returncode == 0 and sh_d.get("ok") is True and sh_d.get("bytes", 0) > 60 and sh_d.get("clip", {}).get("width") == 48, sh_d
+            with open(shot_path, "rb") as fh:
+                png_hdr = fh.read(24)
+            png_w, png_h = struct.unpack(">II", png_hdr[16:24])
+            assert p_sh.returncode == 0 and sh_d.get("ok") is True and sh_d.get("clip", {}).get("width") == 48 and sh_d.get("clip", {}).get("scale") == 4 and sh_d.get("dpr") == 4 and png_w == 192 and png_h == 192, (sh_d, png_w, png_h)
             full_path = os.path.join(td, "full.png")
             sh_full = json.loads(cc("screenshot", "active", full_path).stdout)
             assert sh_full.get("ok") is True and "smallContent" not in sh_full, sh_full
@@ -10893,9 +10944,33 @@ def test_v0127_interaction_precision_and_timing():
             assert sh_sm.get("ok") is True and sh_sm.get("smallContent", {}).get("selector") == "#wrap" and sh_sm.get("smallContent", {}).get("imgSelector") == "img", sh_sm
             r_sm = json.loads(cc("read", "active", "--max", "2000").stdout)
             assert r_sm.get("h1") == "pkg 2.0", r_sm
+            assert cc("navigate", "active", f"http://127.0.0.1:{srv_port}/small2", "--wait").returncode == 0
+            sh_sm2 = json.loads(cc("screenshot", "active", full_path).stdout)
+            assert sh_sm2.get("ok") is True and sh_sm2.get("smallContent", {}).get("imgSelector") == "#tinyRef", sh_sm2
             assert cc("navigate", "active", f"http://127.0.0.1:{srv_port}/", "--wait").returncode == 0
-            p_cxy_snap = cc("click-xy", "active", "5", "5", "--snapshot", "--compact")
-            assert p_cxy_snap.returncode == 0 and "clicked-xy" in p_cxy_snap.stdout and "[gen=" in p_cxy_snap.stdout, p_cxy_snap.stdout
+            p_cxy_snap = cc("click-xy", "active", "5", "5", "--selector", "#asyncbtn", "--snapshot", "--compact")
+            assert p_cxy_snap.returncode == 0 and "clicked-xy" in p_cxy_snap.stdout and "ASYNC_XY_OK" in p_cxy_snap.stdout, (p_cxy_snap.returncode, p_cxy_snap.stdout, p_cxy_snap.stderr)
+            # C12/G17: --wait-until rejected on click-xy/drag-xy; C14: opacity:0 input clickable via click-xy --selector; C13/G9: [unsettled] warning on short budget
+            assert cc("click-xy", "active", "5", "5", "--wait-until", "Saved").returncode == 1
+            assert cc("drag-xy", "active", "1", "1", "5", "5", "--wait-until", "Saved").returncode == 1
+            assert cc("click-xy", "active", "10", "10", "--selector", "#op0in").returncode == 0
+            assert cc("eval", "active", "String(document.getElementById('op0in').checked)").stdout.strip() == "true"
+            assert cc("eval", "active", "window._mlOn=true;(function tick(){if(!window._mlOn)return;const d=document.createElement('div');d.textContent='M'+Date.now();document.getElementById('asyncout').appendChild(d);setTimeout(tick,8);})();'ok'").returncode == 0
+            p_cxy_uns = cc("click-xy", "active", "5", "5", "--snapshot", "--compact", "--timeout", "0.5")
+            assert p_cxy_uns.returncode == 0 and "[unsettled]" in p_cxy_uns.stdout, (p_cxy_uns.returncode, p_cxy_uns.stdout, p_cxy_uns.stderr)
+            assert cc("eval", "active", "window._mlOn=false;'ok'").returncode == 0
+
+            # C16/C17/G19: Safari upfront batch count validation against nonexistent target (never touches live active tab)
+            for s_steps in (
+                [{"op": "click", "ref": "@e1", "count": 1.5}],
+                [{"op": "click", "ref": "@e1", "count": 201}],
+                [{"op": "scroll", "dir": "down", "count": 2}],
+                [{"op": "click", "ref": "@e1", "count": 2, "allowSubmit": True}],
+            ):
+                p_sb = run([SAFARI_BIN, "batch", "__schema_validation_only_nonexistent__", json.dumps(s_steps), "--allow-submit"], timeout=10)[0]
+                assert p_sb.returncode == 1 and json.loads(p_sb.stderr).get("failedStep") == 0, (s_steps, p_sb.returncode, p_sb.stdout, p_sb.stderr)
+            # G20: click-xy --selector prefers the opaque 48x48 .visimg over the earlier opacity:0 32x32 .visimg (matching screenshot)
+            assert cc("click-xy", "active", "40", "40", "--selector", ".visimg").returncode == 0
 
             # 9. scroll auto-detects overflow-x container and supports right/end
             p_sc = cc("scroll", "active", "right", "350")

@@ -2601,7 +2601,8 @@ static J *readTabEx(Conn *c, long long max, bool links, bool forms, bool buttons
             "const raw=document.body?(document.body.innerText||''):'';"
             "const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
             "const title=fix(document.title||''),sliced=cut(text,max),trunc=text.length>max;"
-            "let h1='',vh1=[];const hs=document.querySelectorAll('h1');for(let i=0;i<hs.length&&i<16;i++){const h=hs[i];const st=getComputedStyle(h);if(st.display==='none'||st.visibility==='hidden')continue;const r=h.getBoundingClientRect();if(!(r.width>0&&r.height>0))continue;const ht=fix((h.innerText||h.textContent||'').replace(/\\s+/g,' ').trim());if(!ht)continue;vh1.push(ht);const idl=(h.id||'').toLowerCase(),ipl=(h.getAttribute('itemprop')||'').toLowerCase();if(!h1&&(idl==='title'||ipl==='headline'||ipl==='name'))h1=ht;}if(!h1&&vh1.length)h1=vh1[0];if(h1===title)h1='';if(h1)h1=cut(h1,200);"
+            "const isVis=(el)=>{if(typeof el.checkVisibility==='function'){try{if(!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;}catch(e){}}const st=getComputedStyle(el);return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)!==0;};"
+            "let h1='',vh1=[];const hs=document.querySelectorAll('h1');for(let i=0;i<hs.length&&i<16;i++){const h=hs[i];if(!isVis(h))continue;const r=h.getBoundingClientRect();if(!(r.width>0&&r.height>0))continue;const ht=fix((h.innerText||'').replace(/\\s+/g,' ').trim());if(!ht)continue;vh1.push(ht);const idl=(h.id||'').toLowerCase(),ipl=(h.getAttribute('itemprop')||'').toLowerCase();if(!h1&&(idl==='title'||ipl==='headline'||ipl==='name'))h1=ht;}if(!h1&&vh1.length)h1=vh1[0];if(h1===title)h1='';if(h1)h1=cut(h1,200);"
             "const out=h1?{ok:true,url:location.href,title,h1,readyState:document.readyState,textLength:text.length,text:sliced,truncated:trunc}:{ok:true,url:location.href,title,readyState:document.readyState,textLength:text.length,text:sliced,truncated:trunc};"
             "if(cmp){const hdr='# '+title+' | '+location.href+(trunc?' [trunc]':'');const body=h1?(sliced?('h1: '+h1+'\\n'+sliced):('h1: '+h1)):sliced;out.compact=body?(hdr+'\\n'+body):hdr;}"
             "return out;"
@@ -4138,8 +4139,8 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     static const char *const fParallel[] = {"--allow-submit", "--compact", "--timeout", NULL};
     static const char *const fWait[] = {"--ms", "--timeout", NULL};
     static const char *const fScreenshot[] = {"--selector", "--full-page", "--timeout", NULL};
-    static const char *const fClickXY[] = {"--selector", "--double", "--right", "--hold-ms", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--timeout", NULL};
-    static const char *const fDragXY[] = {"--selector", "--steps", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--timeout", NULL};
+    static const char *const fClickXY[] = {"--selector", "--double", "--right", "--hold-ms", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--timeout", NULL};
+    static const char *const fDragXY[] = {"--selector", "--steps", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--timeout", NULL};
     static const char *const fObstacles[] = {"--timeout", NULL};
     static const char *const fDismiss[] = {"--allow-submit", "--timeout", NULL};
 
@@ -4247,10 +4248,10 @@ static void printSubcmdHelp(const char *cmd) {
     else if (!strcmp(cmd, "tabs") || !strcmp(cmd, "list")) u = "Usage: chrome-ctl tabs [needle] [--urls] [--compact|--tsv]\n       chrome-ctl tabs --resolve TARGET...\nResolve 1 to 16 distinct targets to a JSON array of tab IDs. Use id:ID for exact matching.\n";
     else if (!strcmp(cmd, "inspect-resume")) u = "Usage: chrome-ctl inspect-resume <checkpoint-id> [--compact]\nInspects saved batch progress without sending browser input.\n";
     else if (!strcmp(cmd, "resume")) u = "Usage: chrome-ctl resume <checkpoint-id> [--allow-submit] [--done-when JSON] [--compact] [--snapshot [--interactive] [--compact] [--diff]] [--timeout SEC]\nResumes only uncompleted steps (or re-checks done-when) from a saved checkpoint.\n";
-    else if (!strcmp(cmd, "drag-xy")) u = "Usage: chrome-ctl drag-xy <target> <x1> <y1> <x2> <y2> [--selector CSS] [--steps 10] [--allow-submit] [--timeout SEC]\n";
+    else if (!strcmp(cmd, "drag-xy")) u = "Usage: chrome-ctl drag-xy <target> <x1> <y1> <x2> <y2> [--selector CSS] [--steps 10] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]] [--settle immediate|adaptive] [--timeout SEC]\n";
     else if (!strcmp(cmd, "drag")) u = "Usage: chrome-ctl drag <target> <from> <to> [--css] [--steps 10] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]] [--timeout SEC]\n";
     else if (!strcmp(cmd, "hover")) u = "Usage: chrome-ctl hover <target> (<@eN|text|css>|--selector CSS) [--css] [--selector CSS] [--text] [--strict] [--snapshot [--interactive] [--compact] [--diff]] [--timeout SEC]\n";
-    else if (!strcmp(cmd, "click-xy")) u = "Usage: chrome-ctl click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--hold-ms MS] [--allow-submit] [--timeout SEC]\n";
+    else if (!strcmp(cmd, "click-xy")) u = "Usage: chrome-ctl click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--hold-ms MS] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]] [--settle immediate|adaptive] [--timeout SEC]\n";
     else if (!strcmp(cmd, "screenshot")) u = "Usage: chrome-ctl screenshot <target> <out.png> [--selector CSS] [--full-page] [--timeout SEC]\n";
     else if (!strcmp(cmd, "select")) u = "Usage: chrome-ctl select <target> <@eN|query|css> <option> [--css] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]]\n";
     else if (!strcmp(cmd, "check") || !strcmp(cmd, "uncheck")) u = "Usage: chrome-ctl check|uncheck <target> <@eN|query|css> [--css] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]]\n";
@@ -4575,6 +4576,10 @@ static bool validateBatchSteps(const J *st, const char *ctxPrefix, bool allowEmp
             }
         }
         const char *sop = sopN->s;
+        if (jGet(step, "count") && strcmp(sop, "click") && strcmp(sop, "dblclick") && strcmp(sop, "press")) {
+            setErr("%s step %d (%s) does not support 'count'", ctxPrefix, si, sop);
+            return false;
+        }
         if (!strcmp(sop, "click") || !strcmp(sop, "dblclick") || !strcmp(sop, "check") || !strcmp(sop, "uncheck")) {
             J *q = jGet(step, "ref"); if (!q) q = jGet(step, "query"); if (!q) q = jGet(step, "text"); if (!q) q = jGet(step, "selector");
             if (!q || q->type != J_STR || q->n == 0) { setErr("%s step %d (%s) requires ref/query/text/selector", ctxPrefix, si, sop); return false; }
@@ -5665,9 +5670,11 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
                 if (jGet(dr, "reason")) jSet(out, "reason", jCopy(jGet(dr, "reason")));
                 if (jGet(dr, "label")) jSet(out, "label", jCopy(jGet(dr, "label")));
                 jSet(out, "receipt", allReceipt);
+                if (jTruthy(jGet(dr, "blocked")) && jEq(jGet(dr, "reason"), "SUBMIT_GUARD")) {
+                    jSet(out, "hint", jStr("Pass --allow-submit on CLI AND \"allowSubmit\": true on this step"));
+                }
                 break;
             }
-            nap(0.02);
         } else if (!strcmp(op, "hover")) {
             double rem = dl - now();
             if (rem <= 0) {
@@ -5714,7 +5721,9 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
             }
             if (settleMode == SETTLE_ADAPTIVE && cur != NULL) {
                 double remS = dl - now();
-                if (remS > 0.05) (void)waitChromeSettle(c, remS < 1.5 ? remS : 1.5);
+                bool hSettled = (remS > 0.05) ? waitChromeSettle(c, remS < 1.5 ? remS : 1.5) : false;
+                batchSettleArmed = false;
+                if (!hSettled) anyUnsettled = true;
                 free(gErr); gErr = NULL;
             }
             J *entry = jNew(J_OBJ);
@@ -6544,15 +6553,18 @@ static bool doubleArg(const char *name, const char *s, double *out) {
     return true;
 }
 
-static J *resolveElementRectOnConn(Conn *c, const char *selector) {
+static J *resolveElementRectOnConn(Conn *c, const char *selector, bool skipTransparent) {
     Buf js = {0};
     bufStr(&js, "(() => { let els = null; try { els = document.querySelectorAll(");
     addStr(&js, selector);
     bufStr(&js, "); } catch(e) { return {ok:false, error:'INVALID_SELECTOR'}; } if (!els || !els.length) return {ok:false, error:'NOT_FOUND'};"
-                "let el = null; for (let i = 0; i < els.length; i++) { const c = els[i]; const st = getComputedStyle(c);"
-                "if (st.display === 'none' || st.visibility === 'hidden') continue;"
-                "const r0 = c.getBoundingClientRect(); if (r0 && r0.width > 0 && r0.height > 0) { el = c; break; } }"
-                "if (!el) return {ok:false, error:'EMPTY_RECT'};"
+                "const isOp=(c)=>{if(typeof c.checkVisibility==='function'){try{if(!c.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;}catch(e){}}const st=getComputedStyle(c);return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)!==0;};"
+                "const isLay=(c)=>{if(typeof c.checkVisibility==='function'){try{if(!c.checkVisibility({checkVisibilityCSS:true}))return false;}catch(e){}}const st=getComputedStyle(c);return st.display!=='none'&&st.visibility!=='hidden';};"
+                "let el = null, fb = null; for (let i = 0; i < els.length; i++) { const c = els[i]; const r0 = c.getBoundingClientRect(); if (!(r0 && r0.width > 0 && r0.height > 0)) continue; if (isOp(c)) { el = c; break; }");
+    if (!skipTransparent) {
+        bufStr(&js, " if (!fb && isLay(c)) fb = c;");
+    }
+    bufStr(&js, " } if (!el) el = fb; if (!el) return {ok:false, error:'EMPTY_RECT'};"
                 "try { el.scrollIntoView({behavior:'instant', block:'center', inline:'center'}); } catch(e) {}"
                 "const r = el.getBoundingClientRect();"
                 "if (!r || !(r.width > 0) || !(r.height > 0)) return {ok:false, error:'EMPTY_RECT'};"
@@ -6623,32 +6635,37 @@ static J *execScreenshotOnConn(Conn *c, const char *outPath, const char *selecto
     J *rect = NULL;
     J *dprNode = NULL;
     J *smallNode = NULL;
+    int scale = 1;
     if (selector && *selector) {
-        rect = resolveElementRectOnConn(c, selector);
+        rect = resolveElementRectOnConn(c, selector, true);
         if (!rect) return NULL;
         dprNode = jGet(rect, "dpr");
         double px = jNumVal(rect, "px"), py = jNumVal(rect, "py");
         double rw = jNumVal(rect, "width"), rh = jNumVal(rect, "height");
         const char *rtag = jText(jGet(rect, "tag"));
-        int scale = (rtag && !strcmp(rtag, "IMG") && rw < 200.0 && rh < 200.0) ? 4 : 1;
+        scale = (rtag && !strcmp(rtag, "IMG") && rw < 200.0 && rh < 200.0) ? 4 : 1;
         bufFmt(&params, "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":%.2f,\"y\":%.2f,\"width\":%.2f,\"height\":%.2f,\"scale\":%d}}", px, py, rw, rh, scale);
     } else {
         static const char kShotMetaJs[] =
             "(() => { const dpr = window.devicePixelRatio || 1; const vw = window.innerWidth || 0, vh = window.innerHeight || 0; let small = null;"
+            "const isVis=(el)=>{if(typeof el.checkVisibility==='function'){try{if(!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;}catch(e){}}const st=getComputedStyle(el);return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)!==0;};"
             "if (vw >= 600 && vh >= 400 && document.body) { const kids = document.body.children; const vis = []; let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;"
             "for (let i = 0; i < kids.length && i < 32; i++) { const k = kids[i]; const tag = (k.tagName || '').toUpperCase();"
-            "if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK') continue; const st = getComputedStyle(k);"
-            "if (st.display === 'none' || st.visibility === 'hidden') continue; const r = k.getBoundingClientRect();"
+            "if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK') continue; if (!isVis(k)) continue; const r = k.getBoundingClientRect();"
             "if (!(r.width > 0 && r.height > 0)) continue; vis.push({ el: k, r });"
             "if (r.left < x1) x1 = r.left; if (r.top < y1) y1 = r.top; if (r.right > x2) x2 = r.right; if (r.bottom > y2) y2 = r.bottom; }"
             "const bw = x2 - x1, bh = y2 - y1;"
             "if (vis.length > 0 && bw > 0 && bh > 0 && bw < 400 && bh < 400 && bw < vw * 0.35 && bh < vh * 0.5) {"
             "for (let i = 0; i < vis.length; i++) { const id = vis[i].el.id || ''; if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(id)) {"
             "small = { selector: '#' + id, width: Math.round(vis[i].r.width), height: Math.round(vis[i].r.height) }; break; } }"
-            "if (small) { const imgs = document.querySelectorAll('img'); for (let i = 0; i < imgs.length && i < 32; i++) {"
-            "const im = imgs[i]; const st = getComputedStyle(im); if (st.display === 'none' || st.visibility === 'hidden') continue;"
-            "const ir = im.getBoundingClientRect(); if (ir.width > 0 && ir.height > 0 && ir.width < 200 && ir.height < 200) {"
-            "small.imgSelector = 'img'; small.imgWidth = Math.round(ir.width); small.imgHeight = Math.round(ir.height); break; } } } } }"
+            "if (small) { const imgs = document.querySelectorAll('img'); let firstVis = null; for (let i = 0; i < imgs.length && i < 32; i++) {"
+            "const im = imgs[i]; if (!isVis(im)) continue; const ir = im.getBoundingClientRect();"
+            "if (!(ir.width > 0 && ir.height > 0)) continue; if (!firstVis) firstVis = { im, ir };"
+            "if (ir.width < 200 && ir.height < 200) {"
+            "let imSel = ''; if (firstVis.im === im) imSel = 'img';"
+            "else if (im.id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(im.id) && document.querySelector('#' + im.id) === im) imSel = '#' + im.id;"
+            "else if (im.parentElement && im.parentElement.id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(im.parentElement.id)) { const ps = '#' + im.parentElement.id + ' > img'; if (document.querySelector(ps) === im) imSel = ps; }"
+            "if (imSel) { small.imgSelector = imSel; small.imgWidth = Math.round(ir.width); small.imgHeight = Math.round(ir.height); break; } } } } } }"
             "return { dpr, small }; })()";
         J *meta = evalJs(c, kShotMetaJs, sizeof(kShotMetaJs) - 1);
         if (meta && meta->type == J_OBJ) {
@@ -6677,20 +6694,27 @@ static J *execScreenshotOnConn(Conn *c, const char *outPath, const char *selecto
     bool wrote = writeBytesAtomic(outPath, png, pngLen);
     free(png);
     if (!wrote) return NULL;
+    double baseDpr = (dprNode && dprNode->type == J_NUM && dprNode->s) ? strtod(dprNode->s, NULL) : 1.0;
+    if (!(baseDpr > 0.0)) baseDpr = 1.0;
+    double effDpr = baseDpr * (double)scale;
+    char dprBuf[32];
+    if (floor(effDpr) == effDpr) snprintf(dprBuf, sizeof(dprBuf), "%.0f", effDpr);
+    else snprintf(dprBuf, sizeof(dprBuf), "%.3g", effDpr);
     J *out = jNew(J_OBJ);
     jSet(out, "ok", jBool(true));
     jSet(out, "path", jStr(outPath));
     jSet(out, "bytes", jInt((long long)pngLen));
-    jSet(out, "dpr", dprNode ? jCopy(dprNode) : jInt(1));
+    jSet(out, "dpr", jParse(dprBuf, strlen(dprBuf)));
     if (smallNode) jSet(out, "smallContent", jCopy(smallNode));
     if (rect) {
         J *clip = jNew(J_OBJ);
-        J *fx = jGet(rect, "x"), *fy = jGet(rect, "y"), *fw = jGet(rect, "width"), *fh = jGet(rect, "height"), *fd = jGet(rect, "dpr");
+        J *fx = jGet(rect, "x"), *fy = jGet(rect, "y"), *fw = jGet(rect, "width"), *fh = jGet(rect, "height");
         if (fx) jSet(clip, "x", jCopy(fx));
         if (fy) jSet(clip, "y", jCopy(fy));
         if (fw) jSet(clip, "width", jCopy(fw));
         if (fh) jSet(clip, "height", jCopy(fh));
-        jSet(clip, "dpr", fd ? jCopy(fd) : jInt(1));
+        jSet(clip, "scale", jInt(scale));
+        jSet(clip, "dpr", jParse(dprBuf, strlen(dprBuf)));
         jSet(out, "clip", clip);
     }
     return out;
@@ -6821,7 +6845,7 @@ static J *execClickXYOnConn(Conn *c, double x, double y, const char *selector, b
     ensureTabVisibleForInput(c);
     double vx = x, vy = y;
     if (selector && *selector) {
-        J *rect = resolveElementRectOnConn(c, selector);
+        J *rect = resolveElementRectOnConn(c, selector, false);
         if (!rect) { if (failCodeOut) *failCodeOut = 3; return NULL; }
         double rx = jNumVal(rect, "x"), ry = jNumVal(rect, "y");
         double rw = jNumVal(rect, "width"), rh = jNumVal(rect, "height");
@@ -6881,7 +6905,7 @@ static J *execClickXYOnConn(Conn *c, double x, double y, const char *selector, b
 }
 
 static int cmdClickXY(const Client *cl, const char *target, double x, double y, const char *selector, bool isDouble, bool isRight, long long holdMs, bool allowSubmit,
-                      const Buf *snapJs, bool wantSnap, bool compact, double timeout) {
+                      const Buf *snapJs, bool wantSnap, bool compact, SettleMode settleMode, double timeout) {
     double dl = now() + timeout;
     Conn c; bool borrowed = false;
     J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
@@ -6889,13 +6913,33 @@ static int cmdClickXY(const Client *cl, const char *target, double x, double y, 
     c.deadline = dl;
     clearDismissedDialogs(&c);
     ensurePageEnabledPipelined(&c);
+    bool doSettle = wantSnap && settleMode == SETTLE_ADAPTIVE;
+    char *settleScriptId = NULL;
+    if (doSettle) {
+        settleScriptId = addSettleOnNewDoc(&c);
+        (void)evalJs(&c, CHROME_SETTLE_ARM_JS, strlen(CHROME_SETTLE_ARM_JS));
+        free(gErr); gErr = NULL;
+    }
     int fc = 2; bool connOk = true;
     J *out = execClickXYOnConn(&c, x, y, selector, isDouble, isRight, holdMs, allowSubmit, &fc, &connOk);
     if (out && jTruthy(jGet(out, "ok")) && wantSnap && snapJs && snapJs->n > 0) {
-        nap(0.03);
+        if (doSettle) {
+            double rem = dl - now();
+            double settleBudget = rem - 0.25;
+            if (settleBudget > 3.0) settleBudget = 3.0;
+            bool settled = false;
+            if (settleBudget > 0.05) {
+                settled = waitChromeSettle(&c, settleBudget);
+                free(gErr); gErr = NULL;
+            }
+            jSet(out, "settled", jBool(settled));
+        }
         J *snap = evalRuntimeJsonOnConn(&c, snapJs);
         if (snap && snap->type == J_OBJ) jSet(out, "snapshot", snap);
         else jSet(out, "snapshotError", jStr(gErr ? gErr : "snapshot failed"));
+    }
+    if (settleScriptId) {
+        removeSettleOnNewDoc(&c, settleScriptId);
     }
     if (out) attachDismissedDialogs(&c, out);
     finishTabConn(cl, tab, &c, borrowed, connOk);
@@ -6914,7 +6958,7 @@ static J *execDragXYOnConn(Conn *c, double x1, double y1, double x2, double y2, 
     ensureTabVisibleForInput(c);
     double vx1 = x1, vy1 = y1, vx2 = x2, vy2 = y2;
     if (selector && *selector) {
-        J *rect = resolveElementRectOnConn(c, selector);
+        J *rect = resolveElementRectOnConn(c, selector, false);
         if (!rect) { if (failCodeOut) *failCodeOut = 3; return NULL; }
         double rx = jNumVal(rect, "x"), ry = jNumVal(rect, "y");
         double rw = jNumVal(rect, "width"), rh = jNumVal(rect, "height");
@@ -6977,7 +7021,7 @@ static J *execDragXYOnConn(Conn *c, double x1, double y1, double x2, double y2, 
 }
 
 static int cmdDragXY(const Client *cl, const char *target, double x1, double y1, double x2, double y2, const char *selector, int steps, bool allowSubmit,
-                     const Buf *snapJs, bool wantSnap, bool compact, double timeout) {
+                     const Buf *snapJs, bool wantSnap, bool compact, SettleMode settleMode, double timeout) {
     double dl = now() + timeout;
     Conn c; bool borrowed = false;
     J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
@@ -6985,13 +7029,33 @@ static int cmdDragXY(const Client *cl, const char *target, double x1, double y1,
     c.deadline = dl;
     clearDismissedDialogs(&c);
     ensurePageEnabledPipelined(&c);
+    bool doSettle = wantSnap && settleMode == SETTLE_ADAPTIVE;
+    char *settleScriptId = NULL;
+    if (doSettle) {
+        settleScriptId = addSettleOnNewDoc(&c);
+        (void)evalJs(&c, CHROME_SETTLE_ARM_JS, strlen(CHROME_SETTLE_ARM_JS));
+        free(gErr); gErr = NULL;
+    }
     int fc = 2; bool connOk = true;
     J *out = execDragXYOnConn(&c, x1, y1, x2, y2, selector, steps, allowSubmit, &fc, &connOk);
     if (out && jTruthy(jGet(out, "ok")) && wantSnap && snapJs && snapJs->n > 0) {
-        nap(0.03);
+        if (doSettle) {
+            double rem = dl - now();
+            double settleBudget = rem - 0.25;
+            if (settleBudget > 3.0) settleBudget = 3.0;
+            bool settled = false;
+            if (settleBudget > 0.05) {
+                settled = waitChromeSettle(&c, settleBudget);
+                free(gErr); gErr = NULL;
+            }
+            jSet(out, "settled", jBool(settled));
+        }
         J *snap = evalRuntimeJsonOnConn(&c, snapJs);
         if (snap && snap->type == J_OBJ) jSet(out, "snapshot", snap);
         else jSet(out, "snapshotError", jStr(gErr ? gErr : "snapshot failed"));
+    }
+    if (settleScriptId) {
+        removeSettleOnNewDoc(&c, settleScriptId);
     }
     if (out) attachDismissedDialogs(&c, out);
     finishTabConn(cl, tab, &c, borrowed, connOk);
@@ -8408,7 +8472,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (!timeoutStr && (double)holdMs / 1000.0 + 5.0 > effTimeout) effTimeout = (double)holdMs / 1000.0 + 5.0;
         Buf postJs = {0};
         if (wantSnap) buildSnapshotExpr(&postJs, interactive, diff, compact, maxStr, max, refsStr, refs);
-        int rc = cmdClickXY(cl, target, x, y, selectorStr, flag(&a, "--double"), flag(&a, "--right"), holdMs, flag(&a, "--allow-submit"), wantSnap ? &postJs : NULL, wantSnap, compact, effTimeout);
+        int rc = cmdClickXY(cl, target, x, y, selectorStr, flag(&a, "--double"), flag(&a, "--right"), holdMs, flag(&a, "--allow-submit"), wantSnap ? &postJs : NULL, wantSnap, compact, settleMode, effTimeout);
         free(postJs.p);
         return rc;
     }
@@ -8425,7 +8489,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         Buf postJs = {0};
         if (wantSnap) buildSnapshotExpr(&postJs, interactive, diff, compact, maxStr, max, refsStr, refs);
-        int rc = cmdDragXY(cl, target, x1, y1, x2, y2, selectorStr, (int)steps, flag(&a, "--allow-submit"), wantSnap ? &postJs : NULL, wantSnap, compact, cmdTimeout);
+        int rc = cmdDragXY(cl, target, x1, y1, x2, y2, selectorStr, (int)steps, flag(&a, "--allow-submit"), wantSnap ? &postJs : NULL, wantSnap, compact, settleMode, cmdTimeout);
         free(postJs.p);
         return rc;
     }

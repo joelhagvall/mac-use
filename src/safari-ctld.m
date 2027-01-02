@@ -3232,6 +3232,7 @@ static BOOL validateBatchSteps(NSArray *steps, NSString **errOut, NSInteger *bad
         @"maxText":       @[@0.0, @500000.0],
         @"maxRefs":       @[@1.0, @5000.0],
         @"context":       @[@0.0, @20.0],
+        @"count":         @[@1.0, @200.0],
     };
 
     for (NSUInteger i = 0; i < steps.count; i++) {
@@ -3280,6 +3281,24 @@ static BOOL validateBatchSteps(NSArray *steps, NSString **errOut, NSInteger *bad
                     if (errOut) *errOut = [NSString stringWithFormat:@"Step %lu field '%@' (%g) out of allowed range [%g, %g].", (unsigned long)i, nk, dv, lo, hi];
                     return NO;
                 }
+            }
+        }
+        if (s[@"count"] != nil) {
+            if (!([op isEqualToString:@"click"] || [op isEqualToString:@"press"])) {
+                if (badStepOut) *badStepOut = (NSInteger)i;
+                if (errOut) *errOut = [NSString stringWithFormat:@"Step %lu op '%@' does not support 'count'.", (unsigned long)i, op];
+                return NO;
+            }
+            double cv = [(NSNumber *)s[@"count"] doubleValue];
+            if (floor(cv) != cv) {
+                if (badStepOut) *badStepOut = (NSInteger)i;
+                if (errOut) *errOut = [NSString stringWithFormat:@"Step %lu field 'count' must be an integer between 1 and 200.", (unsigned long)i];
+                return NO;
+            }
+            if (cv > 1.0 && isStrictJsonTrue(s[@"allowSubmit"])) {
+                if (badStepOut) *badStepOut = (NSInteger)i;
+                if (errOut) *errOut = [NSString stringWithFormat:@"Step %lu field 'count' > 1 cannot be combined with allowSubmit.", (unsigned long)i];
+                return NO;
             }
         }
         if (s[@"values"] != nil) {
@@ -6052,6 +6071,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 if (cr[@"blocked"]) failObj[@"blocked"] = cr[@"blocked"];
                 if (cr[@"reason"]) failObj[@"reason"] = cr[@"reason"];
                 if (cr[@"hint"]) failObj[@"hint"] = cr[@"hint"];
+                if (cr[@"clicksDelivered"]) failObj[@"clicksDelivered"] = cr[@"clicksDelivered"];
+                if (cr[@"pressesDelivered"]) failObj[@"pressesDelivered"] = cr[@"pressesDelivered"];
+                if ([cr[@"indeterminate"] boolValue] || [cr[@"clicksDelivered"] integerValue] > 0 || [cr[@"pressesDelivered"] integerValue] > 0) failObj[@"indeterminate"] = @YES;
                 return [CmdResult rawErr:jsonEncode(failObj, NO) code:rc];
             }
             NSString *obsUrl = nil;
@@ -6638,10 +6660,12 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 BOOL stepAllow = allowSubmit && isStrictJsonTrue(s[@"allowSubmit"]);
                 NSString *fb = s[@"fallback"] ?: @"";
                 BOOL fbCss = isStrictJsonTrue(s[@"fallbackCss"]);
+                NSMutableDictionary *clickOpts = [@{@"literalText": @(isStrictJsonTrue(s[@"literalText"])), @"strict": @(isStrictJsonTrue(s[@"strict"])), @"heal": @(isStrictJsonTrue(s[@"heal"])), @"doubleClick": @(isStrictJsonTrue(s[@"double"]) || isStrictJsonTrue(s[@"doubleClick"]))} mutableCopy];
+                if (s[@"count"] != nil) clickOpts[@"count"] = s[@"count"];
                 NSString *baseCall = [NSString stringWithFormat:@"window.__sctl.click(%@, %@, %@, %@, %@, %@)",
                     jsonStringLiteral([NSString stringWithFormat:@"%@", q]), isCss ? @"true" : @"false", stepAllow ? @"true" : @"false",
                     jsonStringLiteral([NSString stringWithFormat:@"%@", fb]), fbCss ? @"true" : @"false",
-                    jsonEncode(@{@"literalText": @(isStrictJsonTrue(s[@"literalText"])), @"strict": @(isStrictJsonTrue(s[@"strict"])), @"heal": @(isStrictJsonTrue(s[@"heal"])), @"doubleClick": @(isStrictJsonTrue(s[@"double"]) || isStrictJsonTrue(s[@"doubleClick"]))}, NO)];
+                    jsonEncode(clickOpts, NO)];
                 NSString *call = needBatchSettle
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
@@ -6693,6 +6717,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     int rc = ([r[@"blocked"] boolValue] || [r[@"ambiguous"] boolValue]) ? 4 : (([r[@"error"] isEqualToString:@"VERIFY_TIMEOUT"] || [r[@"error"] isEqualToString:@"BATCH_TIMEOUT"] || [r[@"error"] isEqualToString:@"TAB_CHANGED"]) ? 2 : 3);
                     NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": @(i), @"reason": r[@"reason"] ?: r[@"error"] ?: @"STEP_FAILED", @"steps": receipt, @"receipt": receipt} mutableCopy];
                     if ([r[@"blocked"] boolValue]) failObj[@"blocked"] = @YES;
+                    if (r[@"clicksDelivered"]) failObj[@"clicksDelivered"] = r[@"clicksDelivered"];
+                    if (r[@"pressesDelivered"]) failObj[@"pressesDelivered"] = r[@"pressesDelivered"];
+                    if ([r[@"indeterminate"] boolValue] || [r[@"clicksDelivered"] integerValue] > 0 || [r[@"pressesDelivered"] integerValue] > 0) failObj[@"indeterminate"] = @YES;
                     if ([r[@"blocked"] boolValue] && [r[@"reason"] isEqualToString:@"SUBMIT_GUARD"]) {
                         failObj[@"hint"] = @"Pass --allow-submit on CLI AND \"allowSubmit\": true on this step";
                     }
@@ -6808,6 +6835,9 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     NSString *reason = (nowMono() >= batchDeadline) ? @"BATCH_TIMEOUT" : (r[@"reason"] ?: r[@"error"] ?: @"SELECT_FAILED");
                     NSMutableDictionary *failObj = [@{@"ok": @NO, @"failedStep": @(i), @"reason": reason, @"steps": receipt, @"receipt": receipt} mutableCopy];
                     if ([r[@"blocked"] boolValue]) failObj[@"blocked"] = @YES;
+                    if (r[@"clicksDelivered"]) failObj[@"clicksDelivered"] = r[@"clicksDelivered"];
+                    if (r[@"pressesDelivered"]) failObj[@"pressesDelivered"] = r[@"pressesDelivered"];
+                    if ([r[@"indeterminate"] boolValue] || [r[@"clicksDelivered"] integerValue] > 0 || [r[@"pressesDelivered"] integerValue] > 0) failObj[@"indeterminate"] = @YES;
                     if ([r[@"blocked"] boolValue] && [r[@"reason"] isEqualToString:@"SUBMIT_GUARD"]) {
                         failObj[@"hint"] = @"Pass --allow-submit on CLI AND \"allowSubmit\": true on this step";
                     }
@@ -6815,11 +6845,13 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                 }
             } else if ([op isEqualToString:@"press"]) {
                 BOOL stepAllow = allowSubmit && isStrictJsonTrue(s[@"allowSubmit"]);
-                NSString *baseCall = [NSString stringWithFormat:@"window.__sctl.press(%@, %@, %@, %@)",
+                NSInteger pressCnt = s[@"count"] != nil ? [(NSNumber *)s[@"count"] integerValue] : 1;
+                NSString *baseCall = [NSString stringWithFormat:@"window.__sctl.press(%@, %@, %@, %@, %ld)",
                     jsonStringLiteral([NSString stringWithFormat:@"%@", s[@"key"] ?: @""]),
                     jsonStringLiteral([NSString stringWithFormat:@"%@", s[@"ref"] ?: s[@"selector"] ?: @""]),
                     jsonEncode(s[@"modifiers"] ?: @{}, NO),
-                    stepAllow ? @"true" : @"false"];
+                    stepAllow ? @"true" : @"false",
+                    (long)pressCnt];
                 NSString *call = needBatchSettle
                     ? [NSString stringWithFormat:@"(()=>{%@return %@;})()", mixedArmedSettle ? ensureArmJS : settleArmJS(), baseCall]
                     : baseCall;
@@ -6839,6 +6871,8 @@ static CmdResult *dispatchCommand(NSArray<NSString *> *args, NSString *cwd, NSSt
                     if (r[@"error"]) failObj[@"error"] = r[@"error"];
                     if ([r[@"blocked"] boolValue]) failObj[@"blocked"] = @YES;
                     if (r[@"reason"]) failObj[@"reason"] = r[@"reason"];
+                    if (r[@"pressesDelivered"]) failObj[@"pressesDelivered"] = r[@"pressesDelivered"];
+                    if ([r[@"indeterminate"] boolValue] || [r[@"pressesDelivered"] integerValue] > 0) failObj[@"indeterminate"] = @YES;
                     if ([r[@"blocked"] boolValue] && [r[@"reason"] isEqualToString:@"SUBMIT_GUARD"]) {
                         failObj[@"hint"] = @"Pass --allow-submit on CLI AND \"allowSubmit\": true on this step";
                     }

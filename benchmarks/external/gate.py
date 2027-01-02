@@ -1,10 +1,13 @@
 """Restrict a benchmark client to one tab. Relay actual MCP responses unchanged."""
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 from pathlib import Path
+
+REF_RE = re.compile(r"^@e[0-9]+$")
 
 READ = {"read", "snapshot", "screenshot"}
 ACT = {"click", "fill", "press", "select", "check", "uncheck", "click-xy", "drag-xy",
@@ -87,7 +90,10 @@ def allowed(params, live, arm="blood", task_url=""):
             if not isinstance(step, dict) or step.get("op") not in BATCH_OPS:
                 return False
             if step.get("allowSubmit"):
-                ok_sub = (step.get("op") == "click" and str(step.get("ref") or step.get("query") or "").startswith("@e"))
+                ref_val = str(step.get("ref") or step.get("query") or "")
+                ok_sub = (step.get("op") == "click" and bool(REF_RE.fullmatch(ref_val))
+                          and not step.get("heal") and not step.get("fallback")
+                          and not step.get("selector") and not step.get("scope"))
                 if not ok_sub:
                     return False
             if step.get("op") == "sleep":
@@ -97,7 +103,7 @@ def allowed(params, live, arm="blood", task_url=""):
         return all(not v.startswith("--") or v in (FLAGS | LOCAL) for v in a[3:])
     if any(v.startswith("--") and v not in (FLAGS if live else FLAGS | LOCAL) for v in a[2:]):
         return False
-    if "--allow-submit" in a and (a[0] != "click" or len(a) < 3 or not a[2].startswith("@e")):
+    if "--allow-submit" in a and (a[0] != "click" or len(a) < 3 or not REF_RE.fullmatch(a[2]) or "--heal" in a):
         return False
     return True
 

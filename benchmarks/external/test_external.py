@@ -35,6 +35,8 @@ class Policy(unittest.TestCase):
         self.assertFalse(gate.allowed(request("screenshot", "active", "/tmp/escape.png"), False))
         self.assertFalse(gate.allowed(request("screenshot", "active", "view.png", "../extra"), False))
         self.assertTrue(gate.allowed(request("click", "active", "@e3", "--allow-submit"), False))
+        self.assertFalse(gate.allowed(request("click", "active", "@example", "--allow-submit"), False))
+        self.assertFalse(gate.allowed(request("click", "active", "@e3", "--allow-submit", "--heal"), False))
         self.assertFalse(gate.allowed(request("click", "active", "#button", "--allow-submit"), False))
 
     def test_policy_mutations(self):
@@ -69,6 +71,11 @@ class Policy(unittest.TestCase):
         self.assertFalse(gate.allowed(request("batch", "active", '[{"op":"navigate","url":"http://x"}]'), False))
         self.assertFalse(gate.allowed(request("batch", "active", '[{"op":"click","query":"Submit","allowSubmit":true}]'), False))
         self.assertTrue(gate.allowed(request("batch", "active", '[{"op":"click","ref":"@e1","allowSubmit":true}]', "--allow-submit"), False))
+        self.assertFalse(gate.allowed(request("batch", "active", '[{"op":"click","ref":"@example","allowSubmit":true}]', "--allow-submit"), False))
+        for key, val in (("heal", True), ("fallback", "Submit"), ("selector", "#other"), ("scope", "#other")):
+            with self.subTest(disallowed_key=key):
+                step = {"op": "click", "ref": "@e1", "allowSubmit": True, key: val}
+                self.assertFalse(gate.allowed(request("batch", "active", json.dumps([step]), "--allow-submit"), False))
         self.assertTrue(gate.allowed(request("batch", "active", json.dumps([{"op": "click", "ref": "@e1"}] * 126)), False))
         self.assertFalse(gate.allowed(request("batch", "active", json.dumps([{"op": "click", "ref": "@e1"}] * 257)), False))
         self.assertTrue(gate.allowed(request("batch", "active", '[{"op":"drag","from":"@e1","to":"@e2"},{"op":"hover","ref":"@e3"}]'), False))

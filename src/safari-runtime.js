@@ -3717,7 +3717,7 @@
       for (let hi = 0; hi < h1Cands.length; hi++) {
         const h1El = h1Cands[hi];
         if (!isVisible(h1El) || isSensitiveBodyNode(h1El) || hasSensitiveAncestor(h1El)) continue;
-        const h1Txt = safeSlice(collapseWs(extractRedactedBodyText(null, true, h1El)), 200);
+        const h1Txt = safeSlice(collapseWs(extractRedactedBodyText(null, false, h1El)), 200);
         if (!h1Txt) continue;
         visH1.push(h1Txt);
         const idLow = String(h1El.id || '').toLowerCase();

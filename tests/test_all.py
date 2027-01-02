@@ -10749,6 +10749,7 @@ def test_v0127_interaction_precision_and_timing():
       <button id="b2" onclick="if(window._bSel===1)document.getElementById('bstat').textContent='BATCH_ASYNC_OK'">Peg2</button>
       <div id="bstat">WAIT</div>
       <button id="asyncbtn" onclick="setTimeout(()=>{document.getElementById('asyncout').textContent='ASYNC_XY_OK';}, 120)">AsyncXY</button>
+      <button id="slowbtn" onclick="fetch('/slow')">SlowNet</button>
       <div id="asyncout">INIT</div>
       <button id="detachbtn">DetachPress</button>
       <span class="alink" id="alinkEl">CssLink</span>
@@ -10798,6 +10799,16 @@ def test_v0127_interaction_precision_and_timing():
 
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/slow":
+                time.sleep(0.9)
+                body = b"slow-ok"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try: self.wfile.write(body)
+                except BrokenPipeError: pass
+                return
             body = (small_html if self.path == "/small" else (small_two_img_html if self.path == "/small2" else html)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -10955,10 +10966,8 @@ def test_v0127_interaction_precision_and_timing():
             assert cc("drag-xy", "active", "1", "1", "5", "5", "--wait-until", "Saved").returncode == 1
             assert cc("click-xy", "active", "10", "10", "--selector", "#op0in").returncode == 0
             assert cc("eval", "active", "String(document.getElementById('op0in').checked)").stdout.strip() == "true"
-            assert cc("eval", "active", "window._mlOn=true;(function tick(){if(!window._mlOn)return;const d=document.createElement('div');d.textContent='M'+Date.now();document.getElementById('asyncout').appendChild(d);setTimeout(tick,8);})();'ok'").returncode == 0
-            p_cxy_uns = cc("click-xy", "active", "5", "5", "--snapshot", "--compact", "--timeout", "0.5")
+            p_cxy_uns = cc("click-xy", "active", "5", "5", "--selector", "#slowbtn", "--snapshot", "--compact", "--timeout", "0.55")
             assert p_cxy_uns.returncode == 0 and "[unsettled]" in p_cxy_uns.stdout, (p_cxy_uns.returncode, p_cxy_uns.stdout, p_cxy_uns.stderr)
-            assert cc("eval", "active", "window._mlOn=false;'ok'").returncode == 0
 
             # C16/C17/G19: Safari upfront batch count validation against nonexistent target (never touches live active tab)
             for s_steps in (

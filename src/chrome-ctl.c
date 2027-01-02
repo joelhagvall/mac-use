@@ -2601,7 +2601,7 @@ static J *readTabEx(Conn *c, long long max, bool links, bool forms, bool buttons
             "const raw=document.body?(document.body.innerText||''):'';"
             "const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
             "const title=fix(document.title||''),sliced=cut(text,max),trunc=text.length>max;"
-            "const isVis=(el)=>{if(typeof el.checkVisibility==='function'){try{if(!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;}catch(e){}}const st=getComputedStyle(el);return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)!==0;};"
+            "const isVis=(el)=>{if(typeof el.checkVisibility==='function'){try{return el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});}catch(e){}}const st=getComputedStyle(el);return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)!==0;};"
             "let h1='',vh1=[];const hs=document.querySelectorAll('h1');for(let i=0;i<hs.length&&i<16;i++){const h=hs[i];if(!isVis(h))continue;const r=h.getBoundingClientRect();if(!(r.width>0&&r.height>0))continue;const ht=fix((h.innerText||'').replace(/\\s+/g,' ').trim());if(!ht)continue;vh1.push(ht);const idl=(h.id||'').toLowerCase(),ipl=(h.getAttribute('itemprop')||'').toLowerCase();if(!h1&&(idl==='title'||ipl==='headline'||ipl==='name'))h1=ht;}if(!h1&&vh1.length)h1=vh1[0];if(h1===title)h1='';if(h1)h1=cut(h1,200);"
             "const out=h1?{ok:true,url:location.href,title,h1,readyState:document.readyState,textLength:text.length,text:sliced,truncated:trunc}:{ok:true,url:location.href,title,readyState:document.readyState,textLength:text.length,text:sliced,truncated:trunc};"
             "if(cmp){const hdr='# '+title+' | '+location.href+(trunc?' [trunc]':'');const body=h1?(sliced?('h1: '+h1+'\\n'+sliced):('h1: '+h1)):sliced;out.compact=body?(hdr+'\\n'+body):hdr;}"
@@ -6558,8 +6558,8 @@ static J *resolveElementRectOnConn(Conn *c, const char *selector, bool skipTrans
     bufStr(&js, "(() => { let els = null; try { els = document.querySelectorAll(");
     addStr(&js, selector);
     bufStr(&js, "); } catch(e) { return {ok:false, error:'INVALID_SELECTOR'}; } if (!els || !els.length) return {ok:false, error:'NOT_FOUND'};"
-                "const isOp=(c)=>{if(typeof c.checkVisibility==='function'){try{if(!c.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;}catch(e){}}const st=getComputedStyle(c);return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)!==0;};"
-                "const isLay=(c)=>{if(typeof c.checkVisibility==='function'){try{if(!c.checkVisibility({checkVisibilityCSS:true}))return false;}catch(e){}}const st=getComputedStyle(c);return st.display!=='none'&&st.visibility!=='hidden';};"
+                "const isOp=(c)=>{if(typeof c.checkVisibility==='function'){try{return c.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});}catch(e){}}const st=getComputedStyle(c);return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)!==0;};"
+                "const isLay=(c)=>{if(typeof c.checkVisibility==='function'){try{return c.checkVisibility({checkVisibilityCSS:true});}catch(e){}}const st=getComputedStyle(c);return st.display!=='none'&&st.visibility!=='hidden';};"
                 "let el = null, fb = null; for (let i = 0; i < els.length; i++) { const c = els[i]; const r0 = c.getBoundingClientRect(); if (!(r0 && r0.width > 0 && r0.height > 0)) continue; if (isOp(c)) { el = c; break; }");
     if (!skipTransparent) {
         bufStr(&js, " if (!fb && isLay(c)) fb = c;");
@@ -6648,7 +6648,7 @@ static J *execScreenshotOnConn(Conn *c, const char *outPath, const char *selecto
     } else {
         static const char kShotMetaJs[] =
             "(() => { const dpr = window.devicePixelRatio || 1; const vw = window.innerWidth || 0, vh = window.innerHeight || 0; let small = null;"
-            "const isVis=(el)=>{if(typeof el.checkVisibility==='function'){try{if(!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;}catch(e){}}const st=getComputedStyle(el);return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)!==0;};"
+            "const isVis=(el)=>{if(typeof el.checkVisibility==='function'){try{return el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});}catch(e){}}const st=getComputedStyle(el);return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)!==0;};"
             "if (vw >= 600 && vh >= 400 && document.body) { const kids = document.body.children; const vis = []; let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;"
             "for (let i = 0; i < kids.length && i < 32; i++) { const k = kids[i]; const tag = (k.tagName || '').toUpperCase();"
             "if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK') continue; if (!isVis(k)) continue; const r = k.getBoundingClientRect();"

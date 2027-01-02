@@ -1,19 +1,45 @@
-"""Restrict a benchmark client to one tab. Relay actual Blood responses unchanged."""
+"""Restrict a benchmark client to one tab. Relay actual MCP responses unchanged."""
 import json
+import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 READ = {"read", "snapshot", "screenshot"}
-ACT = {"click", "fill", "press", "select", "check", "uncheck", "click-xy", "drag-xy", "scroll"}
+ACT = {"click", "fill", "press", "select", "check", "uncheck", "click-xy", "drag-xy",
+       "drag", "hover", "scroll", "reload", "wait"}
 FLAGS = {"--main", "--interactive", "--compact", "--diff", "--max", "--rows", "--limit",
          "--find", "--context", "--meta", "--query", "--selector", "--full-page"}
 LOCAL = {"--snapshot", "--heal", "--double", "--css", "--press", "--click", "--set",
-         "--shift", "--alt", "--ctrl", "--meta", "--allow-submit"}
+         "--shift", "--alt", "--ctrl", "--meta", "--allow-submit",
+         "--hold-ms", "--count", "--steps", "--ms", "--wait"}
+
+PW_READ = {"browser_snapshot", "browser_take_screenshot", "browser_find"}
+PW_ACT = {"browser_click", "browser_hover", "browser_drag", "browser_type", "browser_fill_form",
+          "browser_select_option", "browser_press_key", "browser_mouse_move_xy",
+          "browser_mouse_click_xy", "browser_mouse_drag_xy", "browser_mouse_down",
+          "browser_mouse_up", "browser_mouse_wheel", "browser_wait_for", "browser_handle_dialog",
+          "browser_navigate"}
 
 
-def allowed(params, live):
-    if not isinstance(params, dict) or params.get("name") != "browser":
+def allowed(params, live, arm="blood", task_url=""):
+    if not isinstance(params, dict):
+        return False
+    if arm == "playwright":
+        name = params.get("name")
+        data = params.get("arguments")
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            return False
+        if live:
+            return name in PW_READ
+        if name == "browser_navigate":
+            # Only allow reloading the exact task page, never navigating elsewhere.
+            return bool(task_url) and data.get("url") == task_url
+        return name in (PW_READ | PW_ACT)
+    if params.get("name") != "browser":
         return False
     data = params.get("arguments")
     if not isinstance(data, dict) or data.keys() - {"backend", "args", "timeoutSec"}:
@@ -25,46 +51,95 @@ def allowed(params, live):
         return False
     if a[0] == "screenshot":
         return a[2:] in (["view.png"], ["view.png", "--full-page"])
+    if a[0] == "wait":
+        # Only allow bounded sleep (`wait active --ms N`), never arbitrary JS evaluation.
+        return len(a) == 4 and a[2] == "--ms" and a[3].isdigit() and 1 <= int(a[3]) <= 30000
     if any(v.startswith("--") and v not in (FLAGS if live else FLAGS | LOCAL) for v in a[2:]):
         return False
-    if "--allow-submit" in a and (a[0] != "click" or not a[2].startswith("@e")):
+    if "--allow-submit" in a and (a[0] != "click" or len(a) < 3 or not a[2].startswith("@e")):
         return False
     return True
 
 
 def main():
-    live = sys.argv[1] == "live"
-    with subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as blood:
+    args = sys.argv[1:]
+    arm = "blood"
+    if len(args) >= 2 and args[0] == "--arm":
+        arm = args[1]
+        args = args[2:]
+    live = args[0] == "live"
+    task_url = os.environ.get("BENCH_TASK_URL", "")
+    lock = threading.Lock()
+    out_lock = threading.Lock()
+    pending = {}
+
+    def emit(obj):
+        with out_lock:
+            print(json.dumps(obj), flush=True)
+
+    with subprocess.Popen(args[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+        def pump_stdout():
+            for raw in server.stdout:
+                if not raw.strip():
+                    continue
+                response = json.loads(raw)
+                # Forward notifications and server-initiated requests (e.g. roots/list) immediately.
+                if "method" in response or "id" not in response:
+                    emit(response)
+                    continue
+                rid = response["id"]
+                with lock:
+                    info = pending.pop(rid, None)
+                if info is not None:
+                    method, op_name = info
+                    result = response.get("result", {})
+                    if method == "tools/list" and isinstance(result, dict) and isinstance(result.get("tools"), list):
+                        if arm == "playwright":
+                            keep = PW_READ if live else (PW_READ | PW_ACT)
+                            result["tools"] = [t for t in result["tools"] if t["name"] in keep]
+                        else:
+                            result["tools"] = [t for t in result["tools"] if t["name"] == "browser"]
+                    if method == "tools/call" and op_name and isinstance(result, dict) and result.get("content") and not result.get("isError"):
+                        with Path(".calls").open("a") as out:
+                            print(op_name, file=out)
+                emit(response)
+
+        reader = threading.Thread(target=pump_stdout, daemon=True)
+        reader.start()
         try:
             for line in sys.stdin.buffer:
+                if not line.strip():
+                    continue
                 message = json.loads(line)
                 method = message.get("method")
+                if method is None or method in ("notifications/initialized", "notifications/cancelled") or "id" not in message:
+                    server.stdin.write(line)
+                    server.stdin.flush()
+                    continue
                 call = method == "tools/call"
-                if method in ("notifications/initialized", "notifications/cancelled"):
-                    blood.stdin.write(line)
-                    blood.stdin.flush()
-                    continue
                 if method not in ("initialize", "ping", "tools/list") and not (
-                        call and allowed(message.get("params"), live)):
-                    if "id" in message:
-                        print(json.dumps(dict(jsonrpc="2.0", id=message["id"],
-                              error=dict(code=-32602, message="Outside the benchmark tool policy"))), flush=True)
+                        call and allowed(message.get("params"), live, arm=arm, task_url=task_url)):
+                    emit(dict(jsonrpc="2.0", id=message["id"],
+                              error=dict(code=-32602, message="Outside the benchmark tool policy")))
                     continue
-                blood.stdin.write(line)
-                blood.stdin.flush()
-                response = json.loads(blood.stdout.readline())
-                if response["id"] != message["id"]:
-                    raise ValueError("Unexpected response from Blood")
-                result = response.get("result", {})
-                if method == "tools/list":
-                    result["tools"] = [t for t in result["tools"] if t["name"] == "browser"]
-                if call and result.get("content") and not result.get("isError"):
-                    with Path(".calls").open("a") as out:
-                        print(message["params"]["arguments"]["args"][0], file=out)
-                print(json.dumps(response), flush=True)
+                op_name = None
+                if call:
+                    params = message.get("params") or {}
+                    op_name = params.get("name") if arm == "playwright" else params["arguments"]["args"][0]
+                with lock:
+                    pending[message["id"]] = (method, op_name)
+                server.stdin.write(line)
+                server.stdin.flush()
         finally:
-            blood.stdin.close()
-            blood.stdout.close()
+            try:
+                server.stdin.close()
+            except Exception:
+                pass
+            reader.join(timeout=5)
+            try:
+                server.stdout.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

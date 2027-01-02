@@ -29,7 +29,7 @@ priv fn can_pipe_write(p: Pool, r: Request) -> bool {
     if i + 1 >= r.args.len() || (i == 2 && r.args[1].is_empty()) { return false }
     if !r.args[i + 1].starts_with("id:") || r.args[i + 1].len() <= 3 { return false }
     match r.args[i] {
-        "click" | "fill" | "press" | "select" | "check" | "uncheck" => true,
+        "click" | "fill" | "press" | "select" | "check" | "uncheck" | "hover" | "scroll" => true,
         _ => false,
     }
 }

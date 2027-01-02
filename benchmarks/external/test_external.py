@@ -43,10 +43,28 @@ class Policy(unittest.TestCase):
 
     def test_screenshot_paths(self):
         for key in ("filePath", "file_path", "path", "unknown"):
-            for path in ("view.png", "./view.png", "../view.png", "bad.png", None):
+            for path in ("view.png", "./view.png", "page-1.png", "../view.png", "bad.txt", None):
                 part = dict(tool="read", state=dict(input={key: path}))
                 self.assertEqual(run.image_read(part, Path.cwd()),
-                                 key != "unknown" and path in ("view.png", "./view.png"))
+                                 key != "unknown" and path in ("view.png", "./view.png", "page-1.png"))
+
+    def test_new_primitives_and_playwright_policy(self):
+        self.assertTrue(gate.allowed(request("hover", "active", "@e1", "--snapshot", "--diff"), False))
+        self.assertTrue(gate.allowed(request("drag", "active", "@e1", "@e2"), False))
+        self.assertTrue(gate.allowed(request("click", "active", "@e1", "--hold-ms", "3000"), False))
+        self.assertTrue(gate.allowed(request("wait", "active", "--ms", "10500"), False))
+        self.assertFalse(gate.allowed(request("wait", "active", "window.secret"), False))
+        self.assertFalse(gate.allowed(request("wait", "active", "--ms", "99999"), False))
+        self.assertFalse(gate.allowed(request("hover", "active", "@e1"), True))
+        # Playwright policy parity
+        self.assertTrue(gate.allowed({"name": "browser_snapshot", "arguments": {}}, True, arm="playwright"))
+        self.assertFalse(gate.allowed({"name": "browser_click", "arguments": {}}, True, arm="playwright"))
+        self.assertFalse(gate.allowed({"name": "browser_evaluate", "arguments": {}}, False, arm="playwright"))
+        self.assertFalse(gate.allowed({"name": "browser_run_code_unsafe", "arguments": {}}, False, arm="playwright"))
+        self.assertTrue(gate.allowed({"name": "browser_navigate", "arguments": {"url": "http://127.0.0.1:9/patience"}},
+                                     False, arm="playwright", task_url="http://127.0.0.1:9/patience"))
+        self.assertFalse(gate.allowed({"name": "browser_navigate", "arguments": {"url": "http://127.0.0.1:9/other"}},
+                                      False, arm="playwright", task_url="http://127.0.0.1:9/patience"))
 
 
 class Verification(unittest.TestCase):

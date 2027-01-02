@@ -2602,6 +2602,7 @@ static J *readTabEx(Conn *c, long long max, bool links, bool forms, bool buttons
             "const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
             "const title=fix(document.title||''),sliced=cut(text,max),trunc=text.length>max;"
             "const out={ok:true,url:location.href,title,readyState:document.readyState,textLength:text.length,text:sliced,truncated:trunc};"
+            "const hs=document.querySelectorAll('h1');for(let i=0;i<hs.length&&i<16;i++){const h=hs[i];const st=getComputedStyle(h);if(st.display==='none'||st.visibility==='hidden')continue;const r=h.getBoundingClientRect();if(!(r.width>0&&r.height>0))continue;const ht=fix((h.innerText||h.textContent||'').replace(/\\s+/g,' ').trim());if(ht){if(ht!==title)out.h1=cut(ht,200);break;}}"
             "if(cmp){const hdr='# '+title+' | '+location.href+(trunc?' [trunc]':'');out.compact=sliced?(hdr+'\\n'+sliced):hdr;}"
             "return out;"
             "})()");
@@ -4121,21 +4122,23 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     static const char *const fReadAll[] = {"--max", "--max-text", "--compact", NULL};
     static const char *const fSnap[] = {"--max", "--max-text", "--max-refs", "--compact", "--diff", "--interactive", "--interactive-only", "--selector", "--scope", "--main", "--query", NULL};
     static const char *const fSnapAll[] = {"--max", "--max-text", "--max-refs", "--compact", "--interactive", "--interactive-only", NULL};
-    static const char *const fClick[] = {"--css", "--selector", "--scope", "--text", "--strict", "--heal", "--double", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
+    static const char *const fClick[] = {"--css", "--selector", "--scope", "--text", "--strict", "--heal", "--double", "--count", "--hold-ms", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
+    static const char *const fHover[] = {"--css", "--selector", "--scope", "--text", "--strict", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
+    static const char *const fDrag[] = {"--css", "--steps", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fSelect[] = {"--css", "--selector", "--scope", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fFill[] = {"--click", "--press", "--set", "--css", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fBatch[] = {"--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", "--done-when", "--checkpoint", NULL};
     static const char *const fInspectResume[] = {"--compact", NULL};
     static const char *const fResume[] = {"--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", "--done-when", NULL};
-    static const char *const fPress[] = {"--allow-submit", "--meta", "--ctrl", "--alt", "--shift", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
-    static const char *const fScroll[] = {"--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
+    static const char *const fPress[] = {"--allow-submit", "--meta", "--ctrl", "--alt", "--shift", "--count", "--hold-ms", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
+    static const char *const fScroll[] = {"--selector", "--scope", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fOpen[] = {"--wait", "--fast", "--snapshot", "--read", "--meta", "--compact", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--selector", "--scope", "--rows", "--limit", "--main", "--find", "--grep", "--context", "--links", "--forms", "--buttons", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fNav[] = {"--wait", "--fast", "--snapshot", "--read", "--meta", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--selector", "--scope", "--rows", "--limit", "--main", "--find", "--grep", "--context", "--links", "--forms", "--buttons", "--settle", "--wait-until", "--timeout", NULL};
     static const char *const fClose[] = {"--force", NULL};
     static const char *const fParallel[] = {"--allow-submit", "--compact", "--timeout", NULL};
-    static const char *const fWait[] = {"--timeout", NULL};
+    static const char *const fWait[] = {"--ms", "--timeout", NULL};
     static const char *const fScreenshot[] = {"--selector", "--full-page", "--timeout", NULL};
-    static const char *const fClickXY[] = {"--selector", "--double", "--right", "--allow-submit", "--timeout", NULL};
+    static const char *const fClickXY[] = {"--selector", "--double", "--right", "--hold-ms", "--allow-submit", "--timeout", NULL};
     static const char *const fDragXY[] = {"--selector", "--steps", "--allow-submit", "--timeout", NULL};
     static const char *const fObstacles[] = {"--timeout", NULL};
     static const char *const fDismiss[] = {"--allow-submit", "--timeout", NULL};
@@ -4150,6 +4153,8 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     else if (!strcmp(cmd, "snapshot")) allowed = fSnap;
     else if (!strcmp(cmd, "snapshot-all")) allowed = fSnapAll;
     else if (!strcmp(cmd, "click")) allowed = fClick;
+    else if (!strcmp(cmd, "hover")) allowed = fHover;
+    else if (!strcmp(cmd, "drag")) allowed = fDrag;
     else if (!strcmp(cmd, "select") || !strcmp(cmd, "check") || !strcmp(cmd, "uncheck")) allowed = fSelect;
     else if (!strcmp(cmd, "fill")) allowed = fFill;
     else if (!strcmp(cmd, "batch")) allowed = fBatch;
@@ -4157,7 +4162,7 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     else if (!strcmp(cmd, "resume")) allowed = fResume;
     else if (!strcmp(cmd, "press")) allowed = fPress;
     else if (!strcmp(cmd, "open")) allowed = fOpen;
-    else if (!strcmp(cmd, "navigate") || !strcmp(cmd, "goto")) allowed = fNav;
+    else if (!strcmp(cmd, "navigate") || !strcmp(cmd, "goto") || !strcmp(cmd, "reload")) allowed = fNav;
     else if (!strcmp(cmd, "close")) allowed = fClose;
     else if (!strcmp(cmd, "parallel")) allowed = fParallel;
     else if (!strcmp(cmd, "wait")) allowed = fWait;
@@ -4213,12 +4218,13 @@ static void printUsage(void) {
         "Commands: launch [--headless] [--profile DIR] [url], status, stop, pipe,\n"
         "          tabs [--compact | --resolve TARGET... (pin as id:ID)], read [--selector CSS] [--rows CSS] [--limit N] [--main] [--meta] [--find STR] [--context N] [--compact], read-all [--compact],\n"
         "          snapshot [--selector CSS] [--main] [--query STR] [--compact] [--diff], snapshot-all [--compact],\n"
-        "          click [--css] [--double] [--heal] [--compact] [--snapshot], select <t> <q> <opt> [--snapshot], check/uncheck <t> <q> [--snapshot],\n"
+        "          click [--css] [--double] [--count N] [--hold-ms MS] [--heal] [--compact] [--snapshot], hover <t> <q> [--snapshot], drag <t> <from> <to> [--steps 10] [--snapshot],\n"
+        "          select <t> <q> <opt> [--snapshot], check/uncheck <t> <q> [--snapshot],\n"
         "          fill [<json>|--set K=V] [--press KEY] [--click Q] [--snapshot],\n"
-        "          press [--meta|--ctrl|--alt|--shift] [--snapshot], scroll [--snapshot], batch [--done-when JSON] [--checkpoint ID] [--compact] [--snapshot], inspect-resume <id>, resume <id>, parallel [--compact], eval, wait,\n"
-        "          screenshot [--selector CSS] [--full-page], click-xy, drag-xy (activates hidden tabs), obstacles, dismiss [--allow-submit],\n"
+        "          press [--meta|--ctrl|--alt|--shift] [--count N] [--hold-ms MS] [--snapshot], scroll <t> <dir|px|@eN|sel> [px] [--selector CSS] [--snapshot], batch [--done-when JSON] [--checkpoint ID] [--compact] [--snapshot], inspect-resume <id>, resume <id>, parallel [--compact], eval, wait [<expr>|--ms MS],\n"
+        "          screenshot [--selector CSS] [--full-page], click-xy [--hold-ms MS], drag-xy (activates hidden tabs), obstacles, dismiss [--allow-submit],\n"
         "          open [--wait] [--fast] [--snapshot|--read [--main] [--rows CSS] [--find STR] [--meta] [--compact]],\n"
-        "          navigate [--wait] [--fast] [--snapshot|--read [--main] [--rows CSS] [--find STR] [--meta] [--compact]], close\n"
+        "          navigate/reload [--wait] [--fast] [--snapshot|--read [--main] [--rows CSS] [--find STR] [--meta] [--compact]], close\n"
         "Options:  --settle immediate|adaptive, --wait-until STR, --timeout SEC\n"
         "Connects to Chrome/Chromium over CDP WebSockets (--remote-debugging-port).\n";
     outWrite(u, strlen(u));
@@ -4242,17 +4248,20 @@ static void printSubcmdHelp(const char *cmd) {
     else if (!strcmp(cmd, "inspect-resume")) u = "Usage: chrome-ctl inspect-resume <checkpoint-id> [--compact]\nInspects saved batch progress without sending browser input.\n";
     else if (!strcmp(cmd, "resume")) u = "Usage: chrome-ctl resume <checkpoint-id> [--allow-submit] [--done-when JSON] [--compact] [--snapshot [--interactive] [--compact] [--diff]] [--timeout SEC]\nResumes only uncompleted steps (or re-checks done-when) from a saved checkpoint.\n";
     else if (!strcmp(cmd, "drag-xy")) u = "Usage: chrome-ctl drag-xy <target> <x1> <y1> <x2> <y2> [--selector CSS] [--steps 10] [--allow-submit] [--timeout SEC]\n";
-    else if (!strcmp(cmd, "click-xy")) u = "Usage: chrome-ctl click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--allow-submit] [--timeout SEC]\n";
+    else if (!strcmp(cmd, "drag")) u = "Usage: chrome-ctl drag <target> <from> <to> [--css] [--steps 10] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]] [--timeout SEC]\n";
+    else if (!strcmp(cmd, "hover")) u = "Usage: chrome-ctl hover <target> (<@eN|text|css>|--selector CSS) [--css] [--selector CSS] [--text] [--strict] [--snapshot [--interactive] [--compact] [--diff]] [--timeout SEC]\n";
+    else if (!strcmp(cmd, "click-xy")) u = "Usage: chrome-ctl click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--hold-ms MS] [--allow-submit] [--timeout SEC]\n";
     else if (!strcmp(cmd, "screenshot")) u = "Usage: chrome-ctl screenshot <target> <out.png> [--selector CSS] [--full-page] [--timeout SEC]\n";
     else if (!strcmp(cmd, "select")) u = "Usage: chrome-ctl select <target> <@eN|query|css> <option> [--css] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]]\n";
     else if (!strcmp(cmd, "check") || !strcmp(cmd, "uncheck")) u = "Usage: chrome-ctl check|uncheck <target> <@eN|query|css> [--css] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]]\n";
     else if (!strcmp(cmd, "read") || !strcmp(cmd, "text")) u = "Usage: chrome-ctl read <target> [--selector CSS|--rows CSS [--limit 50]|--main] [--find \"a|b\" [--context 2]] [--meta] [--links] [--forms] [--buttons] [--max 12000] [--compact]\n";
     else if (!strcmp(cmd, "snapshot")) u = "Usage: chrome-ctl snapshot <target> [--interactive] [--compact] [--diff] [--selector CSS|--main] [--query STR] [--max 4000] [--max-refs 150]\n";
-    else if (!strcmp(cmd, "click")) u = "Usage: chrome-ctl click <target> (<@eN|text|css>|--selector CSS) [--css] [--selector CSS] [--text] [--strict] [--heal] [--double] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]] [--wait-until STR]\n";
+    else if (!strcmp(cmd, "click")) u = "Usage: chrome-ctl click <target> (<@eN|text|css>|--selector CSS) [--css] [--selector CSS] [--text] [--strict] [--heal] [--double] [--count N] [--hold-ms MS] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]] [--wait-until STR]\n";
     else if (!strcmp(cmd, "fill")) u = "Usage: chrome-ctl fill <target> (<json|->|--set K=V ...) [--press KEY] [--click Q] [--css] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]]\n";
-    else if (!strcmp(cmd, "press")) u = "Usage: chrome-ctl press <target> <key> [selector] [--meta|--ctrl|--alt|--shift] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]]\n";
-    else if (!strcmp(cmd, "scroll")) u = "Usage: chrome-ctl scroll <target> <down|up|px|@eN|selector> [--snapshot [--interactive] [--compact] [--diff]]\n";
-    else if (!strcmp(cmd, "wait")) u = "Usage: chrome-ctl wait <target> <js-expr> [--timeout 15]\n";
+    else if (!strcmp(cmd, "press")) u = "Usage: chrome-ctl press <target> <key|Control+Shift+Y> [selector] [--meta|--ctrl|--alt|--shift] [--count N] [--hold-ms MS] [--allow-submit] [--snapshot [--interactive] [--compact] [--diff]]\n";
+    else if (!strcmp(cmd, "scroll")) u = "Usage: chrome-ctl scroll <target> <down|up|left|right|top|bottom|start|end|px|@eN|selector> [px] [--selector CSS] [--snapshot [--interactive] [--compact] [--diff]]\n";
+    else if (!strcmp(cmd, "wait")) u = "Usage: chrome-ctl wait <target> (<js-expr>|--ms MS) [--timeout 15]\n";
+    else if (!strcmp(cmd, "reload")) u = "Usage: chrome-ctl reload <target> [--wait] [--fast] [--snapshot|--read [--main|--selector CSS|--rows CSS [--limit 50]] [--find STR] [--context 2] [--meta] [--compact] [--diff]]\n";
     else if (!strcmp(cmd, "parallel")) u = "Usage: chrome-ctl parallel <json-array|-> [--allow-submit] [--compact] [--timeout SEC]\nOps: open, navigate, read, snapshot, eval, wait, click, fill, batch\n";
     else if (!strcmp(cmd, "open")) u = "Usage: chrome-ctl open <url> [--wait] [--fast] [--snapshot|--read [--main|--selector CSS|--rows CSS [--limit 50]] [--find STR] [--context 2] [--meta] [--compact]]\n";
     else if (!strcmp(cmd, "navigate") || !strcmp(cmd, "goto")) u = "Usage: chrome-ctl navigate <target> <url> [--wait] [--fast] [--snapshot|--read [--main|--selector CSS|--rows CSS [--limit 50]] [--find STR] [--context 2] [--meta] [--compact] [--diff]]\n";
@@ -4510,7 +4519,7 @@ static bool isAsyncBatchOp(const char *op) {
 
 static double jNumVal(const J *obj, const char *k);
 static J *execScreenshotOnConn(Conn *c, const char *outPath, const char *selector, bool fullPage, bool *connOkOut);
-static J *execClickXYOnConn(Conn *c, double x, double y, const char *selector, bool isDouble, bool isRight, bool allowSubmit, int *failCodeOut, bool *connOkOut);
+static J *execClickXYOnConn(Conn *c, double x, double y, const char *selector, bool isDouble, bool isRight, long long holdMs, bool allowSubmit, int *failCodeOut, bool *connOkOut);
 static J *execDragXYOnConn(Conn *c, double x1, double y1, double x2, double y2, const char *selector, int steps, bool allowSubmit, int *failCodeOut, bool *connOkOut);
 
 static bool batchHasAsyncStep(const J *st) {
@@ -5484,7 +5493,7 @@ static J *execBatchOnConn(Conn *c, const J *tab, double defaultTimeout, const J 
             J *cr = execClickXYOnConn(c, jNumVal(step, "x"), jNumVal(step, "y"),
                                       (selN && selN->type == J_STR && selN->n > 0) ? selN->s : NULL,
                                       jStrictBool(step, "double") || jStrictBool(step, "doubleClick"),
-                                      jStrictBool(step, "right"), stepAllow, &fc, &stepConnOk);
+                                      jStrictBool(step, "right"), 0, stepAllow, &fc, &stepConnOk);
             if (!stepConnOk) connOk = false;
             if (!cr) {
                 const char *emsg = gErr ? gErr : "click-xy failed";
@@ -6521,7 +6530,113 @@ static int cmdScreenshot(const Client *cl, const char *target, const char *outPa
     return show(out);
 }
 
-static J *execClickXYOnConn(Conn *c, double x, double y, const char *selector, bool isDouble, bool isRight, bool allowSubmit, int *failCodeOut, bool *connOkOut) {
+static bool sleepBounded(double deadline, long long ms) {
+    if (ms <= 0) return true;
+    double end = now() + (double)ms / 1000.0;
+    while (true) {
+        double t = now();
+        if (t >= end) return true;
+        if (deadline > 0 && t >= deadline) return false;
+        double step = end - t;
+        if (deadline > 0 && deadline - t < step) step = deadline - t;
+        if (step > 0.025) step = 0.025;
+        if (step > 0) nap(step);
+    }
+}
+
+static bool dispatchCdpKey(Conn *c, const char *type, const char *key, const char *code, int vk, int mods, const char *text) {
+    Buf p = {0};
+    bufFmt(&p, "{\"type\": "); addStr(&p, type);
+    bufStr(&p, ", \"key\": "); addStr(&p, key);
+    bufStr(&p, ", \"code\": "); addStr(&p, code);
+    bufFmt(&p, ", \"windowsVirtualKeyCode\": %d, \"nativeVirtualKeyCode\": %d, \"modifiers\": %d", vk, vk, mods);
+    if (text && *text) {
+        bufStr(&p, ", \"text\": "); addStr(&p, text);
+        bufStr(&p, ", \"unmodifiedText\": "); addStr(&p, text);
+    }
+    bufStr(&p, "}");
+    J *r = cdpCall(c, "Input.dispatchKeyEvent", p.p, p.n);
+    free(p.p);
+    return r != NULL;
+}
+
+static void mapCdpKey(const char *rawKey, bool shift, bool hasNonShiftMod,
+                      char *outKey, size_t ksz, char *outCode, size_t csz, int *outVk,
+                      char *outText, size_t tsz) {
+    outText[0] = '\0';
+    *outVk = 0;
+    struct KeyDef { const char *name; const char *key; const char *code; int vk; const char *text; };
+    static const struct KeyDef table[] = {
+        {"Enter", "Enter", "Enter", 13, "\r"},
+        {"Escape", "Escape", "Escape", 27, ""},
+        {"Esc", "Escape", "Escape", 27, ""},
+        {"Tab", "Tab", "Tab", 9, ""},
+        {"Backspace", "Backspace", "Backspace", 8, ""},
+        {"Delete", "Delete", "Delete", 46, ""},
+        {"Space", " ", "Space", 32, " "},
+        {" ", " ", "Space", 32, " "},
+        {"ArrowUp", "ArrowUp", "ArrowUp", 38, ""},
+        {"ArrowDown", "ArrowDown", "ArrowDown", 40, ""},
+        {"ArrowLeft", "ArrowLeft", "ArrowLeft", 37, ""},
+        {"ArrowRight", "ArrowRight", "ArrowRight", 39, ""},
+        {"Home", "Home", "Home", 36, ""},
+        {"End", "End", "End", 35, ""},
+        {"PageUp", "PageUp", "PageUp", 33, ""},
+        {"PageDown", "PageDown", "PageDown", 34, ""},
+        {"Control", "Control", "ControlLeft", 17, ""},
+        {"Shift", "Shift", "ShiftLeft", 16, ""},
+        {"Alt", "Alt", "AltLeft", 18, ""},
+        {"Meta", "Meta", "MetaLeft", 91, ""},
+        {NULL, NULL, NULL, 0, NULL}
+    };
+    for (int i = 0; table[i].name; i++) {
+        if (!strcmp(rawKey, table[i].name)) {
+            snprintf(outKey, ksz, "%s", table[i].key);
+            snprintf(outCode, csz, "%s", table[i].code);
+            *outVk = table[i].vk;
+            if (!hasNonShiftMod && table[i].text[0]) snprintf(outText, tsz, "%s", table[i].text);
+            return;
+        }
+    }
+    if (rawKey[0] == 'F' && rawKey[1] >= '1' && rawKey[1] <= '9') {
+        long fn = strtol(rawKey + 1, NULL, 10);
+        if (fn >= 1 && fn <= 12) {
+            snprintf(outKey, ksz, "%s", rawKey);
+            snprintf(outCode, csz, "%s", rawKey);
+            *outVk = 111 + (int)fn;
+            return;
+        }
+    }
+    if (strlen(rawKey) == 1) {
+        unsigned char ch = (unsigned char)rawKey[0];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+            char upper = (char)(ch >= 'a' ? (ch - 'a' + 'A') : ch);
+            char lower = (char)(ch >= 'A' && ch <= 'Z' ? (ch - 'A' + 'a') : ch);
+            char emit = shift ? upper : lower;
+            snprintf(outKey, ksz, "%c", emit);
+            snprintf(outCode, csz, "Key%c", upper);
+            *outVk = (int)upper;
+            if (!hasNonShiftMod) snprintf(outText, tsz, "%c", emit);
+            return;
+        }
+        if (ch >= '0' && ch <= '9') {
+            snprintf(outKey, ksz, "%c", (char)ch);
+            snprintf(outCode, csz, "Digit%c", (char)ch);
+            *outVk = (int)ch;
+            if (!hasNonShiftMod) snprintf(outText, tsz, "%c", (char)ch);
+            return;
+        }
+        snprintf(outKey, ksz, "%c", (char)ch);
+        snprintf(outCode, csz, "%c", (char)ch);
+        *outVk = (int)ch;
+        if (!hasNonShiftMod) snprintf(outText, tsz, "%c", (char)ch);
+        return;
+    }
+    snprintf(outKey, ksz, "%s", rawKey);
+    snprintf(outCode, csz, "%s", rawKey);
+}
+
+static J *execClickXYOnConn(Conn *c, double x, double y, const char *selector, bool isDouble, bool isRight, long long holdMs, bool allowSubmit, int *failCodeOut, bool *connOkOut) {
     if (failCodeOut) *failCodeOut = 2;
     if (connOkOut) *connOkOut = true;
     ensureTabVisibleForInput(c);
@@ -6556,19 +6671,37 @@ static J *execClickXYOnConn(Conn *c, double x, double y, const char *selector, b
             if (connOkOut) *connOkOut = false;
             return NULL;
         }
-        ok = dispatchCdpMouse(c, "mousePressed", vx, vy, btn, btnMask, k) &&
-             dispatchCdpMouse(c, "mouseReleased", vx, vy, btn, 0, k);
+        ok = dispatchCdpMouse(c, "mousePressed", vx, vy, btn, btnMask, k);
+        if (ok) {
+            bool holdOk = true;
+            if (holdMs > 0) {
+                double releaseReserve = (c->deadline > 0) ? (c->deadline - 0.25) : 0;
+                holdOk = sleepBounded(releaseReserve, holdMs);
+            }
+            double savedDl = c->deadline;
+            if (!holdOk && savedDl > 0) c->deadline = now() + 0.5;
+            bool relOk = dispatchCdpMouse(c, "mouseReleased", vx, vy, btn, 0, k);
+            c->deadline = savedDl;
+            if (!holdOk) {
+                setErr("click-xy hold timed out after deadline");
+                ok = false;
+            } else {
+                ok = relOk;
+            }
+        }
     }
     if (!ok) { if (connOkOut) *connOkOut = false; return NULL; }
     Buf resBuf = {0};
-    bufFmt(&resBuf, "{\"ok\": true, \"action\": \"click-xy\", \"x\": %.2f, \"y\": %.2f, \"viewportX\": %.2f, \"viewportY\": %.2f, \"double\": %s, \"right\": %s}",
+    bufFmt(&resBuf, "{\"ok\": true, \"action\": \"click-xy\", \"x\": %.2f, \"y\": %.2f, \"viewportX\": %.2f, \"viewportY\": %.2f, \"double\": %s, \"right\": %s",
            x, y, vx, vy, boolText(isDouble), boolText(isRight));
+    if (holdMs > 0) bufFmt(&resBuf, ", \"holdMs\": %lld", holdMs);
+    bufStr(&resBuf, "}");
     J *out = jParse(resBuf.p, resBuf.n);
     free(resBuf.p);
     return out;
 }
 
-static int cmdClickXY(const Client *cl, const char *target, double x, double y, const char *selector, bool isDouble, bool isRight, bool allowSubmit, double timeout) {
+static int cmdClickXY(const Client *cl, const char *target, double x, double y, const char *selector, bool isDouble, bool isRight, long long holdMs, bool allowSubmit, double timeout) {
     double dl = now() + timeout;
     Conn c; bool borrowed = false;
     J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
@@ -6577,7 +6710,7 @@ static int cmdClickXY(const Client *cl, const char *target, double x, double y, 
     clearDismissedDialogs(&c);
     ensurePageEnabledPipelined(&c);
     int fc = 2; bool connOk = true;
-    J *out = execClickXYOnConn(&c, x, y, selector, isDouble, isRight, allowSubmit, &fc, &connOk);
+    J *out = execClickXYOnConn(&c, x, y, selector, isDouble, isRight, holdMs, allowSubmit, &fc, &connOk);
     if (out) attachDismissedDialogs(&c, out);
     finishTabConn(cl, tab, &c, borrowed, connOk);
     if (!out) return failCode(fc);
@@ -6670,6 +6803,392 @@ static int cmdDragXY(const Client *cl, const char *target, double x1, double y1,
     return show(out);
 }
 
+static int cmdHover(const Client *cl, const char *target, const char *qArg, bool useCss, bool literalText, bool strict,
+                    const Buf *snapJs, bool wantSnap, bool compact, SettleMode settleMode, double timeout) {
+    double dl = now() + timeout;
+    Conn c; bool borrowed = false;
+    J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+    if (!tab) return fail();
+    c.deadline = dl;
+    clearDismissedDialogs(&c);
+    ensurePageEnabledPipelined(&c);
+    ensureTabVisibleForInput(&c);
+    bool doSettle = wantSnap && settleMode == SETTLE_ADAPTIVE;
+    if (doSettle) {
+        (void)evalJs(&c, CHROME_SETTLE_ARM_JS, strlen(CHROME_SETTLE_ARM_JS));
+        free(gErr); gErr = NULL;
+    }
+    Buf locCall = {0};
+    bufStr(&locCall, "window.__sctl.locateForOs("); addStr(&locCall, qArg);
+    bufFmt(&locCall, ", %s, false, {\"literalText\": %s, \"strict\": %s, \"dispatchHover\": true})",
+           boolText(useCss), boolText(literalText), boolText(strict));
+    J *loc = evalRuntimeJsonOnConn(&c, &locCall);
+    free(locCall.p);
+    if (!loc || loc->type != J_OBJ) {
+        finishTabConn(cl, tab, &c, borrowed, false);
+        return fail();
+    }
+    if (!jTruthy(jGet(loc, "ok"))) {
+        attachDismissedDialogs(&c, loc);
+        finishTabConn(cl, tab, &c, borrowed, true);
+        printJson(loc);
+        return 3;
+    }
+    double vx = jNumVal(loc, "vx"), vy = jNumVal(loc, "vy");
+    bool ok = dispatchCdpMouse(&c, "mouseMoved", vx, vy, "none", 0, 0);
+    if (!ok) {
+        finishTabConn(cl, tab, &c, borrowed, false);
+        return fail();
+    }
+    J *out = jNew(J_OBJ);
+    jSet(out, "ok", jBool(true));
+    jSet(out, "action", jStr("hover"));
+    jSet(out, "hovered", jStr(jText(jGet(loc, "label"))));
+    jSet(out, "tag", jStr(jText(jGet(loc, "tag"))));
+    jSet(out, "vx", jCopy(jGet(loc, "vx")));
+    jSet(out, "vy", jCopy(jGet(loc, "vy")));
+    if (wantSnap && snapJs && snapJs->n > 0) {
+        if (doSettle) {
+            double rem = dl - now();
+            if (rem > 0.05) (void)waitChromeSettle(&c, rem < 2.0 ? rem : 2.0);
+            free(gErr); gErr = NULL;
+        }
+        J *snap = evalRuntimeJsonOnConn(&c, snapJs);
+        if (snap && snap->type == J_OBJ) jSet(out, "snapshot", snap);
+        else jSet(out, "snapshotError", jStr(gErr ? gErr : "snapshot failed"));
+    }
+    attachDismissedDialogs(&c, out);
+    finishTabConn(cl, tab, &c, borrowed, true);
+    if (wantSnap) enforceRequestedSnapshot(out);
+    if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+    if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        Buf lead = {0}; bufStr(&lead, "hovered:"); bufStr(&lead, jText(jGet(out, "hovered")));
+        int rc = showCompactActionSnap(out, lead.p);
+        free(lead.p);
+        return rc;
+    }
+    return showOk(out);
+}
+
+static int cmdDrag(const Client *cl, const char *target, const char *fromArg, const char *toArg, bool useCss, int steps,
+                   bool allowSubmit, const Buf *snapJs, bool wantSnap, bool compact, double timeout) {
+    double dl = now() + timeout;
+    Conn c; bool borrowed = false;
+    J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+    if (!tab) return fail();
+    c.deadline = dl;
+    clearDismissedDialogs(&c);
+    ensurePageEnabledPipelined(&c);
+    ensureTabVisibleForInput(&c);
+    Buf pairCall = {0};
+    bufStr(&pairCall, "window.__sctl.locatePairForOs("); addStr(&pairCall, fromArg);
+    bufStr(&pairCall, ", "); addStr(&pairCall, toArg);
+    bufFmt(&pairCall, ", %s)", boolText(useCss));
+    J *pr = evalRuntimeJsonOnConn(&c, &pairCall);
+    free(pairCall.p);
+    if (!pr || pr->type != J_OBJ) {
+        finishTabConn(cl, tab, &c, borrowed, false);
+        return fail();
+    }
+    if (!jTruthy(jGet(pr, "ok"))) {
+        attachDismissedDialogs(&c, pr);
+        finishTabConn(cl, tab, &c, borrowed, true);
+        printJson(pr);
+        return 3;
+    }
+    J *fromObj = jGet(pr, "from");
+    J *toObj = jGet(pr, "to");
+    double x1 = jNumVal(fromObj, "vx"), y1 = jNumVal(fromObj, "vy");
+    double x2 = jGet(pr, "dropX") ? jNumVal(pr, "dropX") : jNumVal(toObj, "vx");
+    double y2 = jGet(pr, "dropY") ? jNumVal(pr, "dropY") : jNumVal(toObj, "vy");
+    int fc = 2; bool connOk = true;
+    J *out = execDragXYOnConn(&c, x1, y1, x2, y2, NULL, steps, allowSubmit, &fc, &connOk);
+    if (!out) {
+        finishTabConn(cl, tab, &c, borrowed, connOk);
+        return failCode(fc);
+    }
+    if (jTruthy(jGet(out, "ok"))) {
+        jSet(out, "action", jStr("drag"));
+        if (jGet(pr, "fromLabel")) jSet(out, "fromLabel", jCopy(jGet(pr, "fromLabel")));
+        if (jGet(pr, "toLabel")) jSet(out, "toLabel", jCopy(jGet(pr, "toLabel")));
+        if (wantSnap && snapJs && snapJs->n > 0) {
+            nap(0.03);
+            J *snap = evalRuntimeJsonOnConn(&c, snapJs);
+            if (snap && snap->type == J_OBJ) jSet(out, "snapshot", snap);
+            else jSet(out, "snapshotError", jStr(gErr ? gErr : "snapshot failed"));
+        }
+    }
+    attachDismissedDialogs(&c, out);
+    finishTabConn(cl, tab, &c, borrowed, connOk);
+    if (wantSnap) enforceRequestedSnapshot(out);
+    if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+    if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        return showCompactActionSnap(out, "dragged");
+    }
+    return showOk(out);
+}
+
+static int cmdClickHold(const Client *cl, const char *target, const char *qArg, bool useCss, bool literalText, bool strict,
+                        long long holdMs, bool allowSubmit, const Buf *snapJs, bool wantSnap, bool compact, double timeout) {
+    double dl = now() + timeout;
+    Conn c; bool borrowed = false;
+    J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+    if (!tab) return fail();
+    c.deadline = dl;
+    clearDismissedDialogs(&c);
+    ensurePageEnabledPipelined(&c);
+    Buf locCall = {0};
+    bufStr(&locCall, "window.__sctl.locateForOs("); addStr(&locCall, qArg);
+    bufFmt(&locCall, ", %s, %s, {\"literalText\": %s, \"strict\": %s, \"checkSubmit\": true, \"checkHitPoint\": true})",
+           boolText(useCss), boolText(allowSubmit), boolText(literalText), boolText(strict));
+    J *loc = evalRuntimeJsonOnConn(&c, &locCall);
+    free(locCall.p);
+    if (!loc || loc->type != J_OBJ) {
+        finishTabConn(cl, tab, &c, borrowed, false);
+        return fail();
+    }
+    if (!jTruthy(jGet(loc, "ok"))) {
+        attachDismissedDialogs(&c, loc);
+        finishTabConn(cl, tab, &c, borrowed, true);
+        printJson(loc);
+        return 3;
+    }
+    double vx = jNumVal(loc, "vx"), vy = jNumVal(loc, "vy");
+    int fc = 2; bool connOk = true;
+    J *out = execClickXYOnConn(&c, vx, vy, NULL, false, false, holdMs, allowSubmit, &fc, &connOk);
+    if (!out) {
+        finishTabConn(cl, tab, &c, borrowed, connOk);
+        return failCode(fc);
+    }
+    if (jTruthy(jGet(out, "ok"))) {
+        jSet(out, "action", jStr("click"));
+        jSet(out, "clicked", jStr(jText(jGet(loc, "label"))));
+        jSet(out, "tag", jStr(jText(jGet(loc, "tag"))));
+        if (wantSnap && snapJs && snapJs->n > 0) {
+            nap(0.03);
+            J *snap = evalRuntimeJsonOnConn(&c, snapJs);
+            if (snap && snap->type == J_OBJ) jSet(out, "snapshot", snap);
+            else jSet(out, "snapshotError", jStr(gErr ? gErr : "snapshot failed"));
+        }
+    }
+    attachDismissedDialogs(&c, out);
+    finishTabConn(cl, tab, &c, borrowed, connOk);
+    if (wantSnap) enforceRequestedSnapshot(out);
+    if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+    if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        Buf lead = {0}; bufStr(&lead, "clicked:"); bufStr(&lead, jText(jGet(out, "clicked")));
+        int rc = showCompactActionSnap(out, lead.p);
+        free(lead.p);
+        return rc;
+    }
+    return showOk(out);
+}
+
+static int cmdPressCdp(const Client *cl, const char *target, const char *keyArg, const char *selArg,
+                       bool meta, bool ctrl, bool alt, bool shift, bool allowSubmit, long long count, long long holdMs,
+                       const Buf *snapJs, bool wantSnap, bool compact, double timeout) {
+    double dl = now() + timeout;
+    Conn c; bool borrowed = false;
+    J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+    if (!tab) return fail();
+    c.deadline = dl;
+    clearDismissedDialogs(&c);
+    ensurePageEnabledPipelined(&c);
+    Buf prepJs = {0};
+    bufStr(&prepJs, "window.__sctl.preparePressForCdp("); addStr(&prepJs, keyArg);
+    bufStr(&prepJs, ", "); addStr(&prepJs, selArg ? selArg : "");
+    bufFmt(&prepJs, ", {\"meta\": %s, \"ctrl\": %s, \"alt\": %s, \"shift\": %s}, %s)",
+           boolText(meta), boolText(ctrl), boolText(alt), boolText(shift), boolText(allowSubmit));
+    J *prep = evalRuntimeJsonOnConn(&c, &prepJs);
+    free(prepJs.p);
+    if (!prep || prep->type != J_OBJ) {
+        finishTabConn(cl, tab, &c, borrowed, false);
+        return fail();
+    }
+    if (!jTruthy(jGet(prep, "ok"))) {
+        attachDismissedDialogs(&c, prep);
+        finishTabConn(cl, tab, &c, borrowed, true);
+        printJson(prep);
+        return 3;
+    }
+    // Keep contenteditable Ctrl/Meta+A/B on the runtime editShortcut path when not holding.
+    if (jTruthy(jGet(prep, "editorKey")) && holdMs == 0) {
+        Buf rtJs = {0};
+        bufStr(&rtJs, "window.__sctl.press("); addStr(&rtJs, keyArg);
+        bufStr(&rtJs, ", "); addStr(&rtJs, selArg ? selArg : "");
+        bufFmt(&rtJs, ", {\"meta\": %s, \"ctrl\": %s, \"alt\": %s, \"shift\": %s}, %s, %lld)",
+               boolText(meta), boolText(ctrl), boolText(alt), boolText(shift), boolText(allowSubmit), count);
+        J *out = evalRuntimeJsonOnConn(&c, &rtJs);
+        free(rtJs.p);
+        if (out && jTruthy(jGet(out, "ok")) && wantSnap && snapJs && snapJs->n > 0) {
+            J *snap = evalRuntimeJsonOnConn(&c, snapJs);
+            if (snap && snap->type == J_OBJ) jSet(out, "snapshot", snap);
+            else jSet(out, "snapshotError", jStr(gErr ? gErr : "snapshot failed"));
+        }
+        if (out) attachDismissedDialogs(&c, out);
+        finishTabConn(cl, tab, &c, borrowed, out != NULL);
+        if (!out) return fail();
+        if (wantSnap) enforceRequestedSnapshot(out);
+        if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+        if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+            return showCompactActionSnap(out, NULL);
+        }
+        return showOk(out);
+    }
+    ensureTabVisibleForInput(&c);
+    const char *baseKey = jText(jGet(prep, "key"));
+    J *modsObj = jGet(prep, "mods");
+    bool mCtrl = jTruthy(jGet(modsObj, "ctrl"));
+    bool mAlt = jTruthy(jGet(modsObj, "alt"));
+    bool mShift = jTruthy(jGet(modsObj, "shift"));
+    bool mMeta = jTruthy(jGet(modsObj, "meta"));
+    struct ModInfo { bool active; const char *key; const char *code; int vk; int bit; };
+    struct ModInfo modList[4] = {
+        {mCtrl, "Control", "ControlLeft", 17, 2},
+        {mAlt, "Alt", "AltLeft", 18, 1},
+        {mShift, "Shift", "ShiftLeft", 16, 8},
+        {mMeta, "Meta", "MetaLeft", 91, 4},
+    };
+    char kStr[64], cStr[64], tStr[8];
+    int vk = 0;
+    mapCdpKey(baseKey, mShift, mCtrl || mAlt || mMeta, kStr, sizeof(kStr), cStr, sizeof(cStr), &vk, tStr, sizeof(tStr));
+    bool ok = true;
+    for (long long rep = 0; ok && rep < count; rep++) {
+        int mask = 0;
+        int pressedMods[4];
+        int nPressed = 0;
+        for (int mi = 0; ok && mi < 4; mi++) {
+            if (!modList[mi].active) continue;
+            mask |= modList[mi].bit;
+            ok = dispatchCdpKey(&c, "rawKeyDown", modList[mi].key, modList[mi].code, modList[mi].vk, mask, NULL);
+            if (ok) {
+                pressedMods[nPressed++] = mi;
+                nap(0.015);
+            }
+        }
+        bool mainPressed = false;
+        if (ok) {
+            const char *downType = tStr[0] ? "keyDown" : "rawKeyDown";
+            ok = dispatchCdpKey(&c, downType, kStr, cStr, vk, mask, tStr[0] ? tStr : NULL);
+            mainPressed = ok;
+        }
+        bool holdOk = true;
+        if (ok) {
+            if (holdMs > 0) {
+                double releaseReserve = (c.deadline > 0) ? (c.deadline - 0.25) : 0;
+                holdOk = sleepBounded(releaseReserve, holdMs);
+            } else {
+                nap(0.015);
+            }
+        }
+        double savedDl = c.deadline;
+        if ((!ok || !holdOk) && savedDl > 0) c.deadline = now() + 0.5;
+        if (mainPressed) {
+            bool upOk = dispatchCdpKey(&c, "keyUp", kStr, cStr, vk, mask, NULL);
+            if (!upOk) ok = false;
+        }
+        for (int pi = nPressed - 1; pi >= 0; pi--) {
+            int mi = pressedMods[pi];
+            mask &= ~modList[mi].bit;
+            if (!dispatchCdpKey(&c, "keyUp", modList[mi].key, modList[mi].code, modList[mi].vk, mask, NULL)) ok = false;
+        }
+        c.deadline = savedDl;
+        if (!holdOk) {
+            setErr("press hold timed out after deadline");
+            ok = false;
+        }
+    }
+    if (!ok) {
+        finishTabConn(cl, tab, &c, borrowed, false);
+        return fail();
+    }
+    J *out = jNew(J_OBJ);
+    jSet(out, "ok", jBool(true));
+    jSet(out, "key", jStr(kStr));
+    jSet(out, "code", jStr(cStr));
+    jSet(out, "tag", jStr(jText(jGet(prep, "tag"))));
+    jSet(out, "id", jStr(jText(jGet(prep, "id"))));
+    jSet(out, "cdp", jBool(true));
+    if (count > 1) jSet(out, "count", jInt(count));
+    if (holdMs > 0) jSet(out, "holdMs", jInt(holdMs));
+    if (wantSnap && snapJs && snapJs->n > 0) {
+        nap(0.03);
+        J *snap = evalRuntimeJsonOnConn(&c, snapJs);
+        if (snap && snap->type == J_OBJ) jSet(out, "snapshot", snap);
+        else jSet(out, "snapshotError", jStr(gErr ? gErr : "snapshot failed"));
+    }
+    attachDismissedDialogs(&c, out);
+    finishTabConn(cl, tab, &c, borrowed, true);
+    if (wantSnap) enforceRequestedSnapshot(out);
+    if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+    if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        return showCompactActionSnap(out, NULL);
+    }
+    return showOk(out);
+}
+
+static int cmdReload(const Client *cl, const char *target, bool wait, bool fast, const Buf *postJs, bool wantRead,
+                     bool wantSnap, bool compact, SettleMode settleMode, const char *waitUntil, double timeout) {
+    double dl = now() + timeout;
+    Conn c; bool borrowed = false;
+    J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
+    if (!tab) return fail();
+    c.deadline = dl;
+    clearDismissedDialogs(&c);
+    ensurePageEnabledPipelined(&c);
+    double t0 = now();
+    J *rel = cdpCall(&c, "Page.reload", "{}", 2);
+    if (!rel) {
+        finishTabConn(cl, tab, &c, borrowed, false);
+        return fail();
+    }
+    bool doWait = wait || wantSnap || wantRead || fast || waitUntil != NULL;
+    if (doWait) {
+        nap(0.08);
+        while (now() < dl) {
+            J *rs = evalJs(&c, "document.readyState", 19);
+            if (rs && rs->type == J_STR && (!strcmp(rs->s, "complete") || (fast && !strcmp(rs->s, "interactive")))) break;
+            nap(0.04);
+        }
+        if (waitUntil && *waitUntil) {
+            Buf wjs = {0};
+            bufStr(&wjs, "window.__sctl.checkWaitState({\"text\":"); addStr(&wjs, waitUntil); bufStr(&wjs, ",\"state\":\"visible\"})");
+            while (now() < dl) {
+                J *wr = evalRuntimeOnConn(&c, &wjs);
+                if (wr && jTruthy(wr)) break;
+                nap(0.05);
+            }
+            free(wjs.p);
+        }
+        (void)settleMode;
+    }
+    J *urlJ = evalJs(&c, "location.href", 13);
+    J *titleJ = evalJs(&c, "document.title", 14);
+    J *out = jNew(J_OBJ);
+    jSet(out, "ok", jBool(true));
+    jSet(out, "action", jStr("reload"));
+    jSet(out, "url", jStr(urlJ && urlJ->type == J_STR ? urlJ->s : ""));
+    jSet(out, "title", jStr(titleJ && titleJ->type == J_STR ? titleJ->s : ""));
+    jSet(out, "waitedMs", jInt(doWait ? msSince(t0) : 0));
+    if ((wantSnap || wantRead) && postJs && postJs->n > 0) {
+        J *post = evalRuntimeJsonOnConn(&c, postJs);
+        if (post && post->type == J_OBJ) jSet(out, wantRead ? "read" : "snapshot", post);
+        else jSet(out, wantRead ? "readError" : "snapshotError", jStr(gErr ? gErr : "post-reload read failed"));
+    }
+    attachDismissedDialogs(&c, out);
+    finishTabConn(cl, tab, &c, borrowed, true);
+    if (wantSnap) enforceRequestedSnapshot(out);
+    if (wantRead) enforceRequestedRead(out);
+    if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+    if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        return showCompactActionSnap(out, NULL);
+    }
+    if (wantRead && compact && jGet(out, "read") && jGet(out, "read")->type == J_OBJ) {
+        return showCompactActionRead(out);
+    }
+    return showOk(out);
+}
+
 static int cmdDismiss(const Client *cl, const char *target, bool allowSubmit, double dl) {
     Conn c; bool borrowed = false;
     J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
@@ -6719,9 +7238,9 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     static const char *const commonValued[] = {
         "--max", "--max-text", "--max-refs", "--timeout", "--profile", "--click", "--settle", "--wait-until",
         "--selector", "--steps", "--scope", "--find", "--grep", "--context", "--query", "--press", "--set",
-        "--rows", "--limit", "--done-when", "--checkpoint", NULL
+        "--rows", "--limit", "--done-when", "--checkpoint", "--hold-ms", "--count", "--ms", NULL
     };
-    const char *values[21] = {NULL};
+    const char *values[24] = {NULL};
     Args a;
     if (!parseArgs(argc, argv, commonValued, values, &a)) return usageFail();
     if (!validateCmdFlags(cmd, &a, commonValued, values)) return usageFail();
@@ -6743,6 +7262,9 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     const char *limitStr = values[18];
     const char *doneWhenStr = values[19];
     const char *checkpointStr = values[20];
+    const char *holdMsStr = values[21];
+    const char *countStr = values[22];
+    const char *msStr = values[23];
     SettleMode settleMode = SETTLE_ADAPTIVE;
     if (settleStr && !parseSettleMode(settleStr, &settleMode)) return fail();
     if (waitUntilStr && !*waitUntilStr) { setErr("--wait-until requires non-empty text"); return fail(); }
@@ -6892,19 +7414,35 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     }
     if (!strcmp(cmd, "click")) {
         if (a.npos < 2 && !selectorStr) return usageErr("click <target> <@eN|text|css> (or --selector CSS)");
-        long long max = 0, refs = 0;
+        long long max = 0, refs = 0, clickCount = 1, holdMs = 0;
         if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
         if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
         if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
+        if (countStr && !intArg("--count", countStr, &clickCount)) return usageFail();
+        if (clickCount < 1 || clickCount > 50) { setErr("--count must be 1..50, got %lld", clickCount); return usageFail(); }
+        if (holdMsStr && !intArg("--hold-ms", holdMsStr, &holdMs)) return usageFail();
+        if (holdMs < 0 || holdMs > 15000) { setErr("--hold-ms must be 0..15000, got %lld", holdMs); return usageFail(); }
+        if (clickCount > 1 && flag(&a, "--allow-submit")) { setErr("--count > 1 cannot be combined with --allow-submit"); return usageFail(); }
+        if (holdMs > 0 && (clickCount > 1 || flag(&a, "--double"))) { setErr("--hold-ms cannot be combined with --double or --count > 1"); return usageFail(); }
         const char *qArg = a.npos >= 2 ? a.pos[1] : selectorStr;
         bool useCssClick = (a.npos >= 2 ? flag(&a, "--css") : true) && strncmp(qArg, "@e", 2);
         const char *scopeOpt = (a.npos >= 2 && selectorStr) ? selectorStr : "";
+        if (holdMs > 0) {
+            Buf snapJs = {0};
+            if (wantSnap) buildSnapshotExpr(&snapJs, interactive, diff, compact, maxStr, max, refsStr, refs);
+            double effTimeout = cmdTimeout;
+            if (!timeoutStr && (double)holdMs / 1000.0 + 5.0 > effTimeout) effTimeout = (double)holdMs / 1000.0 + 5.0;
+            int rc = cmdClickHold(cl, target, qArg, useCssClick, flag(&a, "--text"), flag(&a, "--strict"),
+                                  holdMs, flag(&a, "--allow-submit"), wantSnap ? &snapJs : NULL, wantSnap, compact, effTimeout);
+            free(snapJs.p);
+            return rc;
+        }
         Buf clickJs = {0};
         bufStr(&clickJs, "window.__sctl.click("); addStr(&clickJs, qArg);
-        bufFmt(&clickJs, ", %s, %s, '', false, {\"literalText\": %s, \"strict\": %s, \"heal\": %s, \"doubleClick\": %s, \"scopeSelector\": ",
+        bufFmt(&clickJs, ", %s, %s, '', false, {\"literalText\": %s, \"strict\": %s, \"heal\": %s, \"doubleClick\": %s, \"count\": %lld, \"scopeSelector\": ",
                boolText(useCssClick),
                boolText(flag(&a, "--allow-submit")), boolText(flag(&a, "--text")), boolText(flag(&a, "--strict")),
-               boolText(flag(&a, "--heal")), boolText(flag(&a, "--double")));
+               boolText(flag(&a, "--heal")), boolText(flag(&a, "--double")), clickCount);
         addStr(&clickJs, scopeOpt);
         bufStr(&clickJs, "})");
         if (!wantSnap && !waitUntilStr) {
@@ -6939,6 +7477,36 @@ static int run(int port, const char *cmd, int argc, char **argv) {
             return rc;
         }
         return showOk(out);
+    }
+    if (!strcmp(cmd, "hover")) {
+        if (a.npos < 2 && !selectorStr) return usageErr("hover <target> <@eN|text|css> (or --selector CSS)");
+        long long max = 0, refs = 0;
+        if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
+        const char *qArg = a.npos >= 2 ? a.pos[1] : selectorStr;
+        bool useCssHover = (a.npos >= 2 ? flag(&a, "--css") : true) && strncmp(qArg, "@e", 2);
+        Buf snapJs = {0};
+        if (wantSnap) buildSnapshotExpr(&snapJs, interactive, diff, compact, maxStr, max, refsStr, refs);
+        int rc = cmdHover(cl, target, qArg, useCssHover, flag(&a, "--text"), flag(&a, "--strict"),
+                          wantSnap ? &snapJs : NULL, wantSnap, compact, settleMode, cmdTimeout);
+        free(snapJs.p);
+        return rc;
+    }
+    if (!strcmp(cmd, "drag")) {
+        if (a.npos < 3) return usageErr("drag <target> <from> <to> [--css] [--steps 10] [--allow-submit]");
+        long long max = 0, refs = 0, steps = 10;
+        if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
+        if (stepsStr && !intArg("--steps", stepsStr, &steps)) return usageFail();
+        if (steps < 1 || steps > 60) { setErr("--steps must be 1..60, got %lld", steps); return usageFail(); }
+        Buf snapJs = {0};
+        if (wantSnap) buildSnapshotExpr(&snapJs, interactive, diff, compact, maxStr, max, refsStr, refs);
+        int rc = cmdDrag(cl, target, a.pos[1], a.pos[2], flag(&a, "--css"), (int)steps, flag(&a, "--allow-submit"),
+                         wantSnap ? &snapJs : NULL, wantSnap, compact, cmdTimeout);
+        free(snapJs.p);
+        return rc;
     }
     if (!strcmp(cmd, "select")) {
         if (selectorStr && a.npos >= 3) { setErr("Cannot combine positional query with --selector on select"); return usageFail(); }
@@ -7436,14 +8004,34 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     }
     if (!strcmp(cmd, "press")) {
         if (a.npos < 2) return usageErr("press <target> <key> [selector]");
-        long long max = 0, refs = 0;
+        long long max = 0, refs = 0, pressCount = 1, holdMs = 0;
         if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
         if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
         if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
+        if (countStr && !intArg("--count", countStr, &pressCount)) return usageFail();
+        if (pressCount < 1 || pressCount > 50) { setErr("--count must be 1..50, got %lld", pressCount); return usageFail(); }
+        if (holdMsStr && !intArg("--hold-ms", holdMsStr, &holdMs)) return usageFail();
+        if (holdMs < 0 || holdMs > 15000) { setErr("--hold-ms must be 0..15000, got %lld", holdMs); return usageFail(); }
+        if (pressCount > 1 && flag(&a, "--allow-submit")) { setErr("--count > 1 cannot be combined with --allow-submit"); return usageFail(); }
+        if (holdMs > 0 && pressCount > 1) { setErr("--hold-ms cannot be combined with --count > 1"); return usageFail(); }
+        bool mMeta = flag(&a, "--meta"), mCtrl = flag(&a, "--ctrl"), mAlt = flag(&a, "--alt"), mShift = flag(&a, "--shift");
+        bool isChordStr = strlen(a.pos[1]) > 1 && strchr(a.pos[1], '+') != NULL;
+        bool useCdp = mMeta || mCtrl || mAlt || mShift || isChordStr || holdMs > 0;
+        if (useCdp) {
+            Buf snapJs = {0};
+            if (wantSnap) buildSnapshotExpr(&snapJs, interactive, diff, compact, maxStr, max, refsStr, refs);
+            double effTimeout = cmdTimeout;
+            if (!timeoutStr && (double)holdMs / 1000.0 + 5.0 > effTimeout) effTimeout = (double)holdMs / 1000.0 + 5.0;
+            int rc = cmdPressCdp(cl, target, a.pos[1], a.npos > 2 ? a.pos[2] : "",
+                                 mMeta, mCtrl, mAlt, mShift, flag(&a, "--allow-submit"), pressCount, holdMs,
+                                 wantSnap ? &snapJs : NULL, wantSnap, compact, effTimeout);
+            free(snapJs.p);
+            return rc;
+        }
         bufStr(&js, "window.__sctl.press("); addStr(&js, a.pos[1]); bufStr(&js, ", "); addStr(&js, a.npos > 2 ? a.pos[2] : "");
-        bufFmt(&js, ", {\"meta\": %s, \"ctrl\": %s, \"alt\": %s, \"shift\": %s}, %s)",
-               boolText(flag(&a, "--meta")), boolText(flag(&a, "--ctrl")), boolText(flag(&a, "--alt")), boolText(flag(&a, "--shift")),
-               boolText(flag(&a, "--allow-submit")));
+        bufFmt(&js, ", {\"meta\": %s, \"ctrl\": %s, \"alt\": %s, \"shift\": %s}, %s, %lld)",
+               boolText(mMeta), boolText(mCtrl), boolText(mAlt), boolText(mShift),
+               boolText(flag(&a, "--allow-submit")), pressCount);
         J *out = NULL;
         if (wantSnap || waitUntilStr) {
             Buf snapJs = {0};
@@ -7463,16 +8051,20 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         return showOk(out);
     }
     if (!strcmp(cmd, "scroll")) {
-        if (a.npos < 2) return usageErr("scroll <target> <px|@eN|selector>");
+        if (a.npos < 2) return usageErr("scroll <target> <down|up|left|right|top|bottom|start|end|px|@eN|selector> [px] [--selector CSS]");
         long long max = 0, refs = 0;
         if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
         if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
         if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         long long px = 0;
         bool isPx = parseInt(a.pos[1], &px);
+        bool hasExtraPx = !isPx && a.npos >= 3;
+        if (hasExtraPx && !intArg("px", a.pos[2], &px)) return usageFail();
         bufStr(&js, "window.__sctl.scroll("); addStr(&js, isPx ? "down" : a.pos[1]);
-        if (isPx) bufFmt(&js, ", %lld)", px);
-        else bufStr(&js, ", null)");
+        if (isPx || hasExtraPx) bufFmt(&js, ", %lld", px);
+        else bufStr(&js, ", null");
+        if (selectorStr && *selectorStr) { bufStr(&js, ", "); addStr(&js, selectorStr); }
+        bufStr(&js, ")");
         J *out = NULL;
         if (wantSnap || waitUntilStr) {
             Buf snapJs = {0};
@@ -7578,6 +8170,22 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         }
         return showOk(out);
     }
+    if (!strcmp(cmd, "reload")) {
+        bool wantRead = flag(&a, "--read");
+        if (wantSnap && wantRead) { setErr("Cannot combine --read and --snapshot on reload"); return usageFail(); }
+        long long max = wantRead ? 12000 : 0, refs = 0, ctxLines = (contextStr || !rowsStr) ? 2 : 0, rowLimit = 0;
+        if ((wantSnap || wantRead) && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs) || !intArg("--context", contextStr, &ctxLines) || !intArg("--limit", limitStr, &rowLimit))) return fail();
+        if ((wantSnap || wantRead) && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
+        Buf postJs = {0};
+        if (wantSnap) buildSnapshotExprEx(&postJs, interactive, diff, compact, maxStr, max, refsStr, refs, selectorStr, flag(&a, "--main"), NULL);
+        else if (wantRead) buildReadExpr(&postJs, max, flag(&a, "--links"), flag(&a, "--forms"), flag(&a, "--buttons"),
+                                         selectorStr, rowsStr, rowLimit, flag(&a, "--main"), findStr, ctxLines, compact, flag(&a, "--meta"));
+        int rc = cmdReload(cl, target, flag(&a, "--wait"), fast, (wantSnap || wantRead) ? &postJs : NULL, wantRead,
+                           wantSnap, compact, settleMode, waitUntilStr, cmdTimeout);
+        free(postJs.p);
+        return rc;
+    }
     if (!strcmp(cmd, "close")) return cmdClose(cl, &a);
     if (!strcmp(cmd, "parallel")) return cmdParallel(cl, &a, timeoutStr);
     if (!strcmp(cmd, "screenshot")) {
@@ -7585,10 +8193,16 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         return cmdScreenshot(cl, target, a.pos[1], selectorStr, flag(&a, "--full-page"), cmdTimeout);
     }
     if (!strcmp(cmd, "click-xy")) {
-        if (a.npos < 3) return usageErr("click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--allow-submit]");
+        if (a.npos < 3) return usageErr("click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--hold-ms MS] [--allow-submit]");
         double x = 0, y = 0;
+        long long holdMs = 0;
         if (!doubleArg("x", a.pos[1], &x) || !doubleArg("y", a.pos[2], &y)) return usageFail();
-        return cmdClickXY(cl, target, x, y, selectorStr, flag(&a, "--double"), flag(&a, "--right"), flag(&a, "--allow-submit"), cmdTimeout);
+        if (holdMsStr && !intArg("--hold-ms", holdMsStr, &holdMs)) return usageFail();
+        if (holdMs < 0 || holdMs > 15000) { setErr("--hold-ms must be 0..15000, got %lld", holdMs); return usageFail(); }
+        if (holdMs > 0 && flag(&a, "--double")) { setErr("--hold-ms cannot be combined with --double"); return usageFail(); }
+        double effTimeout = cmdTimeout;
+        if (!timeoutStr && (double)holdMs / 1000.0 + 5.0 > effTimeout) effTimeout = (double)holdMs / 1000.0 + 5.0;
+        return cmdClickXY(cl, target, x, y, selectorStr, flag(&a, "--double"), flag(&a, "--right"), holdMs, flag(&a, "--allow-submit"), effTimeout);
     }
     if (!strcmp(cmd, "drag-xy")) {
         if (a.npos < 5) return usageErr("drag-xy <target> <x1> <y1> <x2> <y2> [--selector CSS] [--steps 10] [--allow-submit]");
@@ -7611,7 +8225,20 @@ static int run(int port, const char *cmd, int argc, char **argv) {
     }
     if (!strcmp(cmd, "wait")) {
         double timeout = CDP_TIMEOUT_SEC;
-        if (a.npos < 2) return usageErr("wait <target> <js-expr> [--timeout 15]");
+        if (msStr) {
+            if (a.npos >= 2) { setErr("Cannot combine js-expr with --ms on wait"); return usageFail(); }
+            long long ms = 0;
+            if (!intArg("--ms", msStr, &ms)) return usageFail();
+            if (ms < 1 || ms > 30000) { setErr("--ms must be 1..30000, got %lld", ms); return usageFail(); }
+            double t0 = now();
+            double dl = timeoutStr ? (t0 + strtod(timeoutStr, NULL)) : (t0 + (double)ms / 1000.0 + 5.0);
+            if (!sleepBounded(dl, ms)) { setErr("wait --ms timed out"); return fail(); }
+            J *out = jNew(J_OBJ);
+            jSet(out, "ok", jBool(true));
+            jSet(out, "waitedMs", jInt(msSince(t0)));
+            return show(out);
+        }
+        if (a.npos < 2) return usageErr("wait <target> (<js-expr>|--ms MS) [--timeout 15]");
         if (timeoutStr) {
             char *end;
             timeout = strtod(timeoutStr, &end);

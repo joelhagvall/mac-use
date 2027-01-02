@@ -1895,6 +1895,31 @@
     return { ox, oy };
   };
 
+  const focusWithEvents = (el) => {
+    if (!el || typeof el.focus !== 'function') return;
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const wasActive = doc.activeElement === el;
+    let fired = false;
+    const onFocus = () => { fired = true; };
+    try {
+      el.addEventListener('focus', onFocus, { capture: true, once: true });
+      el.focus();
+    } catch (e) {}
+    try { el.removeEventListener('focus', onFocus, true); } catch (e) {}
+    if (!fired && !wasActive && doc.activeElement === el && isConnectedToTop(el)) {
+      try {
+        if (typeof win.FocusEvent === 'function') {
+          el.dispatchEvent(new win.FocusEvent('focus', { bubbles: false, composed: true, view: win }));
+          el.dispatchEvent(new win.FocusEvent('focusin', { bubbles: true, composed: true, view: win }));
+        } else {
+          el.dispatchEvent(new win.Event('focus', { bubbles: false, composed: true }));
+          el.dispatchEvent(new win.Event('focusin', { bubbles: true, composed: true }));
+        }
+      } catch (e) {}
+    }
+  };
+
   const firePointerClick = (el, allowSubmit, isDouble) => {
     const doc = el.ownerDocument || document;
     const win = doc.defaultView || window;
@@ -1931,7 +1956,7 @@
     }
     el.dispatchEvent(new win.MouseEvent('mouseover', common));
     el.dispatchEvent(new win.MouseEvent('mousedown', common));
-    try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
+    focusWithEvents(el);
     // A pointer or mouse handler can act before click. Once dispatch has
     // started, a failed recheck cannot establish that replay is safe.
     const interrupted = (err, delivered = 0) => Object.assign({}, err, { indeterminate: true, clicksDelivered: delivered });
@@ -2100,7 +2125,7 @@
     if (isContentEditableEl(el)) {
       if (isInert(el, mctx)) return { ok: false, error: 'INERT', mode: 'contenteditable' };
       if (isDisabledControl(el)) return { ok: false, error: 'DISABLED', mode: 'contenteditable' };
-      try { el.focus(); } catch (e) {}
+      focusWithEvents(el);
       let usedExec = false;
       try {
         const sel = win.getSelection();
@@ -2193,7 +2218,7 @@
     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
     const prevVal = el.value;
     // Focus the field so subsequent `press Enter` targets it directly; synthetic blur event still fires for field validators.
-    try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
+    focusWithEvents(el);
     if (setter) setter.call(el, strVal);
     else el.value = strVal;
     // Detect browser-level rejection on typed inputs (e.g. "abc" on type=number, "2026/12/28" on type=date) before dispatching events;
@@ -2328,14 +2353,24 @@
     return true;
   };
 
+  const isFocusableWidget = (el) => {
+    const cn = typeof el.className === 'string' ? el.className : '';
+    if (cn.indexOf('ui-') !== -1 && (cn.indexOf('ui-slider-handle') !== -1 || cn.indexOf('ui-sortable-handle') !== -1 || cn.indexOf('ui-draggable-handle') !== -1)) {
+      const cls = el.classList;
+      if (cls && (cls.contains('ui-slider-handle') || cls.contains('ui-sortable-handle') || cls.contains('ui-draggable-handle'))) return true;
+    }
+    return Boolean(el.getAttribute && el.getAttribute('draggable') === 'true');
+  };
+
   // Keep the common case layout-free on large DOMs.
-  const isInteractiveEl = (el) => {
+  const isInteractiveEl = (el, checkWidgets) => {
     const tag = (el.tagName || '').toUpperCase();
     if (tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'SUMMARY') return true;
     if (tag === 'A' && hasAnchorHref(el)) return true;
     if (tag === 'INPUT') return (el.type || '').toLowerCase() !== 'hidden';
     if (hasRoleInSet(el, INTERACTIVE_ROLES)) return true;
     if (el.hasAttribute && el.hasAttribute('contenteditable')) return isContentEditableEl(el);
+    if (checkWidgets !== false && isFocusableWidget(el)) return true;
     return (tag === 'DIV' || tag === 'SPAN') && isPointerControl(el);
   };
 
@@ -2895,6 +2930,7 @@
     const docHasLabelFor = Boolean(document.querySelector && document.querySelector('label[for]'));
     const docHasCe = Boolean(document.querySelector && document.querySelector('[contenteditable]'));
     const docHasInert = Boolean(document.querySelector && document.querySelector('[inert]'));
+    const docHasWidgets = Boolean(document.querySelector && document.querySelector('[draggable="true"], .ui-slider-handle, .ui-sortable-handle, .ui-draggable-handle'));
     const docHasSensBodyCand = Boolean(
       window.__sctlEverSensitiveAny || docHasCe ||
       (document.querySelector && document.querySelector('select, [role]'))
@@ -2929,7 +2965,11 @@
         if (INTERACTIVE_ROLES[roleToks[ri]]) { role = roleToks[ri]; break; }
       }
       if (!role) {
-        role = (roleToks[0] || '')
+        const cls = el.classList;
+        if (cls && cls.contains('ui-slider-handle')) role = 'slider';
+        else if ((cls && (cls.contains('ui-sortable-handle') || cls.contains('ui-draggable-handle'))) ||
+                 (el.getAttribute && el.getAttribute('draggable') === 'true')) role = 'draggable';
+        else role = (roleToks[0] || '')
           || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'select' ? 'combobox' : tag === 'textarea' ? 'textbox' : (el.type || tag));
       }
       const isFormTag = tag === 'input' || tag === 'textarea' || tag === 'select';
@@ -2958,6 +2998,14 @@
         baseLabel = safeSlice(getLabelFor(el, root, labelMap, sensMemo), 90);
       }
       let label = baseLabel;
+      if (!text && !label && (role === 'button' || tag === 'button' || tag === 'a')) {
+        const cn = String(el.className || '') + ' ' + (el.firstElementChild ? String(el.firstElementChild.className || '') : '');
+        if (/\b(?:ui-spinner-up|ui-icon-triangle-1-n|arrow-up|chevron-up)\b/i.test(cn)) label = 'up';
+        else if (/\b(?:ui-spinner-down|ui-icon-triangle-1-s|arrow-down|chevron-down)\b/i.test(cn)) label = 'down';
+        else if (/\b(?:ui-icon-triangle-1-w|arrow-left|chevron-left)\b/i.test(cn)) label = 'left';
+        else if (/\b(?:ui-icon-triangle-1-e|arrow-right|chevron-right)\b/i.test(cn)) label = 'right';
+        else if (/\b(?:ui-icon-closethick|ui-dialog-titlebar-close|icon-close)\b/i.test(cn)) label = 'close';
+      }
       if (queryFilter && el.id && isLabelableTag(tagUpper)) {
         // Resolve forward <label for="..."> eagerly before --query filtering (even when placeholder/aria-label exists)
         // so explicit labels match and maxRefs caps only matching refs.
@@ -3072,7 +3120,7 @@
           sensCeNodes.push(el);
         }
         if (truncatedRefs) return true; // keep walking for crossOriginFrames, deep modals & sensCeNodes without touching layout!
-        if (!isInteractiveEl(el)) return true;
+        if (!isInteractiveEl(el, docHasWidgets || meta.inShadow || meta.inFrame)) return true;
         if ((docHasInert || modalCtx.byDoc.size > 0 || meta.inShadow || meta.inFrame) && isInert(el, modalCtx)) return true;
         pushInteractiveRef(el, meta, root);
         return true;
@@ -3554,6 +3602,24 @@
       text: '',
       truncated: false,
     };
+    try {
+      const h1Root = scopeEl || document;
+      const h1Cands = [];
+      if (h1Root && h1Root.nodeType === 1 && (h1Root.tagName || '').toUpperCase() === 'H1') h1Cands.push(h1Root);
+      if (h1Root && h1Root.querySelectorAll) {
+        const qh1 = h1Root.querySelectorAll('h1');
+        for (let qi = 0; qi < qh1.length && h1Cands.length < 16; qi++) h1Cands.push(qh1[qi]);
+      }
+      for (let hi = 0; hi < h1Cands.length; hi++) {
+        const h1El = h1Cands[hi];
+        if (!isVisible(h1El) || isSensitiveBodyNode(h1El) || hasSensitiveAncestor(h1El)) continue;
+        const h1Txt = safeSlice(collapseWs(h1El.innerText || h1El.textContent || ''), 200);
+        if (h1Txt) {
+          if (h1Txt !== out.title) out.h1 = h1Txt;
+          break;
+        }
+      }
+    } catch (e) {}
     if (scopeSel) {
       out.selector = scopeSel;
       if (scopeEls && scopeEls.length > 1) out.matchCount = scopeEls.length;
@@ -3782,6 +3848,14 @@
     const strict = Boolean(o.strict);
     const allowHeal = Boolean(o.heal);
     const isDouble = Boolean(o.doubleClick);
+    const rawCount = o.count !== undefined && o.count !== null ? Number(o.count) : 1;
+    if (!Number.isFinite(rawCount) || rawCount < 1 || rawCount > 50 || Math.floor(rawCount) !== rawCount) {
+      return safeStringify({ ok: false, error: 'INVALID_COUNT', message: 'count must be an integer between 1 and 50' });
+    }
+    const clickCount = rawCount;
+    if (clickCount > 1 && allowSubmit === true) {
+      return safeStringify({ ok: false, error: 'INVALID_ARGS', message: 'count > 1 cannot be combined with --allow-submit' });
+    }
     const scopeSelector = typeof (o.scopeSelector || o.scope) === 'string' ? String(o.scopeSelector || o.scope).trim() : '';
     const modalCtx = createModalContext();
     let healedInfo = null;
@@ -4009,8 +4083,26 @@
     if (isDisabledControl(el)) {
       return safeStringify({ ok: false, error: 'DISABLED', label, tag: el.tagName, url: location.href });
     }
-    const clickErr = firePointerClick(el, allowSubmit === true, isDouble);
-    if (clickErr) return safeStringify(clickErr);
+    for (let ci = 0; ci < clickCount; ci++) {
+      if (ci > 0) {
+        if (!isConnectedToTop(el)) {
+          return safeStringify({ ok: false, error: 'DETACHED', detached: true, label, tag: el.tagName, clicksDelivered: ci, url: location.href });
+        }
+        const reGuard = checkSubmitGuard(el, allowSubmit === true);
+        if (reGuard) return safeStringify(Object.assign({}, reGuard, { clicksDelivered: ci }));
+        if (isInert(el, createModalContext())) {
+          return safeStringify({ ok: false, error: 'INERT', label, tag: el.tagName, clicksDelivered: ci, url: location.href });
+        }
+        if (isDisabledControl(el)) {
+          return safeStringify({ ok: false, error: 'DISABLED', label, tag: el.tagName, clicksDelivered: ci, url: location.href });
+        }
+      }
+      const clickErr = firePointerClick(el, allowSubmit === true, isDouble);
+      if (clickErr) {
+        if (ci > 0 && clickErr.clicksDelivered === undefined) clickErr.clicksDelivered = ci;
+        return safeStringify(clickErr);
+      }
+    }
     const clickOut = {
       ok: true,
       clicked: label,
@@ -4019,6 +4111,7 @@
       usedFallback,
       matchCount: res.matches.length,
     };
+    if (clickCount > 1) clickOut.count = clickCount;
     if (isDouble) clickOut.doubleClicked = true;
     if (healedInfo) {
       clickOut.healed = true;
@@ -4337,26 +4430,61 @@
     return { defaultAction: 'bold' };
   };
 
-  const press = (key, selector, modifiers, allowSubmit) => {
+  const parseKeyChord = (rawKey, modifiers) => {
     const m = modifiers || {};
-    const rawK = String(key);
-    const k = (rawK === '\r' || rawK === '\n') ? 'Enter' : rawK;
+    const outMods = {
+      meta: Boolean(m.meta),
+      ctrl: Boolean(m.ctrl),
+      alt: Boolean(m.alt),
+      shift: Boolean(m.shift),
+    };
+    let s = String(rawKey);
+    if (s === '\r' || s === '\n') return { key: 'Enter', mods: outMods };
+    if (s.length > 1 && s.indexOf('+') !== -1) {
+      let trailingPlus = false;
+      if (s.endsWith('++')) {
+        trailingPlus = true;
+        s = s.slice(0, -1);
+      }
+      const parts = s.split('+');
+      const rem = [];
+      for (let i = 0; i < parts.length; i++) {
+        const tok = parts[i].trim();
+        if (!tok) continue;
+        const low = tok.toLowerCase();
+        const isLast = !trailingPlus && i === parts.length - 1;
+        if (!isLast && (low === 'ctrl' || low === 'control')) outMods.ctrl = true;
+        else if (!isLast && low === 'shift') outMods.shift = true;
+        else if (!isLast && (low === 'alt' || low === 'option')) outMods.alt = true;
+        else if (!isLast && (low === 'meta' || low === 'cmd' || low === 'command' || low === 'super')) outMods.meta = true;
+        else rem.push(tok);
+      }
+      if (trailingPlus) return { key: '+', mods: outMods };
+      if (rem.length > 0) return { key: rem.join('+'), mods: outMods };
+    }
+    return { key: s, mods: outMods };
+  };
+
+  const preparePressTarget = (rawKey, selector, modifiers, allowSubmit) => {
+    const parsed = parseKeyChord(rawKey, modifiers);
+    const k = parsed.key;
+    const m = parsed.mods;
     const modalCtx = createModalContext();
     let el = null;
     if (selector) {
       if (isRefSpec(selector)) {
         const r = resolveRef(selector);
-        if (!r.ok) return safeStringify({ ok: false, error: r.error, selector });
+        if (!r.ok) return { err: { ok: false, error: r.error, selector } };
         el = r.el;
       } else {
         const p = pickActiveCss(selector, modalCtx);
         el = p.el || p.inertFallback;
-        if (!el) return safeStringify({ ok: false, error: 'NOT_FOUND', selector });
+        if (!el) return { err: { ok: false, error: 'NOT_FOUND', selector } };
       }
     } else {
       el = getDeepActiveElement();
     }
-    if (!el) return safeStringify({ ok: false, error: 'NO_ACTIVE_ELEMENT' });
+    if (!el) return { err: { ok: false, error: 'NO_ACTIVE_ELEMENT' } };
     const checkPressAllowed = (curModalCtx) => {
       if (!isConnectedToTop(el)) return { ok: false, error: 'DETACHED', detached: true, selector: selector || '' };
       if ((k === 'Enter' || k === ' ' || k === 'Space' || k === 'Spacebar') && allowSubmit !== true) {
@@ -4396,13 +4524,43 @@
       return null;
     };
     const prePressErr = checkPressAllowed(modalCtx);
-    if (prePressErr) return safeStringify(prePressErr);
+    if (prePressErr) return { err: prePressErr };
     if (selector) {
-      try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
-      // Re-check after focus() so onfocus handlers cannot mutate type='submit'/inert/disabled or detach el before keydown.
+      focusWithEvents(el);
       const postFocusErr = checkPressAllowed(createModalContext());
-      if (postFocusErr) return safeStringify(postFocusErr);
+      if (postFocusErr) return { err: postFocusErr };
     }
+    const actualKey = k === 'Space' ? ' ' : k;
+    const editorKey = !m.alt && !m.shift && Boolean(m.meta) !== Boolean(m.ctrl) &&
+      /^[ab]$/i.test(actualKey) && el.hasAttribute('contenteditable') && el.isContentEditable;
+    return { el, k, actualKey, m, editorKey, checkPressAllowed };
+  };
+
+  const preparePressForCdp = (key, selector, modifiers, allowSubmit) => {
+    const prep = preparePressTarget(key, selector, modifiers, allowSubmit);
+    if (prep.err) return safeStringify(prep.err);
+    return safeStringify({
+      ok: true,
+      key: prep.actualKey,
+      mods: prep.m,
+      editorKey: Boolean(prep.editorKey),
+      tag: prep.el.tagName,
+      id: prep.el.id || '',
+      url: location.href,
+    });
+  };
+
+  const press = (key, selector, modifiers, allowSubmit, count) => {
+    const rawCount = count !== undefined && count !== null ? Number(count) : 1;
+    if (!Number.isFinite(rawCount) || rawCount < 1 || rawCount > 50 || Math.floor(rawCount) !== rawCount) {
+      return safeStringify({ ok: false, error: 'INVALID_COUNT', message: 'count must be an integer between 1 and 50' });
+    }
+    if (rawCount > 1 && allowSubmit === true) {
+      return safeStringify({ ok: false, error: 'INVALID_ARGS', message: 'count > 1 cannot be combined with --allow-submit' });
+    }
+    const prep = preparePressTarget(key, selector, modifiers, allowSubmit);
+    if (prep.err) return safeStringify(prep.err);
+    const { el, k, actualKey, m, editorKey, checkPressAllowed } = prep;
     const doc = el.ownerDocument || document;
     const win = doc.defaultView || window;
     const codeMap = {
@@ -4410,119 +4568,182 @@
       Backspace: ['Backspace', 8], Delete: ['Delete', 46],
       ArrowUp: ['ArrowUp', 38], ArrowDown: ['ArrowDown', 40],
       ArrowLeft: ['ArrowLeft', 37], ArrowRight: ['ArrowRight', 39],
+      Home: ['Home', 36], End: ['End', 35], PageUp: ['PageUp', 33], PageDown: ['PageDown', 34],
       ' ': ['Space', 32], Space: ['Space', 32],
     };
     const mapped = codeMap[k] || [k.length === 1 ? ('Key' + k.toUpperCase()) : k, k.length === 1 ? k.toUpperCase().charCodeAt(0) : 0];
-    const actualKey = k === 'Space' ? ' ' : k;
     const evOpts = {
       key: actualKey, code: mapped[0], keyCode: mapped[1], which: mapped[1],
       bubbles: true, cancelable: true, composed: true,
       metaKey: Boolean(m.meta), ctrlKey: Boolean(m.ctrl), altKey: Boolean(m.alt), shiftKey: Boolean(m.shift),
       view: win,
     };
-    const kdEv = new win.KeyboardEvent('keydown', evOpts);
-    const editorKey = !m.alt && !m.shift && Boolean(m.meta) !== Boolean(m.ctrl) &&
-      /^[ab]$/i.test(actualKey) && el.hasAttribute('contenteditable') && el.isContentEditable;
-    el.dispatchEvent(kdEv);
-    let kpPrevented = false;
-    if (actualKey.length === 1 || actualKey === 'Enter') {
-      const kpEv = new win.KeyboardEvent('keypress', evOpts);
-      el.dispatchEvent(kpEv);
-      kpPrevented = kpEv.defaultPrevented;
-    }
     let defaultAction = '';
-    const noMod = !m.meta && !m.ctrl && !m.alt;
-    if (!kdEv.defaultPrevented && !kpPrevented && noMod && isConnectedToTop(el)) {
-      const tagUp = (el.tagName || '').toUpperCase();
-      const postErr = checkPressAllowed(createModalContext());
-      if (!postErr) {
-        if (actualKey === 'Enter') {
-          if (tagUp === 'INPUT') {
-            const inpT = String(el.type || '').toLowerCase();
-            if (inpT === 'button' || inpT === 'reset' || inpT === 'submit' || inpT === 'image') {
-              try { el.click(); defaultAction = 'click'; } catch (e) {}
-            } else {
-              const form = el.form || (el.closest && el.closest('form'));
-              if (form) {
-                // HTML spec implicit form submission: find default submit button in tree order (including <input type="image">,
-                // which HTMLFormElement.elements omits); click if enabled & guard-clean, no-op if disabled.
-                // If no submit button exists, submit only when the form has at most one text-entry input.
-                let defBtn = null;
-                let textInputCount = 0;
-                const formDoc = form.ownerDocument || document;
-                const formRoot = form.getRootNode ? form.getRootNode() : formDoc;
-                const qScope = (formRoot && typeof formRoot.querySelectorAll === 'function') ? formRoot : formDoc;
-                const fEls = toList(qScope.querySelectorAll('button, input'));
-                for (let fi = 0; fi < fEls.length; fi++) {
-                  const fe = fEls[fi];
-                  if (!fe || fe.nodeType !== 1) continue;
-                  if (fe.form !== form) continue;
-                  const ft = (fe.tagName || '').toUpperCase();
-                  if (!defBtn) {
-                    if (ft === 'BUTTON') {
-                      const bt = String(fe.type || 'submit').toLowerCase();
-                      if (bt === 'submit') defBtn = fe;
-                    } else if (ft === 'INPUT') {
-                      const it = String(fe.type || '').toLowerCase();
-                      if (it === 'submit' || it === 'image') defBtn = fe;
+    for (let rep = 0; rep < rawCount; rep++) {
+      if (rep > 0) {
+        const repErr = checkPressAllowed(createModalContext());
+        if (repErr) return safeStringify(Object.assign({}, repErr, { pressesDelivered: rep }));
+      }
+      const kdEv = new win.KeyboardEvent('keydown', evOpts);
+      el.dispatchEvent(kdEv);
+      let kpPrevented = false;
+      if (actualKey.length === 1 || actualKey === 'Enter') {
+        const kpEv = new win.KeyboardEvent('keypress', evOpts);
+        el.dispatchEvent(kpEv);
+        kpPrevented = kpEv.defaultPrevented;
+      }
+      const noMod = !m.meta && !m.ctrl && !m.alt;
+      if (!kdEv.defaultPrevented && !kpPrevented && noMod && isConnectedToTop(el)) {
+        const tagUp = (el.tagName || '').toUpperCase();
+        const postErr = checkPressAllowed(createModalContext());
+        if (!postErr) {
+          if (actualKey === 'Enter') {
+            if (tagUp === 'INPUT') {
+              const inpT = String(el.type || '').toLowerCase();
+              if (inpT === 'button' || inpT === 'reset' || inpT === 'submit' || inpT === 'image') {
+                try { el.click(); defaultAction = 'click'; } catch (e) {}
+              } else {
+                const form = el.form || (el.closest && el.closest('form'));
+                if (form) {
+                  let defBtn = null;
+                  let textInputCount = 0;
+                  const formDoc = form.ownerDocument || document;
+                  const formRoot = form.getRootNode ? form.getRootNode() : formDoc;
+                  const qScope = (formRoot && typeof formRoot.querySelectorAll === 'function') ? formRoot : formDoc;
+                  const fEls = toList(qScope.querySelectorAll('button, input'));
+                  for (let fi = 0; fi < fEls.length; fi++) {
+                    const fe = fEls[fi];
+                    if (!fe || fe.nodeType !== 1) continue;
+                    if (fe.form !== form) continue;
+                    const ft = (fe.tagName || '').toUpperCase();
+                    if (!defBtn) {
+                      if (ft === 'BUTTON') {
+                        const bt = String(fe.type || 'submit').toLowerCase();
+                        if (bt === 'submit') defBtn = fe;
+                      } else if (ft === 'INPUT') {
+                        const it = String(fe.type || '').toLowerCase();
+                        if (it === 'submit' || it === 'image') defBtn = fe;
+                      }
+                    }
+                    if (ft === 'INPUT') {
+                      const it = String(fe.type || 'text').toLowerCase();
+                      if (it === 'text' || it === 'search' || it === 'url' || it === 'tel' || it === 'email' ||
+                          it === 'password' || it === 'date' || it === 'month' || it === 'week' || it === 'time' ||
+                          it === 'datetime-local' || it === 'number') {
+                        textInputCount++;
+                      }
                     }
                   }
-                  if (ft === 'INPUT') {
-                    const it = String(fe.type || 'text').toLowerCase();
-                    if (it === 'text' || it === 'search' || it === 'url' || it === 'tel' || it === 'email' ||
-                        it === 'password' || it === 'date' || it === 'month' || it === 'week' || it === 'time' ||
-                        it === 'datetime-local' || it === 'number') {
-                      textInputCount++;
+                  if (defBtn) {
+                    if (!isDisabledControl(defBtn) && !isInert(defBtn, createModalContext())) {
+                      if (!checkSubmitGuard(defBtn, allowSubmit === true)) {
+                        try { defBtn.click(); defaultAction = 'click'; } catch (e) {}
+                      }
                     }
+                  } else if (textInputCount <= 1) {
+                    try {
+                      if (typeof form.requestSubmit === 'function') form.requestSubmit();
+                      else form.submit();
+                      defaultAction = 'submit';
+                    } catch (e) {}
                   }
-                }
-                if (defBtn) {
-                  if (!isDisabledControl(defBtn) && !isInert(defBtn, createModalContext())) {
-                    if (!checkSubmitGuard(defBtn, allowSubmit === true)) {
-                      try { defBtn.click(); defaultAction = 'click'; } catch (e) {}
-                    }
-                  }
-                } else if (textInputCount <= 1) {
-                  try {
-                    if (typeof form.requestSubmit === 'function') form.requestSubmit();
-                    else form.submit();
-                    defaultAction = 'submit';
-                  } catch (e) {}
                 }
               }
+            } else if (tagUp === 'BUTTON' || tagUp === 'A' || tagUp === 'SUMMARY') {
+              try { el.click(); defaultAction = 'click'; } catch (e) {}
             }
-          } else if (tagUp === 'BUTTON' || tagUp === 'A' || tagUp === 'SUMMARY') {
-            try { el.click(); defaultAction = 'click'; } catch (e) {}
-          }
-        } else if (actualKey === ' ') {
-          if (tagUp === 'BUTTON' || tagUp === 'SUMMARY' || (tagUp === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio' || el.type === 'button'))) {
-            try { el.click(); defaultAction = 'click'; } catch (e) {}
+          } else if (actualKey === ' ') {
+            if (tagUp === 'BUTTON' || tagUp === 'SUMMARY' || (tagUp === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio' || el.type === 'button'))) {
+              try { el.click(); defaultAction = 'click'; } catch (e) {}
+            }
           }
         }
       }
+      let edit;
+      if (editorKey && !kdEv.defaultPrevented && !kpPrevented) {
+        edit = checkPressAllowed(createModalContext()) || editShortcut(el, actualKey.toLowerCase());
+      }
+      el.dispatchEvent(new win.KeyboardEvent('keyup', evOpts));
+      if (edit && edit.error) return safeStringify({ ok: false, key: actualKey, error: edit.error });
+      if (edit) defaultAction = edit.defaultAction;
     }
-    let edit;
-    if (editorKey && !kdEv.defaultPrevented && !kpPrevented) {
-      edit = checkPressAllowed(createModalContext()) || editShortcut(el, actualKey.toLowerCase());
-    }
-    el.dispatchEvent(new win.KeyboardEvent('keyup', evOpts));
-    if (edit && edit.error) return safeStringify({ ok: false, key: actualKey, error: edit.error });
-    if (edit) defaultAction = edit.defaultAction;
     const pressOut = { ok: true, key: actualKey, code: mapped[0], tag: el.tagName, id: el.id || '', url: location.href };
+    if (rawCount > 1) pressOut.count = rawCount;
     if (defaultAction) pressOut.defaultAction = defaultAction;
     return safeStringify(pressOut);
   };
 
-  const scroll = (targetSpec, px) => {
+  const findScrollableContainer = (horiz) => {
+    const se = document.scrollingElement || document.documentElement;
+    if (se && (horiz ? (se.scrollWidth > se.clientWidth + 1) : (se.scrollHeight > se.clientHeight + 1))) {
+      return null; // window itself is scrollable on this axis
+    }
+    let best = null;
+    let bestScore = 0;
+    const all = queryAllDeep('*');
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      if (!el || el === document.documentElement || el === document.body) continue;
+      const overflowPx = horiz ? (el.scrollWidth - el.clientWidth) : (el.scrollHeight - el.clientHeight);
+      if (overflowPx <= 2) continue;
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const st = win.getComputedStyle ? win.getComputedStyle(el) : null;
+      if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+      const ov = horiz ? st.overflowX : st.overflowY;
+      if (ov !== 'auto' && ov !== 'scroll' && ov !== 'overlay') continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const score = r.width * r.height + overflowPx;
+      if (score > bestScore) { bestScore = score; best = el; }
+    }
+    return best;
+  };
+
+  const scroll = (targetSpec, px, containerSel) => {
     const target = String(targetSpec || 'down');
     const hasPx = px !== undefined && px !== null && px !== '';
     const dist = hasPx ? Number(px) : 600;
     if (!Number.isFinite(dist)) return safeStringify({ ok: false, error: 'INVALID_PX', target });
-    if (target === 'top') window.scrollTo({ top: 0, behavior: 'instant' });
-    else if (target === 'bottom') window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });
-    else if (target === 'down') window.scrollBy({ top: dist, behavior: 'instant' });
-    else if (target === 'up') window.scrollBy({ top: -dist, behavior: 'instant' });
-    else {
+    const isVertDir = target === 'top' || target === 'bottom' || target === 'down' || target === 'up';
+    const isHorizDir = target === 'left' || target === 'right' || target === 'start' || target === 'leftmost' || target === 'end' || target === 'rightmost';
+    if (isVertDir || isHorizDir) {
+      let sc = null;
+      if (containerSel && typeof containerSel === 'string') {
+        const sel = containerSel.startsWith('css:') ? containerSel.slice(4) : containerSel;
+        sc = isRefSpec(sel) ? (resolveRef(sel).el || null) : queryDeep(sel);
+        if (!sc) return safeStringify({ ok: false, error: 'NOT_FOUND', selector: containerSel });
+      } else {
+        sc = findScrollableContainer(isHorizDir);
+      }
+      if (sc) {
+        if (target === 'top') sc.scrollTo({ top: 0, behavior: 'instant' });
+        else if (target === 'bottom') sc.scrollTo({ top: sc.scrollHeight, behavior: 'instant' });
+        else if (target === 'down') sc.scrollBy({ top: dist, behavior: 'instant' });
+        else if (target === 'up') sc.scrollBy({ top: -dist, behavior: 'instant' });
+        else if (target === 'start' || target === 'leftmost') sc.scrollTo({ left: 0, behavior: 'instant' });
+        else if (target === 'end' || target === 'rightmost') sc.scrollTo({ left: sc.scrollWidth, behavior: 'instant' });
+        else if (target === 'right') sc.scrollBy({ left: dist, behavior: 'instant' });
+        else if (target === 'left') sc.scrollBy({ left: -dist, behavior: 'instant' });
+        const maxX = Math.max(0, (sc.scrollWidth || 0) - (sc.clientWidth || 0));
+        const maxY = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
+        return safeStringify({
+          ok: true, target,
+          container: (sc.tagName || '').toLowerCase() + (sc.id ? ('#' + sc.id) : ''),
+          scrollX: Math.round(sc.scrollLeft || 0),
+          scrollY: Math.round(sc.scrollTop || 0),
+          maxScrollX: Math.round(maxX),
+          maxScrollY: Math.round(maxY),
+        });
+      }
+      if (target === 'top') window.scrollTo({ top: 0, behavior: 'instant' });
+      else if (target === 'bottom') window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });
+      else if (target === 'down') window.scrollBy({ top: dist, behavior: 'instant' });
+      else if (target === 'up') window.scrollBy({ top: -dist, behavior: 'instant' });
+      else if (target === 'start' || target === 'leftmost') window.scrollTo({ left: 0, behavior: 'instant' });
+      else if (target === 'end' || target === 'rightmost') window.scrollTo({ left: document.documentElement.scrollWidth, behavior: 'instant' });
+      else if (target === 'right') window.scrollBy({ left: dist, behavior: 'instant' });
+      else if (target === 'left') window.scrollBy({ left: -dist, behavior: 'instant' });
+    } else {
       let el = null;
       if (isRefSpec(target)) {
         const r = resolveRef(target);
@@ -4533,10 +4754,11 @@
         el = queryDeep(sel);
         if (!el) return safeStringify({ ok: false, error: 'NOT_FOUND', target });
       }
-      el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
     }
+    const maxX = Math.max(0, (document.documentElement.scrollWidth || 0) - window.innerWidth);
     const maxY = Math.max(0, (document.documentElement.scrollHeight || 0) - window.innerHeight);
-    return safeStringify({ ok: true, target, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), maxScrollY: Math.round(maxY) });
+    return safeStringify({ ok: true, target, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), maxScrollX: Math.round(maxX), maxScrollY: Math.round(maxY) });
   };
 
   const upload = (selector, info) => {
@@ -4847,8 +5069,8 @@
       return { ok: true, el: r.el, matchCount: 1 };
     }
     const mctx = modalCtx || createModalContext();
-    if (isCss) {
-      const all = queryAllDeep(query);
+    const findCss = (sel) => {
+      const all = queryAllDeep(sel);
       const hits = [];
       for (let i = 0; i < all.length; i++) {
         if (!isInert(all[i], mctx)) hits.push(all[i]);
@@ -4857,10 +5079,14 @@
       if (chosen.length === 0) return { ok: false, error: 'NOT_FOUND', query };
       if (strict && chosen.length > 1) return { ok: false, ambiguous: true, error: 'AMBIGUOUS', query, count: chosen.length };
       return { ok: true, el: chosen[0], matchCount: chosen.length };
+    };
+    if (isCss) return findCss(query);
+    if (!literalText && typeof query === 'string' && query.startsWith('css:')) {
+      return findCss(query.slice(4));
     }
     const re = compileMatcher(query, literalText);
     const qLower = String(query).trim().toLowerCase();
-    const nl = queryAllDeep('button, a, input, textarea, select, summary, [role~="button" i], [role~="tab" i], [role~="menuitem" i], [role~="menuitemcheckbox" i], [role~="menuitemradio" i], [role~="option" i], [role~="link" i], label, [draggable="true"]');
+    const nl = queryAllDeep('button, a, input, textarea, select, summary, [role~="button" i], [role~="tab" i], [role~="menuitem" i], [role~="menuitemcheckbox" i], [role~="menuitemradio" i], [role~="option" i], [role~="link" i], label, [draggable="true"], .ui-sortable-handle, .ui-draggable-handle, .ui-slider-handle, [tabindex]:not([tabindex="-1"])');
     const exact = [];
     const partial = [];
     for (let i = 0; i < nl.length; i++) {
@@ -4874,6 +5100,10 @@
     const matches = strict
       ? (exact.length > 0 && partial.length === 0 ? exact : exact.concat(partial))
       : (exact.length > 0 ? exact.concat(partial) : partial);
+    if (matches.length === 0 && !literalText && typeof query === 'string' &&
+        /^(?:#[A-Za-z_-]|[.][A-Za-z_-]|\[|[A-Za-z][A-Za-z0-9_-]*(?:#[A-Za-z_-]|[.][A-Za-z_-]|\[|\s*>\s*))/.test(query.trim())) {
+      return findCss(query.trim());
+    }
     if (matches.length === 0) return { ok: false, error: 'NOT_FOUND', query };
     if (strict && matches.length > 1) return { ok: false, ambiguous: true, error: 'AMBIGUOUS', query, count: matches.length };
     return { ok: true, el: matches[0], matchCount: matches.length };
@@ -4919,7 +5149,7 @@
       return safeStringify({ ok: false, error: 'INERT', label, tag: el.tagName });
     }
     if (o.focus) {
-      try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
+      focusWithEvents(el);
     }
     const vr = measureViewportRect(el, true);
     if (!vr.inViewport) {
@@ -5044,7 +5274,30 @@
     if (!fromRect.inViewport || !toRect.inViewport) {
       return safeStringify({ ok: false, error: 'OUT_OF_VIEWPORT', from: fromRect, to: toRect });
     }
-    return safeStringify({ ok: true, from: fromRect, to: toRect });
+    let dropX = toRect.vx;
+    let dropY = toRect.vy;
+    const sameList = (r1.el.parentElement && r1.el.parentElement === r2.el.parentElement) ||
+      ((r1.el.classList && r1.el.classList.contains('ui-sortable-handle')) &&
+       (r2.el.classList && r2.el.classList.contains('ui-sortable-handle')));
+    if (sameList) {
+      const horizOverlap = Math.min(fromRect.left + fromRect.width, toRect.left + toRect.width) - Math.max(fromRect.left, toRect.left);
+      const minW = Math.min(fromRect.width, toRect.width);
+      const minH = Math.min(fromRect.height, toRect.height);
+      if (minW > 0 && horizOverlap > minW * 0.5 && Math.abs(toRect.vy - fromRect.vy) >= minH * 0.5) {
+        dropY = toRect.vy > fromRect.vy
+          ? Math.round(toRect.top + toRect.height * 0.85)
+          : Math.round(toRect.top + toRect.height * 0.15);
+      }
+    }
+    return safeStringify({
+      ok: true,
+      from: fromRect,
+      to: toRect,
+      dropX,
+      dropY,
+      fromLabel: safeSlice(getElText(r1.el), 80),
+      toLabel: safeSlice(getElText(r2.el), 80),
+    });
   };
 
   const sanitizeNetUrl = (raw) => {
@@ -5864,6 +6117,6 @@
     return safeStringify({ ok: failed.length === 0, failedChecks: failed, url: location.href });
   };
 
-  window.__sctl = { v: 7, build: WANTED_BUILD, safeStringify, computeTextLineDiff, snapshot, read, click, setChecked, fill, select, pickOption, press, scroll, upload, runDomBatch, checkWaitState, checkDoneWhen, locateForOs, locatePairForOs, net, scrollInfo, obstacles, dismiss, dismissStatus, guardAtPoint };
+  window.__sctl = { v: 7, build: WANTED_BUILD, safeStringify, computeTextLineDiff, snapshot, read, click, setChecked, fill, select, pickOption, press, preparePressForCdp, scroll, upload, runDomBatch, checkWaitState, checkDoneWhen, locateForOs, locatePairForOs, net, scrollInfo, obstacles, dismiss, dismissStatus, guardAtPoint };
   return 'ok';
 })();

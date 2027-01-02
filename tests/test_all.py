@@ -10691,6 +10691,170 @@ def test_v0116_ergonomics_and_calendar_fast_path():
     return "v0.1.16 auto-CSS click + standalone --compact + MCP strict keys + SQLite calendar + clip ok + notify last_assistant_message ok"
 
 
+def test_v0127_interaction_precision_and_timing():
+    """Verify v0.1.27 fixes: unfocused focus event, hover+settle submenu, slider/sortable/spinner refs, --count, --hold-ms, CDP key chords, overflow-x scroll, drag, reload, wait --ms, and visible h1 in read."""
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    chrome_bin = os.environ.get("CHROME_CTL_BIN") or str(BUILD_DIR / "chrome-ctl")
+    chrome_app = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if not os.path.exists(chrome_app):
+        return "v0.1.27 skipped (Chrome not installed)"
+
+    html = """<!doctype html><html><head><title>Doc 9110: Demo Page</title>
+    <style>
+      #hscroll { width: 200px; overflow-x: auto; white-space: nowrap; border: 1px solid #ccc; }
+      .box { display: inline-block; width: 300px; height: 40px; }
+      #sub { display: none; }
+      .ui-slider-handle, .ui-spinner-button { display: inline-block; width: 16px; height: 16px; }
+      .ui-sortable-handle { height: 24px; margin: 2px 0; background: #eee; }
+    </style></head><body>
+      <h1 style="display:none">Hidden Title</h1>
+      <h1>Main Heading</h1>
+      <input id="ft" type="text" onfocus="document.getElementById('fstat').textContent='FOCUSED'">
+      <div id="fstat">IDLE</div>
+      <div id="menu" role="menuitem" onmouseenter="setTimeout(()=>{document.getElementById('sub').style.display='block';}, 120)">ParentMenu</div>
+      <div id="sub"><button id="subbtn" onclick="document.getElementById('mstat').textContent='SUB_OK'">SubItem</button></div>
+      <div id="mstat">NONE</div>
+      <span id="sl" tabindex="0" class="ui-slider-handle" onkeydown="if(event.key==='ArrowDown'){window._sv=(window._sv||10)-1;document.getElementById('sval').textContent=window._sv;}"></span>
+      <div id="sval">10</div>
+      <a class="ui-spinner-button ui-spinner-up" role="button" onclick="window._sp=(window._sp||0)+1;document.getElementById('spval').textContent=window._sp"><span class="ui-icon ui-icon-triangle-1-n"></span></a>
+      <a class="ui-spinner-button ui-spinner-down" role="button" onclick="window._sp=(window._sp||0)-1;document.getElementById('spval').textContent=window._sp"><span class="ui-icon ui-icon-triangle-1-s"></span></a>
+      <div id="spval">0</div>
+      <button id="holdbtn" onmousedown="window._ht0=Date.now()" onmouseup="window._hd=Date.now()-window._ht0;document.getElementById('hstat').textContent=window._hd>=250?'HELD_OK':'SHORT'">Hold Me</button>
+      <div id="hstat">WAIT</div>
+      <button id="paybtn" onclick="document.getElementById('pstat').textContent='PAID'">Pay $49</button>
+      <div id="pstat">SAFE</div>
+      <ul id="list"><li class="ui-sortable-handle" id="i1">Alpha</li><li class="ui-sortable-handle" id="i2">Beta</li></ul>
+      <div id="dstat">0</div>
+      <div id="hscroll"><span class="box">B1</span><span class="box">B2</span><span class="box">B3</span><span class="box">B4</span></div>
+      <div id="kstat">NO_CHORD</div>
+      <script>
+        let held = new Set();
+        let pending = null;
+        window.addEventListener('keydown', (e) => {
+          const k = e.key.toLowerCase();
+          if (!held.has(k)) {
+            const next = new Set([...held, k]);
+            clearTimeout(pending);
+            pending = setTimeout(() => {
+              held = next;
+              if (held.has('control') && held.has('shift') && held.has('y')) {
+                document.getElementById('kstat').textContent = 'CHORD_OK';
+              }
+            }, 0);
+          }
+        });
+        window.addEventListener('mousedown', (e) => { window._dm = e.clientY; });
+        window.addEventListener('mouseup', (e) => {
+          if (window._dm !== undefined && e.clientY > window._dm + 18) {
+            document.getElementById('dstat').textContent = 'DRAG_OK';
+          }
+        });
+      </script>
+    </body></html>"""
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a): pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cdp_port = free_port()
+    with _temp_chrome_dir("macuse-v0127-") as td:
+        ch = subprocess.Popen(
+            [chrome_app, f"--remote-debugging-port={cdp_port}", f"--user-data-dir={os.path.join(td, 'prof')}",
+             "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            dl = time.monotonic() + 15.0
+            while time.monotonic() < dl:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/version", timeout=0.5) as resp:
+                        if resp.status == 200: break
+                except Exception:
+                    time.sleep(0.05)
+
+            def cc(*args):
+                return run([chrome_bin, "--port", str(cdp_port), *args], timeout=20)[0]
+
+            assert cc("open", f"http://127.0.0.1:{srv_port}/", "--wait").returncode == 0
+
+            # 1. Zero-inject read extracts visible h1 (skipping hidden h1) when different from title
+            r0 = json.loads(cc("read", "active", "--max", "2000").stdout)
+            assert r0.get("h1") == "Main Heading", r0
+
+            # 2. Snapshot exposes slider, sortable draggables, and directional icon-only spinner labels
+            snap = cc("snapshot", "active", "--interactive", "--compact").stdout
+            assert "slider#sl" in snap and '"up"' in snap and '"down"' in snap and 'draggable#i1 "Alpha"' in snap, snap
+
+            # 3. Unfocused tab click fires focus event
+            assert cc("click", "active", "#ft").returncode == 0
+            assert cc("eval", "active", "document.getElementById('fstat').textContent").stdout.strip() == "FOCUSED"
+
+            # 4. Hover with adaptive settle catches delayed submenu in one call
+            h_out = cc("hover", "active", "ParentMenu", "--snapshot", "--interactive", "--compact", "--diff")
+            assert h_out.returncode == 0 and "SubItem" in h_out.stdout, (h_out.returncode, h_out.stdout, h_out.stderr)
+            assert cc("click", "active", "SubItem").returncode == 0
+            assert cc("eval", "active", "document.getElementById('mstat').textContent").stdout.strip() == "SUB_OK"
+
+            # 5. press --count and click --count + guard rejections
+            assert cc("press", "active", "ArrowDown", "#sl", "--count", "4").returncode == 0
+            assert cc("eval", "active", "document.getElementById('sval').textContent").stdout.strip() == "6"
+            assert cc("click", "active", ".ui-spinner-up", "--css", "--count", "3").returncode == 0
+            assert cc("eval", "active", "document.getElementById('spval').textContent").stdout.strip() == "3"
+            assert cc("click", "active", "#paybtn", "--count", "2", "--allow-submit").returncode == 1
+            p_blk_cnt = cc("click", "active", "#paybtn", "--count", "2")
+            assert p_blk_cnt.returncode == 3 and json.loads(p_blk_cnt.stdout).get("reason") == "SUBMIT_GUARD", p_blk_cnt.stdout
+
+            # 6. click --hold-ms holds >= 250ms and enforces SUBMIT_GUARD
+            p_hold = cc("click", "active", "#holdbtn", "--hold-ms", "320")
+            assert p_hold.returncode == 0 and json.loads(p_hold.stdout).get("holdMs") == 320, (p_hold.returncode, p_hold.stdout, p_hold.stderr)
+            assert cc("eval", "active", "document.getElementById('hstat').textContent").stdout.strip() == "HELD_OK"
+            p_blk_hold = cc("click", "active", "#paybtn", "--hold-ms", "100")
+            assert p_blk_hold.returncode == 3 and json.loads(p_blk_hold.stdout).get("reason") == "SUBMIT_GUARD", p_blk_hold.stdout
+            assert cc("eval", "active", "document.getElementById('pstat').textContent").stdout.strip() == "SAFE"
+
+            # 7. Real CDP key chord triggers async key-set listener
+            p_kc = cc("press", "active", "Control+Shift+Y")
+            assert p_kc.returncode == 0 and json.loads(p_kc.stdout).get("cdp") is True, (p_kc.returncode, p_kc.stdout, p_kc.stderr)
+            assert cc("eval", "active", "document.getElementById('kstat').textContent").stdout.strip() == "CHORD_OK"
+
+            # 8. drag by CSS/ref uses smart vertical drop offset
+            p_dr = cc("drag", "active", "#i1", "#i2", "--css")
+            assert p_dr.returncode == 0 and json.loads(p_dr.stdout).get("action") == "drag", (p_dr.returncode, p_dr.stdout, p_dr.stderr)
+            assert cc("eval", "active", "document.getElementById('dstat').textContent").stdout.strip() == "DRAG_OK"
+
+            # 9. scroll auto-detects overflow-x container and supports right/end
+            p_sc = cc("scroll", "active", "right", "350")
+            sc_d = json.loads(p_sc.stdout)
+            assert p_sc.returncode == 0 and sc_d.get("scrollX", 0) >= 300 and sc_d.get("maxScrollX", 0) > 500, sc_d
+            sc_end = json.loads(cc("scroll", "active", "end").stdout)
+            assert sc_end["scrollX"] == sc_end["maxScrollX"], sc_end
+
+            # 10. wait --ms and reload + bounds checks
+            assert cc("wait", "active", "--ms", "0").returncode == 1
+            assert cc("wait", "active", "--ms", "50").returncode == 0
+            p_rel = cc("reload", "active", "--wait")
+            assert p_rel.returncode == 0 and json.loads(p_rel.stdout).get("action") == "reload", p_rel.stdout
+            assert cc("eval", "active", "document.getElementById('fstat').textContent").stdout.strip() == "IDLE"
+        finally:
+            ch.terminate()
+            try: ch.wait(timeout=5)
+            except Exception: ch.kill()
+            srv.shutdown()
+            srv.server_close()
+    return "focus + hover-settle + slider/spinner/sortable + count + hold-ms + CDP-chord + drag + scroll-x + reload + h1 OK"
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run with assertions enabled")
@@ -10740,6 +10904,7 @@ if __name__ == "__main__":
     test("v0.1.11 floor upgrades & silent SPA bug fixes", test_v0111_floor_upgrades_and_silent_bug_fixes, ci=True)
     test("v0.1.12 mac-use-mcp + done-when + resumable checkpoints", test_v0112_mcp_done_when_and_resumable_checkpoints, ci=True)
     test("v0.1.16 ergonomics, strict MCP args & SQLite calendar fast path", test_v0116_ergonomics_and_calendar_fast_path, ci=True)
+    test("v0.1.27 interaction precision, hover/drag/hold/CDP-chord/scroll-x/reload/h1", test_v0127_interaction_precision_and_timing, ci=True)
     test("harness-retro regressions (flags/fill-css/js/wait/TSV-parity/H1-py)", test_harness_retro_regressions)
 
     test("native CLIs + custom SHARE_DIR isolated install", test_standalone_native_clis_and_custom_install)

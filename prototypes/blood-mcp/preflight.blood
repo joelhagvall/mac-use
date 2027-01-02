@@ -18,7 +18,7 @@ priv fn targeted(r: Request, include_reads: bool) -> bool {
     match r.args[i] {
         "click" | "click-xy" | "click-os" | "drag" | "drag-xy" | "dismiss" | "fill" |
         "select" | "check" | "uncheck" | "press" | "batch" | "parallel" | "pipe" | "resume" |
-        "eval" | "js" | "wait" | "navigate" | "goto" | "scroll" | "hover" | "upload" | "type-os" => true,
+        "eval" | "js" | "wait" | "navigate" | "goto" | "reload" | "scroll" | "hover" | "upload" | "type-os" => true,
         "snapshot" | "read" | "text" | "obstacles" | "screenshot" => include_reads,
         _ => false,
     }

@@ -181,7 +181,18 @@ Freeze the reviewed file before testing. Compare its SHA-256 digest with `tasks_
 
 ### External tasks and public sites
 
-The [external runner](benchmarks/external/run.py) tests 32 [MiniWoB++](https://github.com/Farama-Foundation/MiniWoB-plusplus/tree/9817e4c9618092f2db8962e13690ed718d3f4db8) environments, 24 [WebGames](https://github.com/convergence-ai/webgames/tree/309866f64642b864414ca2c7ff956e59e01d3317) challenges and 24 [public pages](benchmarks/external/live.py). Report these samples separately. They do not measure either full benchmark. Each task gets a new headless Chrome profile, Blood MCP and the configured OpenCode Go model. The runner stops the model after 90 seconds. MiniWoB++ keeps its own 10, 15, 20 or 30 second episode timer. Time includes the model and tools after page setup.
+The [external runner](benchmarks/external/run.py) tests 32 [MiniWoB++](https://github.com/Farama-Foundation/MiniWoB-plusplus/tree/9817e4c9618092f2db8962e13690ed718d3f4db8) environments, 24 [WebGames](https://github.com/convergence-ai/webgames/tree/309866f64642b864414ca2c7ff956e59e01d3317) challenges and 24 [public pages](benchmarks/external/live.py) through Blood MCP (`--arm blood`) or Playwright MCP (`--arm playwright`) under matching policy gates. Report these samples separately. They do not measure either full benchmark. Each task gets a new headless Chrome profile and the configured OpenCode Go model (`opencode-go/gpt-6-luna`). The runner stops the model after 90 seconds. MiniWoB++ keeps its own 10, 15, 20 or 30 second episode timer. Time includes the model and tools after page setup.
+
+On 2 January 2027, mac-use 0.1.27 (Blood MCP `--jobs auto`) and Playwright MCP ran the same 80 tasks (identical MiniWoB++ seeds and native timers, same 24 WebGames, same 24 public read-only pages):
+
+| Sample | Blood 0.1.26 | Blood 0.1.27 | Playwright MCP |
+| --- | ---: | ---: | ---: |
+| MiniWoB++ (32, native timers, matched seeds) | 24/32 (med 6.56 s, p95 24.38 s) | **28/32** (med **5.61 s**, p95 **15.68 s**) | 26/32 (med 6.26 s, p95 17.94 s) |
+| WebGames (24, upstream answer / strict URL) | 18/24 (17/24; med 18.86 s, p95 90.01 s) | 20/24 (19/24; med 16.24 s, p95 **71.04 s**) | **22/24** (21/24; med **14.13 s**, p95 90.01 s) |
+| Public sites (24, read-only) | 21/24 (med 2.51 s, p95 3.81 s) | **22/24** (med **2.40 s**, p95 **3.01 s**, 24 calls) | **22/24** (med 2.83 s, p95 3.84 s, 33 calls) |
+| **Total (80, upstream answer / strict URL)** | 63/80 (62/80) | **70/80** (69/80) | **70/80** (69/80) |
+
+Across all 65 tasks strictly passed by both arms, Blood 0.1.27 had a matched median of **4.69 s** vs **5.70 s** for Playwright (-17.8%) and total wall time of **470.58 s** vs **555.66 s** (-15.3%).
 
 Use the pinned sources with a local Blood build, pnpm and an authenticated OpenCode installation. The public run sends visible page content to the configured model. It permits only reads, snapshots and screenshots.
 
@@ -193,9 +204,12 @@ git clone https://github.com/convergence-ai/webgames.git build/external/webgames
 git -C build/external/webgames checkout --detach 309866f64642b864414ca2c7ff956e59e01d3317
 (cd build/external/webgames/webgames && pnpm install --frozen-lockfile --ignore-scripts && pnpm exec vite build)
 python3 -W error::ResourceWarning benchmarks/external/test_external.py
-python3 benchmarks/external/run.py miniwob build/external/mini-results.json
-python3 benchmarks/external/run.py webgames build/external/game-results.json
-python3 benchmarks/external/run.py live build/external/public-results.json
+python3 benchmarks/external/run.py miniwob build/external/mini-results.json --arm blood
+python3 benchmarks/external/run.py miniwob build/external/mini-pw.json --arm playwright --match-seeds build/external/mini-results.json
+python3 benchmarks/external/run.py webgames build/external/game-results.json --arm blood
+python3 benchmarks/external/run.py webgames build/external/game-pw.json --arm playwright
+python3 benchmarks/external/run.py live build/external/public-results.json --arm blood
+python3 benchmarks/external/run.py live build/external/public-pw.json --arm playwright
 python3 benchmarks/external/run.py miniwob build/external/mini-results.json --verify
 ```
 

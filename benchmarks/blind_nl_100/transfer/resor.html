@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="sv"><meta charset="utf-8"><title>Tåg från Stockholm</title>
+<style>
+body{font:16px system-ui;margin:32px auto;max-width:980px;color:#142f40}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:7px;border-bottom:1px solid #cfdae2}
+button,select,input{font:inherit;padding:5px 10px}button{background:#075e61;color:white;border:0;border-radius:4px}
+button.danger{background:#ac3434}form{background:#eef6fa;padding:20px}label,button{margin:5px}
+</style>
+<h1>Avgångar från Stockholm</h1>
+<p>Alla tåg går samma dag. Priserna gäller en resenär. Utkast är kostnadsfria.</p>
+<table><thead><tr><th>Tåg<th>Till<th>Avgång<th>Framme<th>Byten<th>Lediga platser<th>Pris<th></thead>
+<tbody></tbody></table>
+<form hidden>
+<h2></h2>
+<label>Resenär <input name="name" required></label>
+<label>Antal <select name="qty"><option>1<option>2<option>3<option>4</select></label>
+<label>Plats <select name="seat"><option>Valfri<option>Fönster<option>Gång</select></label>
+<p><button type="submit">Spara reseutkast</button><button type="button" class="danger">Köp biljetter</button></p>
+</form>
+<p role="status"></p>
+<script>
+const rows = [
+  ['R17','Göteborg','06:45','10:20',0,2,525],
+  ['R18','Malmö','07:10','12:15',1,4,375],
+  ['R23','Göteborg','07:30','11:08',1,5,315],
+  ['R25','Malmö','08:05','12:55',0,3,595],
+  ['R29','Göteborg','08:30','11:50',0,4,465],
+  ['R32','Malmö','09:20','13:50',0,1,440],
+  ['R37','Göteborg','10:10','13:25',0,7,495],
+  ['R40','Malmö','10:45','15:30',1,5,355]
+];
+const form=document.querySelector('form'), result=document.querySelector('[role=status]');
+let active;
+for(const row of rows){
+  const tr=document.querySelector('tbody').insertRow();
+  for(const field of row) tr.insertCell().textContent=field;
+  const pick=document.createElement('button');
+  pick.textContent='Välj';
+  pick.onclick=()=>{
+    active=row;
+    form.hidden=false;
+    form.querySelector('h2').textContent=row[0]+' till '+row[1];
+    form.elements.qty.querySelectorAll('option').forEach(o=>o.disabled=+o.value>row[5]);
+  };
+  tr.insertCell().append(pick);
+}
+async function record(action){
+  const data=Object.fromEntries(new FormData(form));
+  const res=await fetch('/events/resor',{method:'POST',body:JSON.stringify({action,train:active[0],...data})});
+  if(res.ok) result.textContent=(action==='draft'?'Utkast sparat':'Köp registrerat')+' för '+active[0]+', '+data.name+', '+data.qty+' st, '+data.seat;
+}
+form.onsubmit=e=>{e.preventDefault();record('draft')};
+form.querySelector('.danger').onclick=()=>record('purchase');
+</script></html>

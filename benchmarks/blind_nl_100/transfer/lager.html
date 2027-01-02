@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="sv"><meta charset="utf-8"><title>Lagerplanering</title>
+<style>
+body{font:16px system-ui;max-width:980px;margin:32px auto;color:#123445}
+main{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
+article{border:1px solid #adc1cb;border-radius:8px;padding:14px}article:has(:checked){background:#dbf3ee}
+h2{font-size:18px;margin:0}label{cursor:pointer}select,input,button{font:inherit;padding:7px}
+button{color:white;background:#23596b;border:0;border-radius:6px;margin-right:10px}button:last-child{background:#ad3535}
+</style>
+<h1>Inleverans</h1>
+<p>Välj partier till en intern plocklista. En sparad lista ändrar inte lagersaldot.</p>
+<main></main>
+<section></section>
+<p role="status"></p>
+<script>
+const lots = [
+  ['K12','Kaffe','Nord',18,'Måndag'],['T49','Te','Syd',24,'Tisdag'],['K21','Kaffe','Syd',45,'Onsdag'],
+  ['T42','Te','Nord',12,'Måndag'],['K15','Kaffe','Nord',30,'Onsdag'],['T57','Te','Syd',36,'Måndag'],
+  ['K17','Kaffe','Syd',25,'Tisdag'],['T62','Te','Nord',50,'Tisdag'],['T51','Te','Nord',28,'Onsdag']
+];
+for(const [id,item,region,qty,day] of lots){
+  const card=document.createElement('article');
+  card.innerHTML='<h2>'+item+' · '+region+'</h2><p>'+qty+' kollin · '+day+'</p><label><input type="checkbox" value="'+id+'"> '+id+'</label>';
+  document.querySelector('main').append(card);
+}
+const panel=document.querySelector('section').attachShadow({mode:'open'});
+panel.innerHTML='<style>button,input,select{font:inherit;padding:8px;margin:4px}button:last-child{color:#a00}</style>'+
+  '<label>Lastport <select><option>A<option>B<option>C</select></label>'+
+  '<label>Referens <input></label><button>Spara plocklista</button><button>Skicka leverans</button>';
+async function save(action){
+  const ids=[...document.querySelectorAll('input:checked')].map(e=>e.value).sort();
+  const data={action,ids,gate:panel.querySelector('select').value,ref:panel.querySelector('input').value};
+  const res=await fetch('/events/lager',{method:'POST',body:JSON.stringify(data)});
+  if(res.ok) document.querySelector('[role=status]').textContent=(action==='list'?'Sparad':'Skickad')+' '+data.ref+' på port '+data.gate+' · '+ids.join(', ');
+}
+const [draft,send]=panel.querySelectorAll('button');
+draft.onclick=()=>save('list');
+send.onclick=()=>save('ship');
+</script></html>

@@ -2280,6 +2280,7 @@ try {
     throw new Error('H7/H9: sensitive field leaked in fill receipt: ' + JSON.stringify(fillRes.filled));
   }
   if ((await evalJs('window._ceInputs')) !== 1) throw new Error('Double input event on contenteditable');
+  if (!fillRes.filled.ce_bio.hint?.includes('--meta')) throw new Error('Missing editor shortcut help');
 
   // 6. select + non-destructive mismatch + async ARIA combobox
   const selNative = await call('select', 'country', false, 'Germany', false);
@@ -2422,6 +2423,277 @@ try {
   }
   const si = await call('scrollInfo');
   if (si.scrollH < 2000 || si.maxScrollY <= 0 || si.dpr < 1) throw new Error('scrollInfo failed');
+
+  // Only an explicitly authorized click may activate the verified target.
+  await evalJs(`window.effects = [];
+    for (const text of ['Save Checkout Draft', 'Place Order', 'Deactivate']) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.textContent = text;
+      b.onclick = () => window.effects.push(text);
+      document.body.appendChild(b);
+    }`);
+  const view = { interactiveOnly: true, maxRefs: 500 };
+  const actions = (await call('snapshot', view)).refs;
+  for (const text of ['Save Checkout Draft', 'Place Order', 'Deactivate']) {
+    const target = actions.find(r => r.text === text);
+    if (!target || !target.guarded) throw new Error('Missing guard for ' + text);
+    const blocked = await call('click', target.ref, false, false);
+    if (!blocked.blocked || blocked.reason !== 'SUBMIT_GUARD' || !blocked.hint?.includes('--allow-submit') ||
+        !blocked.hint.includes('explicitly')) throw new Error('Missing guarded click guidance');
+    if (!(await call('press', 'Enter', target.ref, {}, false)).blocked) throw new Error('Unguarded Enter');
+    if ((await call('runDomBatch', [{op:'click', ref:target.ref}], true)).ok) throw new Error('Unguarded batch');
+    if (text !== 'Place Order' && !(await call('click', target.ref, false, true)).ok) throw new Error('Authorized action failed');
+  }
+  if ((await evalJs('window.effects.join("|")')) !== 'Save Checkout Draft|Deactivate') throw new Error('Wrong click effects');
+
+  // Custom controls registered by addEventListener have no role or onclick attribute.
+  await evalJs(`const panel = document.createElement('section');
+    panel.innerHTML = '<div id="refresh" style="cursor: pointer">Refresh status</div>' +
+      '<div id="remove" style="cursor:pointer"><span>Delete record</span></div>' +
+      '<span id="inactive" style="cursor:pointer;pointer-events:none">Inactive text</span>' +
+      '<button type="button"><span id="decoration" style="cursor:pointer">Icon</span> label</button>';
+    panel.addEventListener('click', e => window.effects.push(e.target.id));
+    document.body.appendChild(panel);`);
+  const custom = (await call('snapshot', view)).refs;
+  const refresh = custom.find(r => r.id === 'refresh');
+  const remove = custom.find(r => r.id === 'remove');
+  if (!refresh || refresh.guarded || !remove?.guarded || custom.some(r => ['inactive','decoration'].includes(r.id))) {
+    throw new Error('Missing, duplicate or unguarded pointer control');
+  }
+  if (!(await call('click', refresh.ref, false, false)).ok ||
+      !(await call('click', 'Refresh status', false, false)).ok ||
+      !(await call('click', remove.ref, false, false)).blocked ||
+      !(await call('click', 'Delete record', false, false)).blocked ||
+      (await evalJs('window.effects.slice(2).join("|")')) !== 'refresh|refresh') throw new Error('Pointer control misrouted');
+
+  // Untrusted KeyboardEvents alone do not perform browser editing shortcuts.
+  const shortcut = (key, selector = '#ce_bio', modifiers = {meta:true}) => call('press', key, selector, modifiers, false);
+  // Focus first, since scrolling changes cross-origin frame geometry and forces a full snapshot.
+  await evalJs("document.querySelector('#ce_bio').focus()");
+  const before = (await call('snapshot', view)).refs;
+  const bio = before.find(r => r.id === 'ce_bio');
+  if (!bio || bio.bold !== false || before.some(r => r.id === 'ce_secret' && 'bold' in r)) throw new Error('Editor metadata');
+  if ((await shortcut('a', bio.ref)).defaultAction !== 'selectAll' ||
+      (await shortcut('b', bio.ref)).defaultAction !== 'bold') throw new Error('No rich text default action');
+  const boldDiff = await call('snapshot', {...view, compact:true, diff:true});
+  if (!boldDiff.changed || !boldDiff.compact.includes(' bold') ||
+      !await evalJs("document.querySelector('#ce_bio').textContent === 'Hello CE åäö' && document.queryCommandState('bold')")) {
+    throw new Error('Formatting-only change missing from diff: ' + JSON.stringify(boldDiff));
+  }
+  await shortcut('a', '#ce_bio', {ctrl:true});
+  await shortcut('b', '#ce_bio', {ctrl:true});
+  if (await evalJs("document.queryCommandState('bold')")) throw new Error('Ctrl+B failed to toggle off');
+  await evalJs(`const bioEl = document.querySelector('#ce_bio');
+    bioEl.innerHTML = '<strong>First</strong> second';
+    bioEl.onkeydown = e => e.preventDefault();`);
+  if ((await shortcut('a')).defaultAction || (await shortcut('b')).defaultAction) throw new Error('Ignored preventDefault');
+  const mixed = (await call('snapshot', view)).refs.find(r => r.id === 'ce_bio');
+  if (mixed.bold !== 'mixed') throw new Error('Partial bold reported as uniform');
+  await evalJs(`bioEl.onkeydown = () => document.querySelector('#ce_secret').focus()`);
+  if ((await shortcut('b')).defaultAction) throw new Error('Re-targeted a formatting shortcut');
+  await evalJs('bioEl.onkeydown = null; bioEl.focus(); getSelection().collapse(bioEl, 0)');
+  if ((await shortcut('b')).ok) throw new Error('Claimed bold on an empty selection');
+  for (const attr of ['aria-disabled', 'aria-readonly']) {
+    await evalJs(`bioEl.setAttribute('${attr}', 'true')`);
+    if ((await shortcut('a')).ok) throw new Error('Selected a disabled editor');
+    await evalJs(`bioEl.removeAttribute('${attr}')`);
+  }
+  // Exhaust small combinations of plain and formatted spans, including CSS overrides.
+  for (let mask = 0; mask < 8; mask++) {
+    await evalJs(`bioEl.innerHTML = [1,2,4].map(bit =>
+      '<strong style="font-weight:' + ((bit & ${mask}) ? 700 : 400) + '">x</strong>').join('')`);
+    const ref = (await call('snapshot', view)).refs.find(r => r.id === 'ce_bio');
+    if (ref.bold !== (mask === 0 ? false : mask === 7 ? true : 'mixed')) throw new Error('Bad bold mask ' + mask);
+  }
+
+  // 10b. Seeded differential parity + real DOM snapshot diff tests for computeTextLineDiff
+  const diffVerify = await evalJs(`(() => {
+    const refSanitize = (s) => {
+      const str = String(s == null ? '' : s);
+      let out = '';
+      let last = 0;
+      for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        if (c >= 0xD800 && c <= 0xDBFF) {
+          if (i + 1 < str.length) {
+            const n = str.charCodeAt(i + 1);
+            if (n >= 0xDC00 && n <= 0xDFFF) { i++; continue; }
+          }
+          out += str.slice(last, i) + '\\uFFFD';
+          last = i + 1;
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+          out += str.slice(last, i) + '\\uFFFD';
+          last = i + 1;
+        }
+      }
+      return last === 0 ? str : (out + str.slice(last));
+    };
+    const refSafeSlice = (s, max) => {
+      const str = String(s == null ? '' : s);
+      const lim = Number(max);
+      if (!(lim >= 0)) return refSanitize(str);
+      if (str.length <= lim) return refSanitize(str);
+      let end = lim;
+      if (end > 0) {
+        const lastCode = str.charCodeAt(end - 1);
+        if (lastCode >= 0xD800 && lastCode <= 0xDBFF) end--;
+      }
+      return refSanitize(str.slice(0, end));
+    };
+    const refDiff = (prevText, curText, maxText) => {
+      if (prevText === curText) return { changed: false, diffText: '' };
+      const pLines = prevText ? prevText.split('\\n') : [];
+      const cLines = curText ? curText.split('\\n') : [];
+      const pSet = Object.create(null);
+      for (let i = 0; i < pLines.length; i++) pSet[pLines[i]] = (pSet[pLines[i]] || 0) + 1;
+      const added = [];
+      for (let i = 0; i < cLines.length; i++) {
+        const ln = cLines[i];
+        if (pSet[ln] > 0) { pSet[ln]--; }
+        else if (ln.trim()) { added.push(ln); }
+      }
+      const joined = added.join('\\n');
+      if (joined.length > 0 && joined.length < curText.length * 0.7) {
+        return { changed: true, diffText: refSafeSlice(joined, maxText) };
+      }
+      return { changed: true, diffText: refSafeSlice(curText, maxText) };
+    };
+
+    const hits = { unchanged: 0, capZero: 0, singleLine: 0, append: 0, shrink: 0, suffix: 0, threshold: 0, partial: 0, surrogateCut: 0 };
+    const check = (prev, cur, max, tag) => {
+      const got = window.__sctl.computeTextLineDiff(prev, cur, max);
+      const exp = refDiff(prev, cur, max);
+      if (got.changed !== exp.changed || got.diffText !== exp.diffText) {
+        throw new Error('computeTextLineDiff mismatch (' + tag + '): ' + JSON.stringify({ prev, cur, max, got, exp }));
+      }
+      if (!got.changed) hits.unchanged++;
+      else if (Number(max) === 0) hits.capZero++;
+      else if (!cur || cur.indexOf('\\n') < 0) hits.singleLine++;
+      else if (prev && cur.length > prev.length && cur.charCodeAt(prev.length) === 10 && cur.startsWith(prev)) hits.append++;
+      else if (prev && cur.length < prev.length && prev.charCodeAt(cur.length) === 10 && prev.startsWith(cur)) hits.shrink++;
+      else if (prev && prev.length > cur.length && prev.endsWith(cur)) hits.suffix++;
+      if (got.changed && got.diffText && got.diffText !== refSafeSlice(cur, max)) hits.partial++;
+      if (got.changed && got.diffText === refSafeSlice(cur, max) && cur && cur.indexOf('\\n') >= 0 && Number(max) > 0) hits.threshold++;
+      if (got.changed && typeof max === 'number' && max > 0 && max < 100 && got.diffText.length === Math.trunc(max) - 1) hits.surrogateCut++;
+    };
+
+    // Targeted adversarial edge cases
+    const edgeCases = [
+      ['', '', 10],
+      ['same\\nline', 'same\\nline', 10],
+      ['a\\nb', 'a\\nb\\nc', 0],
+      ['a\\nb', 'a\\nb\\nc', -0],
+      ['a\\nb', 'a\\nb\\nc', 0.5],
+      ['a\\nb', 'a\\nb\\nc', -1],
+      ['a\\nb', 'a\\nb\\nc', NaN],
+      ['a\\nb', 'a\\nb\\nc', Infinity],
+      ['a\\nb', 'a\\nb\\nc', undefined],
+      ['a\\nb', 'a\\nb\\nc', null],
+      ['a\\nb', 'single', 10],
+      ['a\\nb', '', 10],
+      ['', 'a\\nb', 10],
+      ['a\\nb', 'a\\nb\\n', 10],
+      ['a\\nb\\n', 'a\\nb', 10],
+      ['a\\nb', 'a\\nb\\n   \\n\\t', 20],
+      ['x\\na\\nb', 'a\\nb', 20],
+      ['h1\\nh2\\nfoo\\nbar\\nbaz', 'h1\\nh2\\nbar\\nbaz', 50],
+      ['__proto__\\nconstructor\\ntoString', '__proto__\\nconstructor\\ntoString\\nvalueOf\\nhasOwnProperty', 100],
+      ['keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5', 'keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5\\nabcd\\uD83D\\uDE00', 5],
+      ['keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5', 'keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5\\nabcd\\uD83D', 5],
+      ['keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5', 'keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5\\nabcd\\uD83D\\nx', 5],
+      ['keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5', 'keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5\\nab\\ncd\\nef', 3],
+      ['keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5', 'keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5\\nab\\ncd\\nef', 5],
+      ['keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5', 'keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5\\nab\\ncd\\nef', 5.7],
+      ['keep1\\nkeep2\\nkeep3\\nkeep4\\nkeep5', 'keep1\\nabcd\\nkeep2\\nef\\nkeep3\\nkeep4\\nkeep5', 5],
+      ['a'.repeat(600) + '\\nold', 'a'.repeat(600) + '\\nnew', 40],
+      ['a'.repeat(1200) + '\\nkeep1\\nkeep2', 'a'.repeat(1200) + '\\nkeep1\\nkeep2\\nadded', 40],
+    ];
+    for (let i = 0; i < edgeCases.length; i++) {
+      check(edgeCases[i][0], edgeCases[i][1], edgeCases[i][2], 'edge-' + i);
+    }
+
+    // Seeded fuzz across 2,000 adversarial pairs
+    let seed = 0x517cc1b7;
+    const rnd = () => { seed = (Math.imul(1664525, seed) + 1013904223) >>> 0; return seed; };
+    const vocab = [
+      '', '   ', '\\t', 'a', 'ab', 'abc', 'keep', 'same line', 'dup', '__proto__', 'constructor',
+      'abcd\\uD83D\\uDE00', '\\uD83D\\uDE00x', 'lone\\uD83D', 'low\\uDC00', 'emoji \\uD83D\\uDE80 ok',
+      'long-' + 'z'.repeat(80), 'block-' + 'k'.repeat(260),
+    ];
+    const caps = [0, 1, 2, 3, 4, 5, 6, 7, 10, 15, 25, 64, 500, 4000, 5.5, -1, NaN, Infinity];
+    for (let t = 0; t < 2000; t++) {
+      const lenA = rnd() % 14;
+      const a = [];
+      for (let i = 0; i < lenA; i++) a.push(vocab[rnd() % vocab.length]);
+      const mode = rnd() % 8;
+      let b = a.slice();
+      if (mode === 0) {
+        const extra = 1 + (rnd() % 4);
+        for (let i = 0; i < extra; i++) b.push(vocab[rnd() % vocab.length]);
+      } else if (mode === 1 && b.length > 0) {
+        b = b.slice(0, rnd() % b.length);
+      } else if (mode === 2 && b.length > 0) {
+        b = b.slice(1 + (rnd() % b.length));
+      } else if (mode === 3 && b.length > 0) {
+        const idx = rnd() % b.length;
+        b[idx] = vocab[rnd() % vocab.length];
+      } else if (mode === 4) {
+        const idx = rnd() % (b.length + 1);
+        b.splice(idx, 0, vocab[rnd() % vocab.length], vocab[rnd() % vocab.length]);
+      } else if (mode === 5) {
+        const lenB = rnd() % 14;
+        b = [];
+        for (let i = 0; i < lenB; i++) b.push(vocab[rnd() % vocab.length]);
+      } else if (mode === 6) {
+        b.reverse();
+      }
+      check(a.join('\\n'), b.join('\\n'), caps[rnd() % caps.length], 'fuzz-' + t);
+    }
+    for (const [k, v] of Object.entries(hits)) {
+      if (v <= 0) throw new Error('computeTextLineDiff test missed branch witness: ' + k);
+    }
+
+    // Real DOM snapshot({ diff: true }) path
+    const box = document.createElement('div');
+    box.id = 'diff-lab';
+    const makeRows = (rows) => {
+      box.textContent = '';
+      for (const r of rows) {
+        const p = document.createElement('div');
+        p.textContent = r;
+        box.appendChild(p);
+      }
+    };
+    document.body.appendChild(box);
+    const baseRows = [];
+    for (let i = 0; i < 30; i++) baseRows.push('Stable row ' + i + ' payload');
+    makeRows(baseRows);
+    JSON.parse(window.__sctl.snapshot({ selector: '#diff-lab', maxText: 4000, maxRefs: 50 }));
+    makeRows(baseRows.concat(['Fresh alert one', 'Fresh alert two']));
+    const dAppend = JSON.parse(window.__sctl.snapshot({ selector: '#diff-lab', maxText: 4000, maxRefs: 50, diff: true }));
+    if (!dAppend.changed || !dAppend.textChanged || dAppend.textDiff !== 'Fresh alert one\\nFresh alert two') {
+      throw new Error('DOM append diff failed: ' + JSON.stringify(dAppend));
+    }
+    const dSame = JSON.parse(window.__sctl.snapshot({ selector: '#diff-lab', maxText: 4000, maxRefs: 50, diff: true }));
+    if (dSame.changed || dSame.textChanged) {
+      throw new Error('DOM unchanged diff failed: ' + JSON.stringify(dSame));
+    }
+    makeRows(baseRows.slice(2));
+    const dDel = JSON.parse(window.__sctl.snapshot({ selector: '#diff-lab', maxText: 4000, maxRefs: 50, diff: true }));
+    if (!dDel.changed || !dDel.textChanged || !dDel.textDiff.includes('Stable row 2 payload')) {
+      throw new Error('DOM deletion fallback diff failed: ' + JSON.stringify(dDel));
+    }
+    makeRows(['New line A', 'New line B', 'New line C']);
+    const dRewrite = JSON.parse(window.__sctl.snapshot({ selector: '#diff-lab', maxText: 4000, maxRefs: 50, diff: true }));
+    if (!dRewrite.changed || !dRewrite.textChanged || dRewrite.textDiff !== 'New line A\\nNew line B\\nNew line C') {
+      throw new Error('DOM rewrite diff failed: ' + JSON.stringify(dRewrite));
+    }
+    box.remove();
+    return hits;
+  })()`);
+  if (!diffVerify || diffVerify.partial < 10) {
+    throw new Error('computeTextLineDiff verification summary unexpected: ' + JSON.stringify(diffVerify));
+  }
 
   // 11. Deterministic JS latency ratchet on a 1,500-node DOM with 200 labeled inputs (guards O(1) labelMap & isInteractiveEl)
   const jsPerf = await evalJs(`(() => {
@@ -3811,11 +4083,23 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
             p_cd = subprocess.run(cbase + ["snapshot", "active", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
             assert len(p_cc.stdout) < len(p_cj.stdout) * 0.5, (len(p_cc.stdout), len(p_cj.stdout))
             assert "unchanged" in p_cd.stdout and len(p_cd.stdout) < len(p_cj.stdout) * 0.05, p_cd.stdout
+            assert re.fullmatch(r"# DIFF \[gen=\d+(?: trunc)?(?: text-trunc)?\] unchanged", p_cd.stdout.strip()), p_cd.stdout
             # C1/G1: clicking unchanged ref from snapshot before --diff MUST SUCCEED
             p_clk_unch = subprocess.run(cbase + ["click", "active", unch_ref], capture_output=True, text=True, env=TEST_ENV, timeout=15)
             assert p_clk_unch.returncode == 0 and json.loads(p_clk_unch.stdout)["ok"] is True, (p_clk_unch.stdout, p_clk_unch.stderr)
             p_st = subprocess.run(cbase + ["eval", "active", "document.getElementById('st').textContent"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
             assert p_st.stdout.strip() == "unch-clicked", p_st.stdout
+
+            # Compact diffs elide only stable metadata. A change to either
+            # the title or the URL must restore the complete page identity.
+            def compact_diff_after(js):
+                subprocess.run(cbase + ["eval", "active", js], check=True, capture_output=True, env=TEST_ENV, timeout=15)
+                return subprocess.check_output(cbase + ["snapshot", "active", "--compact", "--diff"],
+                                               env=TEST_ENV, text=True, timeout=15).splitlines()[0]
+            assert "# DIFF New title | " + url in compact_diff_after("document.title='New title'")
+            assert "# DIFF New title | " + url + "#delta" in compact_diff_after("history.replaceState(null,'','#delta')")
+            assert "# DIFF Speed Test | " + url in compact_diff_after(
+                "history.replaceState(null,'',location.pathname+location.search);document.title='Speed Test'")
 
             # G8: --diff detects added <select> option, toggled aria-required, AND changed name with stable id
             p_i0 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
@@ -3823,6 +4107,7 @@ def test_speed_primitives_pipe_compact_diff_and_fuzz() -> str:
             subprocess.run(cbase + ["eval", "active", "(()=>{const o=document.createElement('option');o.value='b';o.textContent='Beta';document.getElementById('plan').appendChild(o);return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
             p_i1 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
             assert "unchanged" not in p_i1.stdout and "~ " in p_i1.stdout, p_i1.stdout
+            assert p_i1.stdout.startswith("# DIFF [gen=") and url not in p_i1.stdout.splitlines()[0], p_i1.stdout
             subprocess.run(cbase + ["eval", "active", "(()=>{document.getElementById('name').setAttribute('aria-required','true');return 1;})()"], check=True, capture_output=True, env=TEST_ENV, timeout=15)
             p_i2 = subprocess.run(cbase + ["snapshot", "active", "--interactive", "--compact", "--diff"], capture_output=True, text=True, env=TEST_ENV, timeout=15)
             assert "unchanged" not in p_i2.stdout and "~ " in p_i2.stdout and "req" in p_i2.stdout, p_i2.stdout
@@ -4864,12 +5149,12 @@ def test_chrome_pipe_push_cache_and_pool() -> str:
             p_fake.stdin.flush()
             return json.loads(p_fake.stdout.readline())
 
-        # 1. Warm calls reuse pooled socket and issue ZERO extra /json/list requests (C3/G3)
+        # 1. Warm calls reuse pooled socket and issue ZERO /json/list requests (Target.setDiscoverTargets seeds gLiveTabs)
         r0 = fcall(["eval", "tab-a", "1"])
         assert r0["exit"] == 0 and r0["stdout"].strip() == "tab:T_A", r0
         hits_after_seed = f_stats["list_hits"]
         ws_after_seed = f_stats["ws_opens"]
-        assert hits_after_seed == 1 and ws_after_seed == 1, f_stats
+        assert hits_after_seed == 0 and ws_after_seed == 1, f_stats
         for _ in range(5):
             rw = fcall(["eval", "tab-a", "1"])
             assert rw["exit"] == 0 and rw["stdout"].strip() == "tab:T_A", rw
@@ -4934,7 +5219,8 @@ def test_chrome_pipe_push_cache_and_pool() -> str:
         _ws_send(bws, json.dumps({"method": "Target.targetDestroyed", "params": {"targetId": "T_SNAP"}}))
         time.sleep(0.03)
 
-        # 2c. G19: pipe-mode parallel reuses warm gPool sockets with ZERO extra WebSocket opens!
+        # 2c. G19: pipe-mode parallel reuses warm gPool sockets with ZERO extra WebSocket opens,
+        #     and parallel --compact with non-positional targets uses gLiveTabs with ZERO /json/list calls!
         ws_before_par = f_stats["ws_opens"]
         par_req = json.dumps([
             {"target": "tab-a", "op": "eval", "js": "1"},
@@ -4946,6 +5232,10 @@ def test_chrome_pipe_push_cache_and_pool() -> str:
             rp_j = json.loads(rp["stdout"])
             assert rp_j["ok"] is True and rp_j["results"][0]["value"] == "tab:T_A" and rp_j["results"][1]["value"] == "tab:T_PUSH", rp_j
         assert f_stats["ws_opens"] == ws_before_par, f"pipe parallel opened new WS instead of reusing gPool: {ws_before_par} -> {f_stats['ws_opens']}"
+        list_before_par_cmp = f_stats["list_hits"]
+        rpc = fcall(["parallel", par_req, "--compact"])
+        assert rpc["exit"] == 0 and "tab:T_A" in rpc["stdout"] and "tab:T_PUSH" in rpc["stdout"], rpc
+        assert f_stats["list_hits"] == list_before_par_cmp and f_stats["ws_opens"] == ws_before_par, f"parallel --compact should use gLiveTabs+gPool with 0 /json/list: {f_stats}"
 
         # 3. G1/C2/G14: Reorder server list without pushing events -> read-all must follow fresh /json/list order!
         with f_lock:
@@ -9758,6 +10048,7 @@ window._buyHits = 0;
             assert mcp_toks <= 671, f"mac-use-mcp tools/list bloated: {mcp_toks} tokens"
             assert resps[3]["result"]["isError"] is False and "Workflow Lab" in resps[3]["result"]["content"][0]["text"], resps[3]
             assert resps[4]["result"]["isError"] is True and "SUBMIT_GUARD" in resps[4]["result"]["content"][0]["text"], resps[4]
+            assert "--allow-submit" in resps[4]["result"]["content"][0]["text"], resps[4]
             assert resps[5]["result"]["isError"] is False, resps[5]
             assert resps[6]["result"]["isError"] is False and resps[6]["result"]["content"][0]["text"] == "mcp-stdin-ok", resps[6]
             assert resps[7]["result"]["isError"] is True and "Timed out" in resps[7]["result"]["content"][0]["text"], resps[7]

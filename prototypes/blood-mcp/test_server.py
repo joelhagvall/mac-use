@@ -110,6 +110,16 @@ def chrome_tabs(args, transport):
     return json.dumps(args[2:])
 
 
+def click_fixture(args):
+    if len(args) == 2 and args[1].startswith("test-gate:"):
+        started = Path(args[1].removeprefix("test-gate:"))
+        assert started.parent == Path(sys.argv[0]).parent and args[0].startswith("id:")
+        started.write_text(str(os.getpid()))
+        wait_for(started.with_suffix(".go"))
+        return "clicked"
+    return json.dumps([Path(sys.argv[0]).name, args, sys.stdin.read()])
+
+
 def fixture():
     # The test copies this file as a disposable sibling executable.
     mode, *args = sys.argv[1:]
@@ -121,6 +131,17 @@ def fixture():
             params = json.loads(line)
             if cli.name == "chrome-ctl" and params[0] in ("tabs", "list"):
                 payload = chrome_tabs(params[1:], "pipe")
+            elif cli.name == "chrome-ctl" and params[0] in ("click", "fill", "press", "check", "uncheck", "select"):
+                with cli.with_name("actions").open("a") as log:
+                    print(json.dumps([os.getpid(), params]), file=log)
+                if params[-1] == "lose-reply":
+                    return 0
+                if params[-1] == "slow-reply":
+                    time.sleep(3)
+                if params[-1].startswith("test-gate:"):
+                    payload = click_fixture(params[1:])
+                else:
+                    payload = json.dumps([cli.name, params[1:], ""])
             else:
                 payload = json.dumps([cli.name, params])
             if "broken" in params:
@@ -149,12 +170,8 @@ def fixture():
                 time.sleep(3)
             payload = "Ö" * 80000 if tab == "large" else f"{op} {port} {tab}"
             print(json.dumps({"exit": 0, "stdout": payload, "stderr": ""}), flush=True)
-    elif mode == "click" and len(args) == 2 and args[1].startswith("test-gate:"):
-        started = Path(args[1].removeprefix("test-gate:"))
-        assert started.parent == Path(sys.argv[0]).parent and args[0].startswith("id:")
-        started.write_text(str(os.getpid()))
-        wait_for(started.with_suffix(".go"))
-        print("clicked")
+    elif mode == "click":
+        print(click_fixture(args))
     elif mode == "literal":
         print(args[0], end="")
     elif mode == "duplex":
@@ -258,6 +275,59 @@ class Server(unittest.TestCase):
         for line in starts.read_text().splitlines():
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(line.split()[1]), 0)
+
+    def test_chrome_writes_reuse_pinned_pipe_with_no_extra_lookups(self):
+        actions = self.directory / "actions"
+        ops = ["click", "fill", "press", "select", "check", "uncheck"]
+        with self.parallel(jobs="auto") as p:
+            for op in ops:
+                send(p, call("browser", [op, "one", "value"]))
+                self.assertEqual(json.loads(block(recv(p)))[1], ["id:one", "value"])
+            send(p, call("browser", ["fill", "id:one", "-"], stdin="input"))
+            self.assertEqual(json.loads(block(recv(p)))[2], "input")
+        rows = [json.loads(x) for x in actions.read_text().splitlines()]
+        self.assertEqual([x[1][0] for x in rows], ops)
+        self.assertEqual(len({x[0] for x in rows}), 1)
+        probes = (self.directory / "tab-requests").read_text().splitlines()
+        self.assertEqual([json.loads(x)[1] for x in probes], [rows[0][0]] * len(ops))
+
+    def test_interrupted_write_never_retries_or_reuses_damaged_pipe(self):
+        actions = self.directory / "actions"
+        for i, effect in enumerate(("lose-reply", "slow-reply")):
+            job = group(item("click", "one", effect, tool="browser", timeoutSec=0.5),
+                        idempotencyKey=f"interrupted-click-{i}")
+            with self.parallel(jobs="auto") as p:
+                send(p, job)
+                data = json.loads(block(recv(p)))
+                self.assertEqual((data["manualIndices"], data["retryIndices"], data["resume"]), ([0], [], ""))
+                send(p, call("browser", ["click", "id:one", "next"]))
+                self.assertFalse(recv(p)["result"]["isError"])
+            with self.parallel() as other:
+                send(other, job)
+                self.assertEqual(recv(other)["error"]["code"], -32001)
+        rows = [json.loads(x) for x in actions.read_text().splitlines()]
+        self.assertEqual([x[1][-1] for x in rows], ["lose-reply", "next", "slow-reply", "next"])
+        self.assertEqual(len({x[0] for x in rows}), 4)
+
+    def test_cancelled_chrome_write_releases_tab_but_retains_key(self):
+        started = self.directory / "in-flight"
+        skipped = self.directory / "skipped"
+        flow = workflow([item("click", "one", f"test-gate:{started}", tool="browser")],
+                        [item("mark", str(skipped))], idempotencyKey="cancel-chrome-in-flight")
+        with self.parallel(jobs="auto") as p:
+            send(p, flow)
+            wait_for(started)
+            send(p, cancel(1), dict(call("browser", ["click", "id:one", "next"]), id=2))
+            fresh = recv(p)
+            self.assertEqual(fresh["id"], 2)
+            self.assertFalse(fresh["result"]["isError"])
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(started.read_text()), 0)
+            send(p, flow)
+            self.assertEqual(recv(p)["error"]["code"], -32001)
+        self.assertFalse(skipped.exists())
+        actions = (self.directory / "actions").read_text().splitlines()
+        self.assertEqual([json.loads(x)[1][-1] for x in actions], [f"test-gate:{started}", "next"])
 
     def test_tab_lookups_share_workers_but_not_answers(self):
         requests = self.directory / "tab-requests"
@@ -868,6 +938,8 @@ class Server(unittest.TestCase):
             self.assertTrue(row.endswith(f"| {tokens:,} |"), row)
             catalog = result["tools"]
             tools = {t["name"]: t["description"] for t in catalog}
+            for term in ("--allow-submit", "one fresh @ref", "explicitly requested"):
+                self.assertIn(term, tools["browser"])
             self.assertEqual("parallel" in tools, jobs != 1)
             for entry in catalog[6:]:
                 self.assertEqual(entry["inputSchema"]["properties"]["compact"]["type"], "boolean")

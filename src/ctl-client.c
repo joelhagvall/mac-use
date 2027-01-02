@@ -1124,6 +1124,7 @@ static void pipe_reply_oneshot_help(const char *daemon_path) {
 
 static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const char *daemon_path, const char *version, const char *cwd) {
     int sock_fd = -1;
+    int last_sock_timeout = -1;
     char cur_version[PATH_MAX + 128];
     snprintf(cur_version, sizeof(cur_version), "%s", version ? version : "");
     char *line = NULL;
@@ -1163,7 +1164,7 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
         }
         // Handle `daemon restart` directly in client, matching one-shot main().
         if (pargc == 2 && strcmp(pargv[0], "daemon") == 0 && strcmp(pargv[1], "restart") == 0) {
-            if (sock_fd >= 0) { close(sock_fd); sock_fd = -1; }
+            if (sock_fd >= 0) { close(sock_fd); sock_fd = -1; last_sock_timeout = -1; }
             char *stop_args[] = {(char *)"daemon", (char *)"stop"};
             size_t sflen = 0;
             uint8_t *sframe = build_frame("", cwd, "", 0, 2, stop_args, &sflen);
@@ -1242,19 +1243,25 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
             if (sock_fd >= 0 && is_socket_dead_before_send(sock_fd)) {
                 close(sock_fd);
                 sock_fd = -1;
+                last_sock_timeout = -1;
             }
             if (sock_fd < 0) {
                 sock_fd = connect_or_start_daemon(sock_path, daemon_path, auto_start, timeout_sec);
                 if (sock_fd < 0) { sr = SEND_ERR_CONNECT; break; }
+                last_sock_timeout = timeout_sec > 0 ? timeout_sec : 60;
             }
-            struct timeval tv = { .tv_sec = timeout_sec > 0 ? timeout_sec : 60, .tv_usec = 0 };
-            (void)setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            (void)setsockopt(sock_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            int eff_timeout = timeout_sec > 0 ? timeout_sec : 60;
+            if (eff_timeout != last_sock_timeout) {
+                struct timeval tv = { .tv_sec = eff_timeout, .tv_usec = 0 };
+                (void)setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                (void)setsockopt(sock_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                last_sock_timeout = eff_timeout;
+            }
 
             sr = send_on_fd(sock_fd, frame, flen, &status, &exit_code, &out_buf, &out_len, &err_buf, &err_len);
             if (sr == SEND_OK && status == REPLY_STALE && attempt == 0) {
                 free(out_buf); free(err_buf); out_buf = err_buf = NULL; out_len = err_len = 0;
-                close(sock_fd); sock_fd = -1;
+                close(sock_fd); sock_fd = -1; last_sock_timeout = -1;
                 char *stop_args[] = {(char *)"daemon", (char *)"stop"};
                 size_t sflen = 0;
                 uint8_t *sframe = build_frame("", cwd, "", 0, 2, stop_args, &sflen);
@@ -1273,7 +1280,7 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
                 continue;
             }
             if (sr != SEND_OK) {
-                close(sock_fd); sock_fd = -1;
+                close(sock_fd); sock_fd = -1; last_sock_timeout = -1;
                 if (attempt == 0 && is_readonly_cmd(pargc, pargv)) {
                     usleep(5000);
                     continue;
@@ -1286,7 +1293,7 @@ static int run_pipe_mode(const char *runtime_dir, const char *sock_path, const c
             pipe_write_reply(exit_code, out_buf, out_len, err_buf, err_len);
             if (pargc >= 2 && strcmp(pargv[0], "daemon") == 0 &&
                 (strcmp(pargv[1], "stop") == 0 || strcmp(pargv[1], "restart") == 0)) {
-                close(sock_fd); sock_fd = -1;
+                close(sock_fd); sock_fd = -1; last_sock_timeout = -1;
                 reap_spawned_daemons();
             }
         } else if (sr == SEND_ERR_CONNECT && !auto_start) {

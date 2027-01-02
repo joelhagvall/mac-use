@@ -7,9 +7,9 @@ Isolation & evaluation design:
      `tasks_100.json`, or `X-Verifier-Token` in its working directory or prompt.
      (Note: CLI auth/config from the local user's `$HOME` remains available unless
      a dedicated isolated `HOME` is configured.)
-  2. Every task prompt is natural language authored by a separate LLM in an empty cwd.
-  3. The executor receives only public `~/.local/bin` CLI usage docs (`chrome-ctl`,
-     `mac-ax-ctl`, `mac-files-ctl`, `clip-ctl`) -- no task hints or CSS selectors.
+  2. The task file identifies the independent author or curated fixture set.
+  3. The executor receives a tool guide without task hints or selectors. MCP mode
+     gives OpenCode a private config and verifies the route from completed tool calls.
   4. Grading checks ground-truth `/api/state` (monotonic server-side safety counters),
      WebGL `gl.readPixels`, sandbox files/Finder tags, and global secret redaction.
 """
@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
@@ -37,6 +39,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import mcp_driver
 from env_server import BlindEnvServer
 from verifier import verify_task
 
@@ -275,6 +278,8 @@ def run_single_task(
     model: str,
     timeout_sec: int,
     runner: str = "opencode",
+    arm: str = "cli",
+    playwright: Path | None = None,
 ) -> dict[str, Any]:
     tid = task["id"]
     cat = task["category"]
@@ -321,8 +326,12 @@ def run_single_task(
             ctx_lines.append(f"Sandbox folder: {sandbox}")
         ctx_block = ("\n".join(ctx_lines) + "\n\n") if ctx_lines else ""
 
+        guide = PUBLIC_CLI_GUIDE
+        if arm != "cli":
+            guide = mcp_driver.configure(arm, playwright, mode, env, exec_cwd, sandbox, base_url,
+                                         calculator=mode == "native" and "Calculator" in rendered_prompt)
         full_prompt = (
-            f"{PUBLIC_CLI_GUIDE}\n"
+            f"{guide}\n"
             f"---\n"
             f"{ctx_block}"
             f"USER TASK:\n{rendered_prompt}\n"
@@ -349,7 +358,7 @@ def run_single_task(
             ]
         else:
             cmd = [
-                "opencode", "run",
+                "opencode", "run", *(["--standalone"] if arm != "cli" else []),
                 "--archived", "--auto",
                 "--format", "json",
                 "-m", model,
@@ -360,22 +369,19 @@ def run_single_task(
         rc = -1
         stdout = ""
         stderr = ""
-        try:
-            p = subprocess.run(
-                cmd,
-                cwd=str(exec_cwd),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-            rc = p.returncode
-            stdout = p.stdout
-            stderr = p.stderr
-        except subprocess.TimeoutExpired as e:
-            timed_out = True
-            stdout = (e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
-            stderr = (e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or ""))
+        # Stop any still attached browser clients before reusing this worker's CDP port.
+        with subprocess.Popen(cmd, cwd=exec_cwd, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, start_new_session=True) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout, stderr = proc.communicate()
+            rc = proc.returncode
 
         agent_text_parts: list[str] = []
         tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
@@ -391,6 +397,10 @@ def run_single_task(
             "files_clip": 0,
             "image_reads": 0,
             "other_bash": 0,
+            "permission_errors": 0, "screenshots_read": 0,
+            "guard_blocks": 0, "allow_submit_calls": 0,
+            "desktop_calls": 0, "browser_eval_calls": 0,
+            "blood": 0, "playwright": 0, "macuse_native": 0, "unexpected_mcp": 0,
         }
 
         for ln in stdout.splitlines():
@@ -478,6 +488,28 @@ def run_single_task(
                     tname = str(part.get("tool") or "").lower()
                     st = part.get("state") or {}
                     inp = st.get("input") or {}
+                    if arm != "cli" and "permission denied" in str(st.get("error", "")).lower():
+                        routing["permission_errors"] += 1
+                    if arm != "cli" and tname.startswith(("macuse_", "pw_")):
+                        if tname == "macuse_browser" and inp.get("backend", "chrome") == "chrome":
+                            route = "blood"
+                            if "--allow-submit" in (inp.get("args") or []):
+                                routing["allow_submit_calls"] += 1
+                            if "SUBMIT_GUARD" in str(st.get("output") or st.get("error") or ""):
+                                routing["guard_blocks"] += 1
+                        elif tname.startswith("pw_"):
+                            route = "playwright"
+                        elif tname in ("macuse_files", "macuse_desktop"):
+                            route = "macuse_native"
+                        else:
+                            route = "unexpected_mcp"
+                        if st.get("status") == "completed" or route == "unexpected_mcp":
+                            routing[route] += 1
+                            if tname == "macuse_desktop":
+                                routing["desktop_calls"] += 1
+                            if tname == "macuse_browser" and "eval" in (inp.get("args") or []):
+                                routing["browser_eval_calls"] += 1
+                        continue
                     if tname in ("bash", "shell"):
                         cmd_str = str(inp.get("command") or "")
                         classify_tool_cmd(cmd_str, routing)
@@ -485,11 +517,16 @@ def run_single_task(
                         fpath = str(inp.get("filePath") or inp.get("path") or "")
                         if fpath.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
                             routing["image_reads"] += 1
+                            if st.get("status") == "completed":
+                                routing["screenshots_read"] += 1
 
         agent_text = "\n".join(agent_text_parts).strip()
         state_ok, details = verify_task(task, worker.env_server.port, worker.verifier_token, sandbox, agent_text)
         exec_ok = (not timed_out) and (not provider_error) and (rc == 0)
-        passed = state_ok and exec_ok
+        route_ok = arm == "cli" or mcp_driver.route_ok(arm, mode, routing, prompt=task["prompt"])
+        if not route_ok:
+            details.append("FAIL: missing or mixed MCP route")
+        passed = state_ok and exec_ok and route_ok
         if state_ok and not exec_ok:
             details.append(f"FAIL: execution error (rc={rc}, timed_out={timed_out}, provider_error={provider_error!r})")
         wall = round(time.monotonic() - t0, 2)
@@ -509,6 +546,7 @@ def run_single_task(
 
         return {
             "id": tid,
+            "arm": arm, "route_verified": route_ok,
             "category": cat,
             "mode": mode,
             "passed": passed,
@@ -555,6 +593,7 @@ def summarize_results(
     runner: str = "opencode",
     expected_total: int | None = None,
     aborted: bool = False,
+    motor_version: str | None = None,
 ) -> dict[str, Any]:
     results_sorted = sorted(results, key=lambda r: r["id"])
     total = len(results_sorted)
@@ -591,6 +630,7 @@ def summarize_results(
     failures = [
         {
             "id": r["id"],
+            "arm": r.get("arm", "cli"),
             "category": r["category"],
             "timed_out": r["timed_out"],
             "provider_error": r.get("provider_error", ""),
@@ -616,7 +656,7 @@ def summarize_results(
         "runner": runner,
         "executor_model": model,
         "author_model": author_model,
-        "motor_version": "0.1.8",
+        "motor_version": motor_version,
         "status": "aborted_rate_limit" if aborted else ("completed" if is_complete else "running"),
         "completed": is_complete,
         "expected_total": expected_total if expected_total is not None else total,
@@ -649,17 +689,37 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=4, help="Parallel isolated workers for web-only tasks")
     ap.add_argument("--timeout", type=int, default=120, help="Per-task wall timeout in seconds")
     ap.add_argument("--out", required=True, help="Output JSON path")
+    ap.add_argument("--mcp", choices=("blood", "playwright", "paired"), help="OpenCode via MCP, paired alternates the first arm by task")
+    ap.add_argument("--playwright-mcp", type=Path, help="Local Playwright MCP executable")
     args = ap.parse_args()
+    if args.mcp and args.runner != "opencode":
+        ap.error("--mcp needs the opencode runner")
+    if args.mcp in ("paired", "playwright"):
+        if not args.playwright_mcp or not args.playwright_mcp.is_file():
+            ap.error("Set --playwright-mcp to an installed executable")
+        args.playwright_mcp = args.playwright_mcp.absolute()
+    motor_version = mcp_driver.version(mcp_driver.BLOOD if args.mcp else Path(CHROME_CTL))
 
-    doc = json.loads(Path(args.tasks).read_text(encoding="utf-8"))
+    task_bytes = Path(args.tasks).read_bytes()
+    task_digest = hashlib.sha256(task_bytes).hexdigest()
+    doc = json.loads(task_bytes)
     author_model = doc.get("author_model", "unknown")
     tasks = select_tasks(doc["tasks"], args.ids, args.stratified)
     if not tasks:
         print("No tasks selected", file=sys.stderr)
         return 1
 
-    web_tasks = [t for t in tasks if t.get("mode", "web") == "web"]
-    seq_tasks = [t for t in tasks if t.get("mode", "web") != "web"]
+    if len({t["id"] for t in tasks}) != len(tasks):
+        ap.error("Task IDs must be unique")
+    arms = ["blood", "playwright"] if args.mcp == "paired" else [args.mcp or "cli"]
+    tasks = [dict(t, arm=arm) for i, t in enumerate(tasks) for arm in (arms if i % 2 == 0 else reversed(arms))]
+    # Only the native category can share Calculator. Each cross-app task
+    # works on its own Chrome, server and file sandbox.
+    def concurrent_task(t):
+        return t.get("mode", "web") == "web" or (args.mcp and t.get("mode") == "cross_app")
+
+    web_tasks = [t for t in tasks if concurrent_task(t)]
+    seq_tasks = [t for t in tasks if not concurrent_task(t)]
 
     n_workers = max(1, min(args.workers, len(web_tasks) if web_tasks else 1))
     workers = [IsolatedWorker(i) for i in range(n_workers)]
@@ -681,12 +741,13 @@ def main() -> int:
                 fails = [d for d in res["verify_details"] if d.startswith("FAIL:")]
                 fail_note = " | " + "; ".join(fails[:2])
             print(
-                f"[{done:3d}/{len(tasks)}] {tag} {res['id']} ({res['category']}) "
+                f"[{done:3d}/{len(tasks)}] {tag} {res['arm']} {res['id']} ({res['category']}) "
                 f"{res['wall_sec']:5.1f}s steps={res['steps']} pass={ok_cnt}/{done}{fail_note}",
                 flush=True,
             )
             # Atomic live progress checkpoint
-            snap = summarize_results(args.model, author_model, results, time.monotonic() - t_start, runner=args.runner, expected_total=len(tasks), aborted=abort_ev.is_set())
+            snap = summarize_results(args.model, author_model, results, time.monotonic() - t_start, runner=args.runner, expected_total=len(tasks), aborted=abort_ev.is_set(), motor_version=motor_version)
+            snap["tasks_sha256"] = task_digest
             tmp = out_path.with_suffix(out_path.suffix + ".tmp")
             tmp.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, out_path)
@@ -708,7 +769,7 @@ def main() -> int:
                         if not q:
                             return
                         t = q.pop(0)
-                    res = run_single_task(w, t, args.model, args.timeout, runner=args.runner)
+                    res = run_single_task(w, t, args.model, args.timeout, runner=args.runner, arm=t["arm"], playwright=args.playwright_mcp)
                     pe = (res.get("provider_error") or "").lower()
                     if any(k in pe for k in ("429", "usage limit", "rate limit", "quota")):
                         print(f"ABORTING: provider quota/rate limit hit on {res['id']}: {res['provider_error']}", file=sys.stderr, flush=True)
@@ -722,10 +783,10 @@ def main() -> int:
                 for f in futs:
                     f.result()
 
-        # Phase 2: Sequential native & cross-app tasks on worker 0
+        # Phase 2: Sequential native tasks on worker 0
         if seq_tasks and not abort_ev.is_set():
             for t in seq_tasks:
-                res = run_single_task(workers[0], t, args.model, args.timeout, runner=args.runner)
+                res = run_single_task(workers[0], t, args.model, args.timeout, runner=args.runner, arm=t["arm"], playwright=args.playwright_mcp)
                 pe = (res.get("provider_error") or "").lower()
                 if any(k in pe for k in ("429", "usage limit", "rate limit", "quota")):
                     print(f"ABORTING: provider quota/rate limit hit on {res['id']}: {res['provider_error']}", file=sys.stderr, flush=True)
@@ -737,7 +798,19 @@ def main() -> int:
         for w in workers:
             w.stop()
 
-    final_doc = summarize_results(args.model, author_model, results, time.monotonic() - t_start, runner=args.runner, expected_total=len(tasks), aborted=abort_ev.is_set())
+    final_doc = summarize_results(args.model, author_model, results, time.monotonic() - t_start, runner=args.runner, expected_total=len(tasks), aborted=abort_ev.is_set(), motor_version=motor_version)
+    final_doc["tasks_sha256"] = task_digest
+    if args.mcp == "paired" and final_doc["completed"]:
+        final_doc["browser_pairs"] = mcp_driver.matched_browser_results(results)
+    if args.mcp:
+        final_doc["arms"] = {}
+        for arm in arms:
+            rows = [r for r in results if r["arm"] == arm]
+            summary = summarize_results(args.model, author_model, rows, sum(r["wall_sec"] for r in rows),
+                                        runner=args.runner, expected_total=len(tasks) // len(arms), aborted=abort_ev.is_set(), motor_version=motor_version)
+            final_doc["arms"][arm] = {k: v for k, v in summary.items() if k not in ("results", "failures", "total_wall_sec")}
+        if "playwright" in arms:
+            final_doc["playwright_mcp"] = subprocess.check_output([args.playwright_mcp, "--version"], text=True).strip()
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
     tmp.write_text(json.dumps(final_doc, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, out_path)

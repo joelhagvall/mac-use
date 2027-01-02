@@ -16,8 +16,8 @@ Use disposable Chrome and AX fixtures. Keep live Safari read-only. Run the [reco
 - Match replies by request ID. Serial mode is the default. `--jobs auto` queues overflow in order, sends work to the first free worker and keeps one warm. Extra workers close idle pipes after two seconds.
 - Groups reserve one slot per child until all finish. Reject overload before dispatch. Limits are 16 workers, 32 slots, 16 MiB of pending input and 2 MiB of output split equally across children.
 - `--timeout SEC` defaults to 125 seconds per execution. `timeoutSec` overrides it per call. Cancellation skips queued work, interrupts running process groups and suppresses the reply. EOF drains accepted calls.
-- Each worker reuses separate pipes for Chrome and Safari reads and AX `apps`, `inspect` and `get`. Always refresh Chrome tab lists and target checks. Writes, stdin, activation, daemon bypass and AX enablement use direct processes.
-- Port changes, broken frames, cancellation and timeouts retire the pipe without MCP replay. Set `MAC_USE_CHROME_PIPE`, `MAC_USE_SAFARI_PIPE` or `MAC_USE_AX_PIPE` to `0` to isolate a backend.
+- Use `can_pipe_read` for eligible Chrome, Safari and AX reads. Pin Chrome writes before dispatch. Only `after_lock` can reuse the pipe for writes. Refresh tab lists and target checks.
+- Retire pipes on port changes, broken frames, cancellation and timeout. Never replay a sent write. Set `MAC_USE_CHROME_PIPE`, `MAC_USE_SAFARI_PIPE` or `MAC_USE_AX_PIPE` to `0` for direct processes.
 
 ## State and recovery
 

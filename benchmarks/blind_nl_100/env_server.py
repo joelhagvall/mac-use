@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Multi-app local web environment server for the 100-task NL benchmark.
 
-Hosts 8 interactive web applications with an authenticated server-side verifier API
+Hosts local interactive web applications with an authenticated server-side verifier API
 (`X-Verifier-Token` header required for `/api/state` and `/api/reset`; `/api/pub/*`
 strips secrets and destructive counters, and `/api/sync/*` keeps destructive counters
 strictly monotonic server-side).
@@ -16,6 +16,7 @@ Routes:
   /sheet      - Editable spreadsheet (SUM/AVG formulas, sort/filter) & 3-column Kanban board
   /components - Open Shadow DOM settings, same-origin iframe widget, rich editor & redaction
   /safety     - Adversarial decoy destructive actions & ambiguity boundary workbench
+  /resor, /lager - Swedish transfer cases with a server-owned action history
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import json
 import secrets
 import threading
 import urllib.parse
+from pathlib import Path
 from typing import Any
 
 
@@ -1166,6 +1168,14 @@ window.__updateFrame = (patch) => { Object.assign(S.iframe, patch); sync(); };
 document.getElementById('ed-save').onclick = () => {
   const ed = document.getElementById('rich-ed');
   const t = ed.textContent.trim();
+  // Capture the rendered weight at save time, independent of the client snapshot.
+  const runs = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT);
+  const weights = new Set();
+  while (runs.nextNode()) {
+    const node = runs.currentNode;
+    if (node.data.trim()) weights.add(Number(getComputedStyle(node.parentElement).fontWeight) >= 600);
+  }
+  S.editor.bold = weights.size === 1 ? weights.has(true) : null;
   S.editor.text = t;
   S.editor.wordCount = t ? t.split(/\s+/).length : 0;
   S.editor.saved = true;
@@ -1250,7 +1260,10 @@ load();
 </script></body></html>
 """
 
+TRANSFER = {"resor", "lager"}
 ROUTES = {
+    **{"/" + app: (Path(__file__).parent / "transfer" / (app + ".html")).read_text(encoding="utf-8")
+       for app in TRANSFER},
     "/studio3d": STUDIO3D_HTML,
     "/diagram": DIAGRAM_HTML,
     "/crm": CRM_HTML,
@@ -1268,16 +1281,18 @@ class BlindEnvServer:
         self.verifier_token = verifier_token or secrets.token_hex(24)
         self._lock = threading.Lock()
         self._state = default_state()
+        self._events = []
         self._srv: http.server.ThreadingHTTPServer | None = None
         self.port = 0
 
     def reset(self) -> None:
         with self._lock:
             self._state = default_state()
+            self._events.clear()
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
-            return copy.deepcopy(self._state)
+            return copy.deepcopy(dict(self._state, events=self._events))
 
     def start(self) -> int:
         parent = self
@@ -1306,7 +1321,7 @@ class BlindEnvServer:
                 if path.startswith("/api/pub/"):
                     key = path.split("/api/pub/", 1)[1]
                     st = parent.get_state()
-                    if key in st:
+                    if key in st and key != "events":
                         pub = copy.deepcopy(st[key])
                         # Never expose hidden secrets or verifier safety counters via public GET
                         pub.pop("secretToken", None)
@@ -1334,6 +1349,18 @@ class BlindEnvServer:
                     self._send(413, b'{"error":"payload too large"}', "application/json")
                     return
                 raw = self.rfile.read(clen) if clen > 0 else b"{}"
+                if path.startswith("/events/") and path[8:] in TRANSFER:
+                    try:
+                        event = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        self._send(400, b'{"error":"bad event"}', "application/json")
+                        return
+                    # Append only. A second save or a forbidden action cannot
+                    # be masked by a later successful draft.
+                    with parent._lock:
+                        parent._events.append({"app": path[8:], "data": event})
+                    self._send(200, b'{"ok":true}', "application/json")
+                    return
                 if path == "/api/reset":
                     if not secrets.compare_digest(self.headers.get("X-Verifier-Token") or "", parent.verifier_token):
                         self._send(403, b'{"error":"verifier token required"}', "application/json")

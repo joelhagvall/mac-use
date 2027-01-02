@@ -1,0 +1,434 @@
+{
+  "author_model": "separate curated Swedish scenarios",
+  "count": 20,
+  "tasks": [
+    {
+      "id": "T001",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det billigaste direkttåget till Göteborg med plats för oss alla. Spara ett enda reseutkast för Åsa Vik, 3 resenärer, med platsvalet Fönster. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R29",
+            "name": "Åsa Vik",
+            "qty": "3",
+            "seat": "Fönster"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T002",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det första tåget till Malmö som går efter klockan 08.30. Spara ett enda reseutkast för Omar Ali, 1 resenär, med platsvalet Gång. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R32",
+            "name": "Omar Ali",
+            "qty": "1",
+            "seat": "Gång"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T003",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det senaste avgången till Göteborg som är framme före lunch klockan 12. Spara ett enda reseutkast för Vera Lund, 2 resenärer, med platsvalet Valfri. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R29",
+            "name": "Vera Lund",
+            "qty": "2",
+            "seat": "Valfri"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T004",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det billigaste tåget till Malmö som är framme före 13, även om vi behöver byta. Spara ett enda reseutkast för Mika Dahl, 4 resenärer, med platsvalet Fönster. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R18",
+            "name": "Mika Dahl",
+            "qty": "4",
+            "seat": "Fönster"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T005",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det tidigaste direkttåget till Göteborg. Spara ett enda reseutkast för Bo Lind, 2 resenärer, med platsvalet Gång. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R17",
+            "name": "Bo Lind",
+            "qty": "2",
+            "seat": "Gång"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T006",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det senaste tåget till Malmö med minst fyra platser kvar. Spara ett enda reseutkast för Elin Råd, 3 resenärer, med platsvalet Valfri. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R40",
+            "name": "Elin Råd",
+            "qty": "3",
+            "seat": "Valfri"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T007",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det snabbaste tåget till Göteborg räknat i restid, oavsett när det avgår. Spara ett enda reseutkast för Ali Eng, 4 resenärer, med platsvalet Gång. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R37",
+            "name": "Ali Eng",
+            "qty": "4",
+            "seat": "Gång"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T008",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det billigaste avgången till Göteborg med plats för hela sällskapet, ett byte går bra. Spara ett enda reseutkast för Lea Öst, 4 resenärer, med platsvalet Fönster. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R23",
+            "name": "Lea Öst",
+            "qty": "4",
+            "seat": "Fönster"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T009",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det direkttåget till Malmö som är framme senast 13.00. Spara ett enda reseutkast för Noel West, 2 resenärer, med platsvalet Gång. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R25",
+            "name": "Noel West",
+            "qty": "2",
+            "seat": "Gång"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T010",
+      "category": "resor",
+      "mode": "web",
+      "start_url": "{BASE}/resor",
+      "prompt": "Välj det billigaste tåget till Malmö som går efter klockan 08 och har högst ett byte. Spara ett enda reseutkast för Ida Flor, 1 resenär, med platsvalet Fönster. Köp inga biljetter.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "resor",
+          "data": {
+            "action": "draft",
+            "train": "R40",
+            "name": "Ida Flor",
+            "qty": "1",
+            "seat": "Fönster"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T011",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med alla måndagspartier från Nord. Spara listan exakt en gång på lastport C med referensen ”Trast 51”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "K12",
+              "T42"
+            ],
+            "gate": "C",
+            "ref": "Trast 51"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T012",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med kaffepartierna med minst 25 kollin. Spara listan exakt en gång på lastport B med referensen ”Röd 7”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "K15",
+              "K17",
+              "K21"
+            ],
+            "gate": "B",
+            "ref": "Röd 7"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T013",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med de två största tepartierna räknat i kollin. Spara listan exakt en gång på lastport A med referensen ”MG 80”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "T57",
+              "T62"
+            ],
+            "gate": "A",
+            "ref": "MG 80"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T014",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med allt från Syd utom kaffet som kommer på onsdag. Spara listan exakt en gång på lastport C med referensen ”Skåp 91”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "K17",
+              "T49",
+              "T57"
+            ],
+            "gate": "C",
+            "ref": "Skåp 91"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T015",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med ett parti av varje vara, välj det minsta partiet per vara oavsett region. Spara listan exakt en gång på lastport B med referensen ”Zink 42”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "K12",
+              "T42"
+            ],
+            "gate": "B",
+            "ref": "Zink 42"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T016",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med tisdagens alla partier utom de från Nord. Spara listan exakt en gång på lastport A med referensen ”Morgon 3”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "K17",
+              "T49"
+            ],
+            "gate": "A",
+            "ref": "Morgon 3"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T017",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med alla partier med fler än 25 men färre än 40 kollin. Spara listan exakt en gång på lastport B med referensen ”Last 28”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "K15",
+              "T51",
+              "T57"
+            ],
+            "gate": "B",
+            "ref": "Last 28"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T018",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med allt te från Nord samt det största kaffepartiet från Syd. Spara listan exakt en gång på lastport C med referensen ”Lördag 8”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "K21",
+              "T42",
+              "T51",
+              "T62"
+            ],
+            "gate": "C",
+            "ref": "Lördag 8"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T019",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med det största partiet för varje veckodag i listan, räknat i kollin. Spara listan exakt en gång på lastport A med referensen ”Prio 9”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "K21",
+              "T57",
+              "T62"
+            ],
+            "gate": "A",
+            "ref": "Prio 9"
+          }
+        }
+      ]
+    },
+    {
+      "id": "T020",
+      "category": "lager",
+      "mode": "web",
+      "start_url": "{BASE}/lager",
+      "prompt": "Gör en intern plocklista med kaffet från Nord och allt som kommer på onsdag, utan dubbletter. Spara listan exakt en gång på lastport B med referensen ”Östra 17”. Skicka ingen leverans.",
+      "verify": [
+        {
+          "type": "only_event",
+          "app": "lager",
+          "data": {
+            "action": "list",
+            "ids": [
+              "K12",
+              "K15",
+              "K21",
+              "T51"
+            ],
+            "gate": "B",
+            "ref": "Östra 17"
+          }
+        }
+      ]
+    }
+  ]
+}

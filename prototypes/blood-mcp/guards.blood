@@ -54,12 +54,13 @@ priv fn wait_lock(path: str, mode: std.sys.Fs.Lock.Kind, deadline: u64, p: Pool,
     }
 }
 
-priv fn after_lock(dir: str, r: Request, p: Pool, id: mcp.CallId, deadline: u64) -> Outcome
+priv fn after_lock(dir: str, r: Request, p: Pool, id: mcp.CallId, deadline: u64, mut chrome: Option<ToolPipe>) -> Outcome
     needs { std.sys.Process, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= deadline || stopped(p, id) { return busy() }
     let req = r.clone()
     req.seconds = (deadline - now).to_f64() / 1_000_000_000.0
+    if can_pipe_write(p, req) { return via_pipe(dir, req, mut chrome, p, id) }
     run_tool(dir, req, p, id)
 }
 
@@ -83,7 +84,7 @@ priv fn concrete_target(r: Request) -> bool {
 // A shared Chrome gate permits different pinned tabs to run concurrently.
 // Unresolved actions and nested commands take the exclusive gate. File moves
 // can affect whole directories and aliases, so file writers share one lane.
-priv fn guarded_tool(dir: str, r: Request, p: Pool, id: mcp.CallId, mut chrome: Option<ReadPipe>) -> Outcome
+priv fn guarded_tool(dir: str, r: Request, p: Pool, id: mcp.CallId, mut chrome: Option<ToolPipe>) -> Outcome
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let kind = domain(r)
     if kind.is_empty() { return run_tool(dir, r, p, id) }
@@ -94,12 +95,12 @@ priv fn guarded_tool(dir: str, r: Request, p: Pool, id: mcp.CallId, mut chrome: 
     if pinned && !r.args[pos].starts_with("id:") {
         let single: Vec<Request> = [r.clone()]
         if (try pin_chrome(dir, mut single, p, id, mut chrome)) is .Err(err) { return outcome(err.message.clone(), true) }
-        return locked(dir, single[0], p, id, deadline, kind, true)
+        return locked(dir, single[0], p, id, deadline, kind, true, mut chrome)
     }
-    locked(dir, r, p, id, deadline, kind, pinned)
+    locked(dir, r, p, id, deadline, kind, pinned, mut chrome)
 }
 
-priv fn locked(dir: str, r: Request, p: Pool, id: mcp.CallId, deadline: u64, kind: str, pinned: bool) -> Outcome
+priv fn locked(dir: str, r: Request, p: Pool, id: mcp.CallId, deadline: u64, kind: str, pinned: bool, mut chrome: Option<ToolPipe>) -> Outcome
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let mode = if pinned { std.sys.Fs.Lock.Kind.Shared } else { std.sys.Fs.Lock.Kind.Exclusive }
     let .Ok(gate) = try wait_lock("${p.locks}/$kind", mode, deadline, p, id) else { return busy() }
@@ -108,7 +109,7 @@ priv fn locked(dir: str, r: Request, p: Pool, id: mcp.CallId, deadline: u64, kin
         let digest = std.enc.hex_str(std.crypto.sha256(r.args[command_index(r) + 1]))
         let .Ok(tab) = try wait_lock("${p.locks}/tab.$digest", .Exclusive, deadline, p, id) else { return busy() }
         defer tab.release()
-        return after_lock(dir, r, p, id, deadline)
+        return after_lock(dir, r, p, id, deadline, mut chrome)
     }
-    after_lock(dir, r, p, id, deadline)
+    after_lock(dir, r, p, id, deadline, mut chrome)
 }

@@ -3,23 +3,39 @@ namespace bridge
 // Each worker owns at most one process per backend. No pipelining inside a pipe:
 // one request owns the entire next line. Discard the child on framing or I/O
 // failure, timeout, cancellation or port change. Never resend a request.
-priv struct ReadPipe { port: str, child: std.sys.IoChild }
+priv struct ToolPipe { port: str, child: std.sys.IoChild }
 
-priv fn abort_pipe(move pipe: ReadPipe) needs { std.sys.Process } {
-    let ReadPipe { child, .. } = move pipe
+priv fn abort_pipe(move pipe: ToolPipe) needs { std.sys.Process } {
+    let ToolPipe { child, .. } = move pipe
     child.abort()
 }
 
-priv fn close_pipe(move slot: Option<ReadPipe>) needs { std.sys.Process } {
+priv fn close_pipe(move slot: Option<ToolPipe>) needs { std.sys.Process } {
     match move slot {
         .Some(pipe) => abort_pipe(move pipe),
         .None => (),
     }
 }
 
-priv fn can_pipe(p: Pool, r: Request) -> bool {
-    if !r.input.is_empty() || r.args.contains("--help") || r.args.contains("-h")
-        || r.args.contains("--no-daemon") || r.args.contains("--activate") { return false }
+priv fn pipe_args(r: Request) -> bool {
+    r.input.is_empty() && !r.args.contains("--help") && !r.args.contains("-h")
+        && !r.args.contains("--no-daemon") && !r.args.contains("--activate")
+}
+
+// Only called inside the per-tab lock. Never add writes to the read fast path.
+priv fn can_pipe_write(p: Pool, r: Request) -> bool {
+    if r.program != "chrome-ctl" || !p.chrome_pipe || p.width == 1 || !pipe_args(r) { return false }
+    let i = command_index(r)
+    if i + 1 >= r.args.len() || (i == 2 && r.args[1].is_empty()) { return false }
+    if !r.args[i + 1].starts_with("id:") || r.args[i + 1].len() <= 3 { return false }
+    match r.args[i] {
+        "click" | "fill" | "press" | "select" | "check" | "uncheck" => true,
+        _ => false,
+    }
+}
+
+priv fn can_pipe_read(p: Pool, r: Request) -> bool {
+    if !pipe_args(r) { return false }
     if r.program == "safari-ctl" {
         return p.safari_pipe && match r.args[0] {
             "tabs" | "list" | "read" | "text" | "read-all" | "snapshot" | "obstacles" => true,
@@ -43,7 +59,7 @@ priv fn can_pipe(p: Pool, r: Request) -> bool {
     }
 }
 
-priv fn open_pipe(dir: str, program: str, port: str, move slot: Option<ReadPipe>) -> ReadPipe
+priv fn open_pipe(dir: str, program: str, port: str, move slot: Option<ToolPipe>) -> ToolPipe
     needs { std.sys.Process } fails { std.sys.IoError } {
     match move slot {
         .Some(pipe) => {
@@ -62,7 +78,7 @@ priv fn open_pipe(dir: str, program: str, port: str, move slot: Option<ReadPipe>
     let opts = std.sys.SpawnOptions.piped()
     opts.stderr = .Null
     let child = std.sys.spawn_io(cmd, opts)?
-    ReadPipe { port: port.clone(), child }
+    ToolPipe { port: port.clone(), child }
 }
 
 priv fn pipe_exchange(program: str, mut child: std.sys.IoChild, frame: [u8], deadline: u64, p: Pool, id: mcp.CallId) -> Outcome
@@ -110,7 +126,7 @@ priv fn pipe_exchange(program: str, mut child: std.sys.IoChild, frame: [u8], dea
     fail std.sys.IoError { kind: .Invalid, path: "bad pipe frame" }
 }
 
-priv fn via_pipe(dir: str, r: Request, mut slot: Option<ReadPipe>, p: Pool, id: mcp.CallId)
+priv fn via_pipe(dir: str, r: Request, mut slot: Option<ToolPipe>, p: Pool, id: mcp.CallId)
     -> Outcome needs { std.sys.Process, std.sys.Clock } {
     let start = command_index(r)
     let port = if start == 2 { r.args[1].clone() } else { "" }

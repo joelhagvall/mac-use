@@ -128,9 +128,9 @@ priv fn next_job(ch: std.sync.Channel<Work>, retire: bool) -> std.Result<Work, s
 priv fn worker(p: Pool, dir: str, wake: std.sys.Waker, worker_id: u64)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let lane = if p.adaptive { worker_id } else { 0u64 }
-    let chrome: Option<ReadPipe> = .None
-    let safari: Option<ReadPipe> = .None
-    let ax: Option<ReadPipe> = .None
+    let chrome: Option<ToolPipe> = .None
+    let safari: Option<ToolPipe> = .None
+    let ax: Option<ToolPipe> = .None
     defer close_pipe(move chrome)
     defer close_pipe(move safari)
     defer close_pipe(move ax)
@@ -156,7 +156,7 @@ priv fn worker(p: Pool, dir: str, wake: std.sys.Waker, worker_id: u64)
             },
             .Run { id, size, index, req } => {
                 let result = if stopped(p, id) { outcome("Cancelled", true) }
-                    else if can_pipe(p, req) {
+                    else if can_pipe_read(p, req) {
                         match req.program {
                             "safari-ctl" => via_pipe(dir, req, mut safari, p, id),
                             "mac-ax-ctl" => via_pipe(dir, req, mut ax, p, id),
@@ -185,7 +185,7 @@ priv fn submit(p: Pool, mut load: Load, mut session: mcp.Session, dir: str, id: 
     grouped: bool, move batch: Batch)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { mcp.Error } {
     if p.width == 1 {
-        let chrome: Option<ReadPipe> = .None
+        let chrome: Option<ToolPipe> = .None
         defer close_pipe(move chrome)
         respond(mut session, id, guarded_tool(dir, batch.requests[0], p, id, mut chrome))?
         return

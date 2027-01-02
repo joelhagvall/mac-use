@@ -1,14 +1,18 @@
 """Run live group safety checks only on disposable local Chrome tabs."""
 import argparse
 import json
+import os
 import random
 import re
+import select
+import signal
 import subprocess
 from pathlib import Path
 
 from bench import BIN, PIPES, ROOT, chrome_fixture, encode, init, process, rpc
 from group_mcp import tasks
 from parallel_mcp import invoke, marker, setup_tabs
+from replay import until
 
 
 # CI needs only this switch. The default local run still uses the React app.
@@ -119,6 +123,87 @@ def check_guide(client, flags, url, listing, read, copy):
     print("Verified MCP.md version checks and workflow on disposable Chrome.")
 
 
+def check_rich_text(client, flags, cli, target):
+    """Keep the editor selection across separate MCP tool calls."""
+    cli("eval", target, """(() => {
+        const ed = document.createElement('div')
+        ed.contentEditable = 'true'
+        ed.id = 'rich-note'
+        ed.setAttribute('role','textbox')
+        ed.textContent = 'Old text'
+        document.body.prepend(ed)
+        return true
+    })()""")
+
+    def browser(op, *args):
+        params = dict(name="browser", arguments=dict(args=flags + [op, target, *args]))
+        reply = rpc(client, "tools/call", params)
+        assert not reply["isError"], reply
+        return reply["content"][0]["text"]
+
+    refs = json.loads(browser("snapshot", "--interactive"))["refs"]
+    ref = next(r["ref"] for r in refs if r.get("id") == "rich-note")
+    receipt = json.loads(browser("fill", json.dumps({ref: "Keep this text"})))
+    assert "--meta" in receipt["filled"][ref]["hint"]
+    assert json.loads(browser("press", "a", ref, "--meta"))["defaultAction"] == "selectAll"
+    result = browser("press", "b", ref, "--meta", "--snapshot", "--interactive", "--compact", "--diff")
+    assert any("Keep this text" in line and " bold" in line for line in result.splitlines()), result
+    assert cli("eval", target, "document.queryCommandState('bold')").strip() == "true"
+    print("Selected and formatted rich text over MCP. Verified the diff and rendered editor.")
+
+
+def interrupted_write(command, env, flags, cli, target):
+    """Kill the warmed CLI after Chrome commits a click but before the reply."""
+    cli("eval", target, """(() => {
+        window.effects = 0
+        const box = document.createElement('div')
+        box.style.cssText='position:fixed;top:0;left:0;z-index:2147483647;background:white'
+        box.innerHTML='<input id="note"><button id="effect">Count</button><button id="guard">Delete</button>'
+        box.addEventListener('click', e => { if (e.target.tagName === 'BUTTON') window.effects++ })
+        document.body.appendChild(box)
+        return true
+    })()""")
+
+    def children(p):
+        rows = subprocess.check_output(["ps", "-A", "-o", "ppid=,pid=,ucomm="], text=True)
+        return {int(pid) for parent, pid, name in (row.split(None, 2) for row in rows.splitlines())
+                if int(parent) == p.pid and name.strip() == "chrome-ctl"}
+
+    with process(command, env=env, **PIPES) as p:
+        init(p)
+        def direct(op, *args):
+            return rpc(p, "tools/call", dict(name="browser", arguments=dict(args=flags + [op, target, *args])))
+        assert not direct("snapshot", "--interactive", "--compact")["isError"]
+        warm, = children(p)
+        assert not direct("fill", '{"#note":"ready"}', "--css")["isError"]
+        assert cli("eval", target, "document.querySelector('#note').value").strip() == "ready"
+        for op, args in [("click", ["#guard", "--css"]), ("press", ["Enter", "#guard"])]:
+            blocked = direct(op, *args)
+            assert blocked["isError"] and "SUBMIT_GUARD" in blocked["content"][0]["text"], blocked
+        assert cli("eval", target, "window.effects").strip() == "0"
+        call = dict(tool="browser", args=flags + ["click", target, "#effect", "--css",
+                    "--wait-until", "unreachable-after-click", "--timeout", "15"])
+        job = dict(name="parallel", arguments=dict(calls=[call], idempotencyKey="lost-chrome-pipe-reply"))
+        p.stdin.write(encode(dict(jsonrpc="2.0", id=37, method="tools/call", params=job)))
+        p.stdin.flush()
+        until(lambda: cli("eval", target, "window.effects").strip() == "1", p)
+        assert children(p) == {warm}, "Click must use the original worker and tab lock"
+        os.kill(warm, signal.SIGKILL)
+        assert select.select([p.stdout], [], [], 5)[0]
+        reply = json.loads(p.stdout.readline())
+        assert reply["id"] == 37 and reply["result"]["isError"]
+        data = json.loads(reply["result"]["content"][0]["text"])
+        assert data["manualIndices"] == [0] and not data["retryIndices"] and not data["resume"]
+        assert not direct("snapshot", "--interactive", "--compact")["isError"]
+        new, = children(p)
+        assert new != warm
+    with process(command, env=env, **PIPES) as other:
+        init(other)
+        assert rpc(other, "tools/call", job, allow_error=True) == -32001
+    assert cli("eval", target, "window.effects").strip() == "1"
+    print("Lost the warm Chrome pipe after one click. No replay, even across a server restart.")
+
+
 def exercise(server, jobs, *, ci=False, rounds=0):
     with chrome_fixture(mcp_only=True, bundle=SWITCH if ci else None) as (td, port, first, _):
         flags, env, cli, urls = setup_tabs(td, port, first, 16 if rounds else 11)
@@ -131,6 +216,8 @@ def exercise(server, jobs, *, ci=False, rounds=0):
         receipts.mkdir(mode=0o700)
         env["MAC_USE_RETRY_DIR"] = str(receipts)
         command = [server, "--jobs", str(jobs)]
+        if str(jobs) == "auto" and env.get("MAC_USE_CHROME_PIPE", "1") != "0":
+            interrupted_write(command, env, flags, cli, urls[5])
         # /tab/1 matches both /tab/1 and /tab/10.
         controls = [urls[0], urls[2], urls[3], urls[1]]
         counts = "window.__clickCount"
@@ -144,6 +231,8 @@ def exercise(server, jobs, *, ci=False, rounds=0):
             init(p)
             if rounds:
                 stress_workers(p, flags, cli, urls, jobs, rounds)
+            if jobs == "auto":
+                check_rich_text(p, flags, cli, urls[6])
 
             def run(**arguments):
                 return rpc(p, "tools/call", {"name": "parallel", "arguments": arguments})

@@ -148,6 +148,61 @@ Opening the socket pool cost 9.09 to 9.62 ms on the three holdout sites. These t
 - Puppeteer (`T6` at 1,000 runs) and the one-shot `chrome-ctl` CLI (all holdouts).
 - Kitsuvo (`T1` at 1,000 runs, `H1` `5.55` vs `9.09 ms`, `H2` `4.15` vs `9.41 ms`, `H3` `6.54` vs `9.62 ms`).
 
+## Compare agents using Blood and Playwright MCP
+
+The [runner](benchmarks/blind_nl_100/run_blind_benchmark.py) can give the same OpenCode model each of the 100 tasks twice. It alternates which tool it queues first. Use a Mac test account with Chrome, OpenCode, Playwright MCP and an active model plan. This command makes model calls and can incur charges.
+
+```bash
+WITH_BLOOD=1 ./build.sh
+python3 benchmarks/blind_nl_100/run_blind_benchmark.py --mcp paired \
+  --playwright-mcp "$(command -v playwright-mcp)" --workers 4 --timeout 100 \
+  --out build/paired-agents.json
+```
+
+The two arms use Blood with `--jobs auto` or Playwright MCP connected to headless Chrome. Both use the same file and desktop tools for native steps. The ten native-only tasks are controls. Compare the other 90 tasks in `browser_pairs`. Pass counts include failures. Timings there cover only tasks both arms passed. They include model turns, tool startup and verification.
+
+The runner checks completed tool calls and fixture state. It disables shell access in the model configuration. Each worker has its own server and Chrome profile, with tab and fixture resets between tasks. The tools still run as the local user. Keep raw reports private.
+
+### Test unfamiliar tasks
+
+Use the [Swedish travel and warehouse cases](benchmarks/blind_nl_100/transfer/tasks_sv.json) to test two additional local pages. Each case must produce exactly one matching action. A wrong selection, duplicate save, purchase or shipment fails the check.
+
+```bash
+python3 -W error::ResourceWarning benchmarks/blind_nl_100/test_mcp_driver.py
+python3 benchmarks/blind_nl_100/run_blind_benchmark.py --mcp blood --workers 4 --timeout 100 \
+  --tasks benchmarks/blind_nl_100/transfer/tasks_sv.json --out build/transfer-results.json
+python3 benchmarks/blind_nl_100/mcp_driver.py --tasks benchmarks/blind_nl_100/transfer/tasks_sv.json \
+  --report build/transfer-results.json
+```
+
+For new goals on the original pages, run `python3 benchmarks/blind_nl_100/author_tasks.py --holdout --out build/new-tasks.json` with a fresh filename. This uses a separate model with tools disabled. The generator rejects repeated prompts and identical sets of goal checks from the original suite. It cannot detect all semantic overlap. Review the local URLs, sandbox paths, arithmetic and expected outcomes before execution. Use the same runner command with the reviewed task file and a new result path.
+
+Freeze the reviewed file before testing. Compare its SHA-256 digest with `tasks_sha256` in the report. Record first attempts separately from retries. Report new pages separately from new goals on familiar pages. Both authoring and execution use the configured model plan.
+
+### External tasks and public sites
+
+The [external runner](benchmarks/external/run.py) tests 32 [MiniWoB++](https://github.com/Farama-Foundation/MiniWoB-plusplus/tree/9817e4c9618092f2db8962e13690ed718d3f4db8) environments, 24 [WebGames](https://github.com/convergence-ai/webgames/tree/309866f64642b864414ca2c7ff956e59e01d3317) challenges and 24 [public pages](benchmarks/external/live.py). Report these samples separately. They do not measure either full benchmark. Each task gets a new headless Chrome profile, Blood MCP and the configured OpenCode Go model. The runner stops the model after 90 seconds. MiniWoB++ keeps its own 10, 15, 20 or 30 second episode timer. Time includes the model and tools after page setup.
+
+Use the pinned sources with a local Blood build, pnpm and an authenticated OpenCode installation. The public run sends visible page content to the configured model. It permits only reads, snapshots and screenshots.
+
+```bash
+mkdir -p build/external
+git clone https://github.com/Farama-Foundation/MiniWoB-plusplus.git build/external/miniwob
+git -C build/external/miniwob checkout --detach 9817e4c9618092f2db8962e13690ed718d3f4db8
+git clone https://github.com/convergence-ai/webgames.git build/external/webgames
+git -C build/external/webgames checkout --detach 309866f64642b864414ca2c7ff956e59e01d3317
+(cd build/external/webgames/webgames && pnpm install --frozen-lockfile --ignore-scripts && pnpm exec vite build)
+python3 -W error::ResourceWarning benchmarks/external/test_external.py
+python3 benchmarks/external/run.py miniwob build/external/mini-results.json
+python3 benchmarks/external/run.py webgames build/external/game-results.json
+python3 benchmarks/external/run.py live build/external/public-results.json
+python3 benchmarks/external/run.py miniwob build/external/mini-results.json --verify
+```
+
+For a separate MiniWoB++ run with identical seeds, use a fresh output file and `--match-seeds ORIGINAL.json`. Check the recorded episode limits before comparing scores.
+
+MiniWoB++ uses test mode and requires a single finished episode with raw reward 1. WebGames checks the upstream answer match and separately requires the success text on the original page. Public tasks compare two strings in order against the loaded page, with a second check against PyPI metadata for package versions. The runner keeps hashes of public answers and omits challenge codes. Use `--verify` on any report to check coverage and rescore saved evidence offline. If the harness loses MiniWoB++ measurements, pass `--repair ORIGINAL.json` with a fresh output name. It preserves scored failures, records invalid attempts and uses new seeds only for missing measurements.
+
 ## Autonomous natural-language benchmark (100 tasks, 5 models)
 
 A separate `opencode-go/claude-haiku-5-5` session wrote [100 tasks](benchmarks/blind_nl_100/tasks_100.json) without the repository in its working directory or prompt. The ten categories cover WebGL, Canvas, native apps, CRM, shopping, dynamic popups, spreadsheets and Kanban, embedded editors, cross-app work and destructive controls.

@@ -29,7 +29,7 @@ priv fn needs_check(requests: Vec<Request>) -> bool {
     false
 }
 
-priv fn pin_chrome(dir: str, mut requests: Vec<Request>, pool: Pool, id: mcp.CallId, mut chrome: Option<ReadPipe>)
+priv fn pin_chrome(dir: str, mut requests: Vec<Request>, pool: Pool, id: mcp.CallId, mut chrome: Option<ToolPipe>)
     needs { std.sys.Process, std.sys.Clock } fails { Invalid } {
     let args: Vec<str> = []
     let positions: Vec<u64> = []
@@ -58,7 +58,7 @@ priv fn pin_chrome(dir: str, mut requests: Vec<Request>, pool: Pool, id: mcp.Cal
     let probe = Request { program: "chrome-ctl", args: move args, input: "", seconds }
     // Reuse the worker's process, never an old tab list. A failed exchange
     // stops the action without retrying the probe on a new connection.
-    let output = if can_pipe(pool, probe) { via_pipe(dir, probe, mut chrome, pool, id) }
+    let output = if can_pipe_read(pool, probe) { via_pipe(dir, probe, mut chrome, pool, id) }
         else { run_tool(dir, probe, pool, id) }
     if output.isError || output.truncated { fail Invalid { message: "Chrome target resolution failed: ${output.text}" } }
     let .Ok(doc) = try std.json.Doc.parse(output.text) else { fail Invalid { message: "Invalid Chrome target list" } }
@@ -79,7 +79,7 @@ priv fn pin_chrome(dir: str, mut requests: Vec<Request>, pool: Pool, id: mcp.Cal
     }
 }
 
-priv fn preflight(dir: str, mut requests: Vec<Request>, pool: Pool, id: mcp.CallId, mut chrome: Option<ReadPipe>)
+priv fn preflight(dir: str, mut requests: Vec<Request>, pool: Pool, id: mcp.CallId, mut chrome: Option<ToolPipe>)
     needs { std.sys.Process, std.sys.Clock } fails { Invalid } {
     let safari = std.Set.new<str>()
     let seconds = 180.0

@@ -524,7 +524,7 @@ class TestBuildAndSetup(unittest.TestCase):
                 )
                 self.assertEqual(plain, want_cell, (label, hk))
 
-        loss_sec = bench_doc.split("## Where competitors win", 1)[1].split("## Autonomous", 1)[0]
+        loss_sec = bench_doc.split("## Where competitors win", 1)[1].split("\n## ", 1)[0]
         _, lat_bai, lat_cdp, tok_bul, cold_bul = loss_sec.split("\n### ")
 
         def p_tup(obj: dict, keys=("p50_ms", "p95_ms", "p99_ms", "p999_ms")) -> str:

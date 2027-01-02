@@ -50,6 +50,7 @@ jobs:
         run: |
           python3 -W error::ResourceWarning benchmarks/blood/replay.py chrome
           python3 -W error::ResourceWarning benchmarks/blood/test_performance.py
+          python3 -W error::ResourceWarning benchmarks/blind_nl_100/test_mcp_driver.py
           python3 -W error::ResourceWarning benchmarks/blood/performance.py --n 64
           for jobs in 2 8 16 auto; do
             python3 -W error::ResourceWarning benchmarks/blood/group_safety.py --ci --jobs "$jobs" --rounds 32

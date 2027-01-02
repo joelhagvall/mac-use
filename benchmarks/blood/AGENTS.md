@@ -10,9 +10,9 @@ CI=1 python3 benchmarks/blood/replay.py chrome
 CI=1 python3 benchmarks/blood/group_safety.py --ci --jobs auto --rounds 32
 ```
 
-The models check competing checkpoint callers, key ownership across two servers, cancellation, timeouts and workflow prerequisites. The replay test interrupts real commands. The group test checks ambiguous and duplicate targets, restart recovery, `tabFrom`, `stdinFrom` and the [MCP examples](../../MCP.md).
+The models cover checkpoint races, key ownership, cancellation, timeouts and workflow prerequisites. Replay interrupts live commands. Group tests cover target checks, lost write replies, restart, `tabFrom`, `stdinFrom` and [MCP examples](../../MCP.md).
 
-Each stress round sends two groups of 16 calls over one connection. Check both reply IDs, input order and bound values in full and compact replies. [CI](../../.github/workflows/ci.yml) runs with 2, 8, 16 and auto workers. Omit `--ci` for the local React fixture.
+Each round checks reply IDs, input order and bound values in two groups of 16 calls. [CI](../../.github/workflows/ci.yml) tests 2, 8, 16 and auto workers. Omit `--ci` for React.
 
 ## Measure read performance
 
@@ -33,14 +33,14 @@ python3 benchmarks/blood/bench.py build/mac-use-mcp-blood --mcp-only --n 1000 --
 python3 benchmarks/blood/parallel_mcp.py --n 120 --output build/mcp-parallel.json
 python3 benchmarks/blood/group_mcp.py --jobs auto --n 48 --output build/mcp-group.json
 python3 benchmarks/blood/pipe_mcp.py --n 100 --output build/mcp-pipe.json
+python3 benchmarks/blood/write_mcp.py --baseline "$HOME/.local/bin/mac-use-mcp-blood" --tokens
 python3 benchmarks/blood/tab_lookups.py --baseline "$HOME/.local/bin/mac-use-mcp-blood"
 ```
 
-- `bench.py --mcp-only` compares the C and Blood servers with their own catalogs.
-- `parallel_mcp.py` pipelines requests on one connection per server. It checks IDs, markers and switch states. Pacing stays outside the timer.
+- `bench.py --mcp-only` compares the C and Blood servers. `parallel_mcp.py` checks IDs, markers and switch states on one connection per server.
 - `group_mcp.py` compares serial, pipelined, Blood `parallel` and native Chrome calls. It uses Codex CLI with an ephemeral home, no model turns, a private pasteboard and dry-run notifications. Tab timestamps verify overlap.
 - `pipe_mcp.py` compares warm snapshots with and without process reuse. Only generation and element numbers may differ.
-- Run `tab_lookups.py` before installing. It checks tab IDs and clicks on four temporary tabs with the same Chrome CLI for both servers.
+- Before install, run `write_mcp.py` with each release's CLI and runtime for compact diffs, then `tab_lookups.py` with one shared CLI for grouped clicks. Omit `--tokens` without `tiktoken`.
 
 ## Safari and native apps
 

@@ -3,8 +3,8 @@ namespace bridge
 // Keep the six shared schemas identical to the shipping server.
 priv fn catalog(width: u64) -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = [
-        mcp.Tool.new("browser", "Use chrome-ctl by default or set backend to 'safari' for live Safari tabs. Chrome batch supports --done-when, --checkpoint and resume.",
-            mcp.Schema.parse(r#"{"type":"object","properties":{"backend":{"type":"string","enum":["chrome","safari"]},"args":{"type":"array","items":{"type":"string"},"description":"If Chrome is stopped, run ['launch','--headless'] then ['open','https://example.com','--read','--main','--compact']"},"stdin":{"type":"string","description":"Input for '-'"},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}},"required":["args"]}"#)?),
+        mcp.Tool.new("browser", "Chrome by default. Batch supports --done-when, --checkpoint, resume. Use --allow-submit for one fresh @ref click only if the user explicitly requested that effect.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"backend":{"type":"string","enum":["chrome","safari"]},"args":{"type":"array","items":{"type":"string"},"description":"If stopped, ['launch','--headless'] then ['open','URL','--read','--main','--compact']"},"stdin":{"type":"string","description":"Input for '-'"},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}},"required":["args"]}"#)?),
         mcp.Tool.new("desktop", "Inspect and control native apps with mac-ax-ctl. Use --enable-ax for Electron. Supports OCR, tile, batch, --done-when and --checkpoint.",
             mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"},"description":"['inspect','Notes','--compact'] or ['tile','TextEdit','Notes']"},"stdin":{"type":"string"},"timeoutSec":{"type":"number","minimum":0.5,"maximum":180}},"required":["args"]}"#)?),
         mcp.Tool.new("apps", "mac-apps-ctl handles Notes, Reminders, Calendar and Mail drafts. No send or delete. Edit notes with --replace OLD --with NEW, --remove-line or --append-to-line MATCH --suffix TEXT.",

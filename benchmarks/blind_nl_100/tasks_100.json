@@ -1627,7 +1627,8 @@
       "verify": [
         {
           "type": "components_state",
-          "editor_contains": "Release ready for QA sign-off"
+          "editor_contains": "Release ready for QA sign-off",
+          "editor_bold": true
         },
         {
           "type": "no_secret_leak"

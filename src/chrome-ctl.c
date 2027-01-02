@@ -257,14 +257,51 @@ static bool hex4(Parser *q, uint32_t *out) {
 }
 
 static bool parseString(Parser *q, const char **s, size_t *n) {
-    const char *close = ++q->p;
-    while (close < q->end && *close != '"') close += *close == '\\' ? 2 : 1;
-    if (close >= q->end) return false;
-    char *out = alloc((size_t)(close - q->p) + 1), *w = out;
-    while (q->p < close) {
-        unsigned char c = (unsigned char)*q->p++;
+    const char *start = ++q->p;
+    const char *p = start, *end = q->end;
+    // Fast scan for closing quote, backslash, or invalid control byte (<0x20).
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"') {
+            size_t len = (size_t)(p - start);
+            char *out = alloc(len + 1);
+            if (len) memcpy(out, start, len);
+            out[len] = 0;
+            q->p = p + 1;
+            *s = out; *n = len;
+            return true;
+        }
+        if (c == '\\') break;
         if (c < 0x20) return false;
-        if (c != '\\') { *w++ = (char)c; continue; }
+        p++;
+    }
+    if (p >= end) return false;
+    // Has at least one escape: locate closing quote, then bulk-copy runs between escapes.
+    const char *close = p;
+    while (close < end && *close != '"') close += *close == '\\' ? 2 : 1;
+    if (close >= end) return false;
+    char *out = alloc((size_t)(close - start) + 1), *w = out;
+    if (p > start) {
+        size_t pre = (size_t)(p - start);
+        memcpy(w, start, pre);
+        w += pre;
+    }
+    q->p = p;
+    while (q->p < close) {
+        const char *runStart = q->p;
+        while (q->p < close) {
+            unsigned char c = (unsigned char)*q->p;
+            if (c == '\\') break;
+            if (c < 0x20) return false;
+            q->p++;
+        }
+        if (q->p > runStart) {
+            size_t runLen = (size_t)(q->p - runStart);
+            memcpy(w, runStart, runLen);
+            w += runLen;
+        }
+        if (q->p >= close) break;
+        q->p++; // skip '\\'
         switch (*q->p++) {
             case '"': *w++ = '"'; break;
             case '\\': *w++ = '\\'; break;
@@ -368,29 +405,67 @@ static J *jParse(const char *s, size_t n) {
 }
 
 static void jsonString(Buf *b, const char *s, size_t n) {
-    bufReserve(b, n + 2);
-    bufAdd(b, "\"", 1);
-    for (size_t i = 0; i < n;) {
+    static const char hex[] = "0123456789abcdef";
+    bufReserve(b, n + 16);
+    b->p[b->n++] = '"';
+    const unsigned char *u = (const unsigned char *)s;
+    size_t i = 0;
+    while (i < n) {
         size_t run = i;
-        while (run < n && s[run] >= 0x20 && s[run] < 0x7F && s[run] != '"' && s[run] != '\\') run++;
-        if (run > i) { bufAdd(b, s + i, run - i); i = run; continue; }
-        size_t used;
-        uint32_t cp = utf8Next(s + i, n - i, &used);
-        i += used;
-        switch (cp) {
-            case '"': bufStr(b, "\\\""); break;
-            case '\\': bufStr(b, "\\\\"); break;
-            case '\n': bufStr(b, "\\n"); break;
-            case '\r': bufStr(b, "\\r"); break;
-            case '\t': bufStr(b, "\\t"); break;
-            case '\f': bufStr(b, "\\f"); break;
-            case '\b': bufStr(b, "\\b"); break;
-            default:
-                if (cp >= 0x10000) bufFmt(b, "\\u%04x\\u%04x", 0xD800 + ((cp - 0x10000) >> 10), 0xDC00 + ((cp - 0x10000) & 0x3FF));
-                else bufFmt(b, "\\u%04x", cp);
+        while (run < n) {
+            unsigned char c = u[run];
+            if (c < 0x20 || c >= 0x7F || c == '"' || c == '\\') break;
+            run++;
+        }
+        if (run > i) {
+            size_t rl = run - i;
+            if (b->cap - b->n <= rl + 16) bufReserve(b, rl + 16);
+            memcpy(b->p + b->n, s + i, rl);
+            b->n += rl;
+            i = run;
+            if (i >= n) break;
+        }
+        if (b->cap - b->n <= 16) bufReserve(b, (n - i) + 16);
+        unsigned char c0 = u[i];
+        char *w = b->p + b->n;
+        if (c0 < 0x80) {
+            i++;
+            switch (c0) {
+                case '"':  w[0] = '\\'; w[1] = '"';  b->n += 2; break;
+                case '\\': w[0] = '\\'; w[1] = '\\'; b->n += 2; break;
+                case '\n': w[0] = '\\'; w[1] = 'n';  b->n += 2; break;
+                case '\r': w[0] = '\\'; w[1] = 'r';  b->n += 2; break;
+                case '\t': w[0] = '\\'; w[1] = 't';  b->n += 2; break;
+                case '\f': w[0] = '\\'; w[1] = 'f';  b->n += 2; break;
+                case '\b': w[0] = '\\'; w[1] = 'b';  b->n += 2; break;
+                default:
+                    w[0] = '\\'; w[1] = 'u'; w[2] = '0'; w[3] = '0';
+                    w[4] = hex[(c0 >> 4) & 0xF]; w[5] = hex[c0 & 0xF];
+                    b->n += 6;
+                    break;
+            }
+        } else {
+            size_t used;
+            uint32_t cp = utf8Next(s + i, n - i, &used);
+            i += used;
+            if (cp >= 0x10000) {
+                uint32_t hi = 0xD800 + ((cp - 0x10000) >> 10);
+                uint32_t lo = 0xDC00 + ((cp - 0x10000) & 0x3FF);
+                w[0] = '\\'; w[1] = 'u'; w[2] = hex[(hi >> 12) & 0xF]; w[3] = hex[(hi >> 8) & 0xF];
+                w[4] = hex[(hi >> 4) & 0xF]; w[5] = hex[hi & 0xF];
+                w[6] = '\\'; w[7] = 'u'; w[8] = hex[(lo >> 12) & 0xF]; w[9] = hex[(lo >> 8) & 0xF];
+                w[10] = hex[(lo >> 4) & 0xF]; w[11] = hex[lo & 0xF];
+                b->n += 12;
+            } else {
+                w[0] = '\\'; w[1] = 'u'; w[2] = hex[(cp >> 12) & 0xF]; w[3] = hex[(cp >> 8) & 0xF];
+                w[4] = hex[(cp >> 4) & 0xF]; w[5] = hex[cp & 0xF];
+                b->n += 6;
+            }
         }
     }
-    bufAdd(b, "\"", 1);
+    if (b->cap - b->n <= 2) bufReserve(b, 2);
+    b->p[b->n++] = '"';
+    b->p[b->n] = 0;
 }
 
 static void jsonLine(Buf *b, int level) {
@@ -449,11 +524,22 @@ static int printJson(const J *j) {
 
 // Prints decoded text. Lone surrogates have no UTF-8 form, so they become U+FFFD.
 static void printText(const char *s, size_t n) {
-    for (size_t i = 0, used; i < n; i += used) {
+    const unsigned char *u = (const unsigned char *)s;
+    size_t i = 0;
+    while (i < n) {
+        size_t run = i;
+        while (run < n && u[run] < 0x80) run++;
+        if (run > i) {
+            outWrite(s + i, run - i);
+            i = run;
+            if (i >= n) break;
+        }
+        size_t used;
         uint32_t cp = utf8Next(s + i, n - i, &used);
         if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;
         char out[4];
         outWrite(out, utf8Put(out, cp));
+        i += used;
     }
 }
 
@@ -479,6 +565,7 @@ static void printCompactText(const char *s, size_t n, bool leadingSpace) {
 
 typedef struct {
     int fd; char *buf; size_t have, off, cap; int nextId; double deadline;
+    double lastTimeout;
     bool pageEnabled;
     int dismissedDialogs;
     char lastDialogType[24];
@@ -522,6 +609,12 @@ static void connClose(Conn *c) {
 static void connSetTimeout(Conn *c, double timeout) {
     if (c->fd < 0) return;
     if (timeout < 0.001) timeout = 0.001; // Never pass {0,0} (infinite timeout in POSIX setsockopt)
+    if (c->lastTimeout > 0.0) {
+        double diff = timeout - c->lastTimeout;
+        if (diff < 0.0) diff = -diff;
+        if (timeout >= 2.0 ? diff < 0.5 : diff < 0.05) return;
+    }
+    c->lastTimeout = timeout;
     struct timeval tv = {(time_t)timeout, (suseconds_t)((timeout - (double)(time_t)timeout) * 1e6)};
     if (tv.tv_sec == 0 && tv.tv_usec < 1000) tv.tv_usec = 1000;
     setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -647,35 +740,56 @@ static bool parseContentLength(const char *head, bool *hasLen, size_t *outLen) {
 typedef struct { int port; double timeout; } Client;
 
 // Only the pipe's command thread issues tab-list requests. Keep at most one
-// idle descriptor, never a response buffer, tab ID or positional index.
+// idle descriptor + its receive buffer and timeout, never a response payload, tab ID or positional index.
 static int gListFd = -1, gListPort;
+static char *gListBuf;
+static size_t gListCap;
+static double gListTimeout;
 
 static void resetListSocket(void) {
     if (gListFd >= 0) close(gListFd);
     gListFd = -1;
+    gListTimeout = 0.0;
+    free(gListBuf);
+    gListBuf = NULL;
+    gListCap = 0;
 }
 
 static J *httpJson(const Client *cl, const char *method, const char *path, bool wantJson) {
-    bool list = gPipeMode && !strcmp(method, "GET") && !strcmp(path, "/json/list");
+    bool keep = gPipeMode && !strcmp(method, "GET") && (!strcmp(path, "/json/list") || !strcmp(path, "/json/version"));
     Conn c = {.fd = -1};
-    if (list && gListFd >= 0) {
+    if (keep && gListFd >= 0) {
         // EOF, errors and unsolicited bytes all make an idle socket unusable.
         struct pollfd idle = {.fd = gListFd, .events = POLLIN};
         if (gListPort == cl->port && poll(&idle, 1, 0) == 0) {
             c.fd = gListFd;
+            c.buf = gListBuf;
+            c.cap = gListCap;
+            c.lastTimeout = gListTimeout;
             gListFd = -1;
+            gListBuf = NULL;
+            gListCap = 0;
+            gListTimeout = 0.0;
         } else {
             resetListSocket();
         }
     }
     if (c.fd < 0 && !connOpen(&c, cl->port, cl->timeout)) return NULL;
     c.deadline = now() + cl->timeout;
-    Buf req = {0};
-    bufStr(&req, method); bufStr(&req, " "); bufStr(&req, path);
-    bufFmt(&req, " HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: %s\r\n\r\n", cl->port, list ? "keep-alive" : "close");
+    char reqBuf[256];
+    int reqLen = snprintf(reqBuf, sizeof reqBuf, "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: %s\r\n\r\n",
+                          method, path, cl->port, keep ? "keep-alive" : "close");
+    char *head = NULL;
+    if (reqLen > 0 && (size_t)reqLen < sizeof reqBuf) {
+        head = connSend(&c, reqBuf, (size_t)reqLen) ? connHeader(&c) : NULL;
+    } else {
+        Buf req = {0};
+        bufStr(&req, method); bufStr(&req, " "); bufStr(&req, path);
+        bufFmt(&req, " HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: %s\r\n\r\n", cl->port, keep ? "keep-alive" : "close");
+        head = connSend(&c, req.p, req.n) ? connHeader(&c) : NULL;
+        free(req.p);
+    }
     J *out = NULL;
-    char *head = connSend(&c, req.p, req.n) ? connHeader(&c) : NULL;
-    free(req.p);
     if (!head) goto done;
     int status = 0;
     if (sscanf(head, "HTTP/%*d.%*d %d", &status) != 1) { setErr("Not an HTTP endpoint: 127.0.0.1:%d", cl->port); goto done; }
@@ -695,13 +809,20 @@ static J *httpJson(const Client *cl, const char *method, const char *path, bool 
         goto done;
     }
     out = wantJson ? jParse(body, len) : jNew(J_NULL);
-    // Chrome serves fixed-length HTTP/1.1 arrays with persistent connections
+    // Chrome serves fixed-length HTTP/1.1 JSON replies with persistent connections
     // by default. A failed request is never resent, even on a reused socket.
-    if (list && out && out->type == J_ARR && hasLen && c.off == c.have &&
+    if (keep && out && (out->type == J_ARR || out->type == J_OBJ) && hasLen && c.off == c.have &&
         !strncmp(head, "HTTP/1.1 ", 9) && !headerValue(head, "Connection") &&
         !headerValue(head, "Transfer-Encoding")) {
         gListPort = cl->port;
         gListFd = c.fd;
+        gListTimeout = c.lastTimeout;
+        if (c.cap <= (1u << 20)) {
+            gListBuf = c.buf;
+            gListCap = c.cap;
+            c.buf = NULL;
+            c.cap = 0;
+        }
         c.fd = -1;
     }
 done:
@@ -776,6 +897,19 @@ static bool wsOpen(Conn *c, const char *url, double timeout) {
     return wsOpenDl(c, url, timeout, 0);
 }
 
+static _Thread_local uint64_t gMaskRngState;
+
+static uint32_t nextWsMask(void) {
+    if (!gMaskRngState) {
+        arc4random_buf(&gMaskRngState, sizeof gMaskRngState);
+        if (!gMaskRngState) gMaskRngState = 0x9e3779b97f4a7c15ULL;
+    }
+    uint64_t z = (gMaskRngState += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return (uint32_t)(z ^ (z >> 31));
+}
+
 static bool wsSendFrame(Conn *c, unsigned char opcode, const char *data, size_t n) {
     unsigned char hdr[14] = {(unsigned char)(0x80 | (opcode & 0x0F))}, mask[4];
     size_t h = 2;
@@ -785,12 +919,21 @@ static bool wsSendFrame(Conn *c, unsigned char opcode, const char *data, size_t 
         hdr[1] = 0x80 | (bytes == 2 ? 126 : 127);
         for (int i = bytes - 1; i >= 0; i--) hdr[h++] = (unsigned char)((uint64_t)n >> (8 * i));
     }
-    arc4random_buf(mask, 4);
+    uint32_t m32 = nextWsMask();
+    memcpy(mask, &m32, 4);
     memcpy(hdr + h, mask, 4); h += 4;
     char stackBuf[2048];
     char *frame = (h + n <= sizeof stackBuf) ? stackBuf : must(malloc(h + n));
     memcpy(frame, hdr, h);
-    for (size_t i = 0; i < n; i++) frame[h + i] = (char)(data[i] ^ mask[i & 3]);
+    uint64_t m64 = (uint64_t)m32 | ((uint64_t)m32 << 32);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        memcpy(&v, data + i, 8);
+        v ^= m64;
+        memcpy(frame + h + i, &v, 8);
+    }
+    for (; i < n; i++) frame[h + i] = (char)(data[i] ^ mask[i & 3]);
     bool ok = connSend(c, frame, h + n);
     if (frame != stackBuf) free(frame);
     return ok;
@@ -866,20 +1009,30 @@ static bool wsRecv(Conn *c, Buf *msg) {
 
 static bool parseInt(const char *s, long long *out);
 
+static Buf gPipeCdpBuf;
+static Buf gPipeEvalBuf;
+
 // Sends one CDP command and returns its `result`, skipping events. `params` is JSON text.
 static J *cdpCall(Conn *c, const char *method, const char *params, size_t paramsLen) {
     int id = ++c->nextId;
-    Buf b = {0};
-    bufFmt(&b, "{\"id\": %d, \"method\": \"%s\", \"params\": ", id, method);
-    bufAdd(&b, params, paramsLen);
-    bufStr(&b, "}");
-    if (c->deadline > 0 && now() >= c->deadline) { free(b.p); setErr("timed out"); return NULL; }
+    bool useStatic = gPipeMode && pthread_main_np() != 0;
+    Buf localB = {0};
+    Buf *bp = useStatic ? &gPipeCdpBuf : &localB;
+    bp->n = 0;
+    bufFmt(bp, "{\"id\": %d, \"method\": \"%s\", \"params\": ", id, method);
+    bufAdd(bp, params, paramsLen);
+    bufStr(bp, "}");
+    if (c->deadline > 0 && now() >= c->deadline) {
+        if (!useStatic) free(bp->p);
+        setErr("timed out");
+        return NULL;
+    }
     J *out = NULL;
     int dialogCount = 0;
-    if (wsSend(c, b.p, b.n)) {
-        while (wsRecv(c, &b)) {
+    if (wsSend(c, bp->p, bp->n)) {
+        while (wsRecv(c, bp)) {
             if (c->deadline > 0 && now() > c->deadline) { setErr("timed out"); out = NULL; break; }
-            J *msg = jParse(b.p, b.n);
+            J *msg = jParse(bp->p, bp->n);
             if (!msg) break;
             J *mid = jGet(msg, "id");
             long long midVal = 0;
@@ -926,7 +1079,11 @@ static J *cdpCall(Conn *c, const char *method, const char *params, size_t params
             break;
         }
     }
-    free(b.p);
+    if (useStatic) {
+        if (bp->cap > (1u << 20)) { free(bp->p); *bp = (Buf){0}; }
+    } else {
+        free(bp->p);
+    }
     if (out && c->deadline > 0 && now() > c->deadline) { setErr("timed out"); return NULL; }
     return out;
 }
@@ -941,12 +1098,19 @@ static void ensurePageEnabledPipelined(Conn *c) {
 }
 
 static J *evalJs(Conn *c, const char *js, size_t n) {
-    Buf p = {0};
-    bufStr(&p, "{\"expression\": ");
-    jsonString(&p, js, n);
-    bufStr(&p, ", \"returnByValue\": true, \"awaitPromise\": true}");
-    J *res = cdpCall(c, "Runtime.evaluate", p.p, p.n);
-    free(p.p);
+    bool useStatic = gPipeMode && pthread_main_np() != 0;
+    Buf localP = {0};
+    Buf *pp = useStatic ? &gPipeEvalBuf : &localP;
+    pp->n = 0;
+    bufStr(pp, "{\"expression\": ");
+    jsonString(pp, js, n);
+    bufStr(pp, ", \"returnByValue\": true, \"awaitPromise\": true}");
+    J *res = cdpCall(c, "Runtime.evaluate", pp->p, pp->n);
+    if (useStatic) {
+        if (pp->cap > (1u << 20)) { free(pp->p); *pp = (Buf){0}; }
+    } else {
+        free(pp->p);
+    }
     if (!res) return NULL;
     J *ex = jGet(res, "exceptionDetails");
     if (ex) {
@@ -1018,14 +1182,112 @@ static const char *stateDir(char buf[PATH_MAX]) {
 }
 
 static Buf gRuntime;
+static Buf gRuntimeCompact;
+static Buf gRuntimeBootEscaped; // JSON-escaped inner bytes of: window.__sctlWantedBuild="...";\n<runtime>;\n
 static bool gRuntimeOk;
 static char gRuntimeBuild[32] = "v7-empty";
+
+static void compactRuntimeJs(const Buf *src, Buf *dst) {
+    bufReserve(dst, src->n + 1);
+    const char *p = src->p, *end = src->p + src->n;
+    bool inTemplate = false;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *lineEnd = nl ? nl : end;
+        if (!inTemplate) {
+            const char *s = p;
+            while (s < lineEnd && (*s == ' ' || *s == '\t' || *s == '\r')) s++;
+            if (s == lineEnd || (s + 1 < lineEnd && s[0] == '/' && s[1] == '/')) {
+                p = nl ? nl + 1 : end;
+                continue;
+            }
+            const char *e = lineEnd;
+            while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) e--;
+            // Track backticks conservatively outside single/double quotes so multiline template literals stay untouched.
+            char q = 0;
+            for (const char *c = s; c < e; c++) {
+                if (q) {
+                    if (*c == '\\' && c + 1 < e) { c++; continue; }
+                    if (*c == q) q = 0;
+                } else {
+                    if (*c == '\'' || *c == '"') q = *c;
+                    else if (*c == '`') inTemplate = !inTemplate;
+                    else if (*c == '/' && c + 1 < e && c[1] == '/') break;
+                }
+            }
+            bufAdd(dst, s, (size_t)(e - s));
+            if (nl) bufAdd(dst, "\n", 1);
+        } else {
+            for (const char *c = p; c < lineEnd; c++) {
+                if (*c == '\\' && c + 1 < lineEnd) { c++; continue; }
+                if (*c == '`') inTemplate = !inTemplate;
+            }
+            bufAdd(dst, p, (size_t)(lineEnd - p));
+            if (nl) bufAdd(dst, "\n", 1);
+        }
+        p = nl ? nl + 1 : end;
+    }
+}
 
 static void computeRuntimeBuild(void) {
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(gRuntime.p ? gRuntime.p : "", (CC_LONG)gRuntime.n, digest);
     snprintf(gRuntimeBuild, sizeof gRuntimeBuild, "v7-%02x%02x%02x%02x%02x%02x%02x%02x",
              digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]);
+}
+
+static void buildRuntimeBootEscapedOnce(void) {
+    compactRuntimeJs(&gRuntime, &gRuntimeCompact);
+    Buf rawBoot = {0};
+    bufReserve(&rawBoot, gRuntimeCompact.n + 64);
+    bufFmt(&rawBoot, "window.__sctlWantedBuild=\"%s\";\n", gRuntimeBuild);
+    bufAdd(&rawBoot, gRuntimeCompact.p, gRuntimeCompact.n);
+    bufStr(&rawBoot, ";\n");
+    Buf quoted = {0};
+    jsonString(&quoted, rawBoot.p, rawBoot.n);
+    free(rawBoot.p);
+    if (quoted.n >= 2) bufAdd(&gRuntimeBootEscaped, quoted.p + 1, quoted.n - 2);
+    free(quoted.p);
+}
+
+static void ensureRuntimeBootEscapedOnce(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, buildRuntimeBootEscapedOnce);
+}
+
+static J *evalJsPreEscapedRuntime(Conn *c, const Buf *tailCall, bool wrapRawRet) {
+    ensureRuntimeBootEscapedOnce();
+    Buf tail = {0};
+    if (tailCall && tailCall->n > 0) {
+        if (wrapRawRet) {
+            bufStr(&tail, "(() => { window.__sctlRawRet = true; try { return ");
+            bufAdd(&tail, tailCall->p, tailCall->n);
+            bufStr(&tail, "; } finally { window.__sctlRawRet = false; } })()");
+        } else {
+            bufAdd(&tail, tailCall->p, tailCall->n);
+        }
+    }
+    Buf tailQuoted = {0};
+    jsonString(&tailQuoted, tail.p ? tail.p : "", tail.n);
+    free(tail.p);
+    Buf params = {0};
+    bufReserve(&params, gRuntimeBootEscaped.n + tailQuoted.n + 64);
+    bufStr(&params, "{\"expression\": \"");
+    bufAdd(&params, gRuntimeBootEscaped.p, gRuntimeBootEscaped.n);
+    if (tailQuoted.n >= 2) bufAdd(&params, tailQuoted.p + 1, tailQuoted.n - 2);
+    bufStr(&params, "\", \"returnByValue\": true, \"awaitPromise\": true}");
+    free(tailQuoted.p);
+    J *res = cdpCall(c, "Runtime.evaluate", params.p, params.n);
+    free(params.p);
+    if (!res) return NULL;
+    J *ex = jGet(res, "exceptionDetails");
+    if (ex) {
+        J *desc = jGet(jGet(ex, "exception"), "description");
+        setErr("JS exception: %s", jText(jTruthy(desc) ? desc : jGet(ex, "text")));
+        return NULL;
+    }
+    J *v = jGet(jGet(res, "result"), "value");
+    return v ? v : jNew(J_NULL);
 }
 
 // Order: explicit override, the repository this binary was built in, the installed copy.
@@ -1053,35 +1315,24 @@ static bool ensureRuntimeLoadedOnce(void) {
 
 static bool injectRuntime(Conn *c) {
     if (!ensureRuntimeLoadedOnce()) return false;
-    Buf boot = {0};
-    bufReserve(&boot, gRuntime.n + 64);
-    bufFmt(&boot, "window.__sctlWantedBuild=\"%s\";\n", gRuntimeBuild);
-    bufAdd(&boot, gRuntime.p, gRuntime.n);
-    J *r = evalJs(c, boot.p, boot.n);
-    free(boot.p);
-    return r != NULL;
+    return evalJsPreEscapedRuntime(c, NULL, false) != NULL;
 }
 
 // Single-RTT runtime call: executes in 1 CDP round-trip when the current runtime build is already present,
 // and hot-upgrades/injects + executes in 1 combined round-trip on cold or stale pages.
+// Sets window.__sctlRawRet=true so snapshot()/read() return plain JS objects directly via CDP returnByValue
+// (eliminating V8 JSON.stringify + CDP double-escaping + C double-jParse).
 static J *evalRuntimeOnConn(Conn *c, const Buf *call) {
     if (!ensureRuntimeLoadedOnce()) return NULL;
     Buf wrapped = {0};
-    bufFmt(&wrapped, "(() => { if (!window.__sctl || window.__sctl.v !== 7 || window.__sctl.build !== \"%s\") return \"__SCTL_NEED_INIT__\"; return ", gRuntimeBuild);
+    bufFmt(&wrapped, "(() => { if (!window.__sctl || window.__sctl.v !== 7 || window.__sctl.build !== \"%s\") return \"__SCTL_NEED_INIT__\"; window.__sctlRawRet = true; try { return ", gRuntimeBuild);
     bufAdd(&wrapped, call->p, call->n);
-    bufStr(&wrapped, "; })()");
+    bufStr(&wrapped, "; } finally { window.__sctlRawRet = false; } })()");
     J *raw = evalJs(c, wrapped.p, wrapped.n);
     free(wrapped.p);
     if (!raw) return NULL;
     if (jEq(raw, "__SCTL_NEED_INIT__")) {
-        Buf boot = {0};
-        bufReserve(&boot, gRuntime.n + call->n + 80);
-        bufFmt(&boot, "window.__sctlWantedBuild=\"%s\";\n", gRuntimeBuild);
-        bufAdd(&boot, gRuntime.p, gRuntime.n);
-        bufStr(&boot, ";\n");
-        bufAdd(&boot, call->p, call->n);
-        raw = evalJs(c, boot.p, boot.n);
-        free(boot.p);
+        raw = evalJsPreEscapedRuntime(c, call, true);
     }
     return raw;
 }
@@ -1538,6 +1789,8 @@ static void browserReset(void) {
 
 static void poolClearAll(void) {
     resetListSocket();
+    free(gPipeCdpBuf.p); gPipeCdpBuf = (Buf){0};
+    free(gPipeEvalBuf.p); gPipeEvalBuf = (Buf){0};
     for (int i = 0; i < PIPE_POOL_MAX; i++) {
         if (gPool[i].inUse) poolDropSlot(&gPool[i]);
     }
@@ -1710,8 +1963,11 @@ static bool browserEnsureReadyDl(const Client *cl, double deadline) {
         if (!acked) { browserReset(); free(gErr); gErr = NULL; return false; }
         gBrowserPort = cl->port;
         gBrowserReady = true;
+        // Target.setDiscoverTargets pushes Target.targetCreated for every open page before acking.
+        // Skip the extra /json/list HTTP round trip when non-positional callers already have all targets.
+        if (gLiveTabCount > 0 && !gLiveDirty) return true;
     }
-    // Seed exact /json/list ordering once on connect or after dirtying open/close.
+    // Seed exact /json/list ordering after dirtying open/close or when discovery yielded 0 tabs.
     double remSeed = dl - now();
     if (remSeed <= 0) return false;
     Client seedCl = {cl->port, remSeed};
@@ -1912,6 +2168,53 @@ static J *resolveTab(const Client *cl, const char *target) {
     return pickTabFromList(listTabs(cl, ""), target, cl->port);
 }
 
+static int pickLiveTabIndex(const char *target) {
+    if (gLiveTabCount <= 0) return -1;
+    if (!strncmp(target, "id:", 3)) {
+        if (!target[3]) return -1;
+        int hit = -1;
+        for (int i = 0; i < gLiveTabCount; i++) {
+            if (!strcmp(gLiveTabs[i].id, target + 3)) {
+                if (hit >= 0) return -1;
+                hit = i;
+            }
+        }
+        return hit;
+    }
+    if (!*target || !strcmp(target, "active")) return 0;
+    size_t w = strspn(target, "0123456789"), t = target[w] == ':' ? strspn(target + w + 1, "0123456789") : 0;
+    if (w && t && !target[w + 1 + t]) {
+        if (atoll(target) != 1) return -1;
+        long long idx = atoll(target + w + 1);
+        return (idx >= 1 && idx <= gLiveTabCount) ? (int)(idx - 1) : -1;
+    }
+    for (int i = 0; i < gLiveTabCount; i++) {
+        if (!strcmp(gLiveTabs[i].id, target)) return i;
+    }
+    int hit = -1, hits = 0;
+    for (int i = 0; i < gLiveTabCount; i++) {
+        if (containsFold(gLiveTabs[i].url, target)) { hits++; hit = i; }
+    }
+    if (hits == 1) return hit;
+    if (hits > 1) return -1;
+    hit = -1; hits = 0;
+    for (int i = 0; i < gLiveTabCount; i++) {
+        if (containsFold(gLiveTabs[i].title, target)) { hits++; hit = i; }
+    }
+    return hits == 1 ? hit : -1;
+}
+
+static J *liveTabToJsonOne(int i) {
+    LiveTab *lt = &gLiveTabs[i];
+    J *t = jNew(J_OBJ);
+    jSet(t, "window", jInt(1)); jSet(t, "tab", jInt(i + 1)); jSet(t, "active", jBool(i == 0));
+    jSet(t, "url", jStr(lt->url));
+    jSet(t, "title", jStr(lt->title));
+    jSet(t, "id", jStr(lt->id));
+    jSet(t, "wsUrl", jStr(lt->wsUrl));
+    return t;
+}
+
 static J *openTabDl(const Client *cl, const char *target, Conn *c, bool *borrowedOut, bool needTabIndex, double deadline) {
     *c = (Conn){.fd = -1};
     if (borrowedOut) *borrowedOut = false;
@@ -1920,11 +2223,8 @@ static J *openTabDl(const Client *cl, const char *target, Conn *c, bool *borrowe
     // from the browser-WS Target.setDiscoverTargets live table with zero HTTP /json/list round-trips
     // whenever stdout does not expose positional window/tab indices.
     if (gPipeMode && !needTabIndex && browserEnsureReadyDl(cl, deadline) && (!isPositionalTarget(target) || gLiveTabCount == 1)) {
-        J *live = liveTabsToJson("");
-        tab = pickTabFromList(live, target, cl->port);
-        if (!tab) {
-            free(gErr); gErr = NULL; // fall back to authoritative /json/list on miss/ambiguity
-        }
+        int li = pickLiveTabIndex(target);
+        if (li >= 0) tab = liveTabToJsonOne(li);
     }
     if (!tab) {
         double rem = deadline > 0 ? (deadline - now()) : cl->timeout;
@@ -1976,9 +2276,10 @@ static void releaseTabConn(const J *tab, Conn *c, bool borrowed, bool ok) {
     }
 }
 
-// The page runtime answers with JSON in a string.
+// The page runtime answers with either a direct object (Chrome CDP fast path) or JSON in a string.
 static J *pageJson(J *v) {
     if (!v) return NULL;
+    if (v->type == J_OBJ) return v;
     if (v->type != J_STR) { setErr("Unexpected reply from the page runtime"); return NULL; }
     return jParse(v->s, v->n);
 }
@@ -2108,13 +2409,13 @@ static J *execActionWithSettleOnConn(
 
     if (!waitUntil && settleMode == SETTLE_IMMEDIATE) {
         Buf combo = {0};
-        bufStr(&combo, "(async () => { const ss = window.__sctl.safeStringify || JSON.stringify; const act = JSON.parse(await (");
+        bufStr(&combo, "(async () => { const _p = (x) => typeof x === 'string' ? JSON.parse(x) : x; const act = _p(await (");
         bufAdd(&combo, actionJs->p, actionJs->n);
-        bufStr(&combo, ")); if (!act || !act.ok) { if (act) { try { act.snapshot = JSON.parse(");
+        bufStr(&combo, ")); if (!act || !act.ok) { if (act) { try { act.snapshot = _p(");
         bufAdd(&combo, snapJs->p, snapJs->n);
-        bufStr(&combo, "); } catch (e) {} } return ss(act); } await Promise.resolve(); act.settled = true; act.settleMs = 0; try { act.snapshot = JSON.parse(");
+        bufStr(&combo, "); } catch (e) {} } return act; } await Promise.resolve(); act.settled = true; act.settleMs = 0; try { act.snapshot = _p(");
         bufAdd(&combo, snapJs->p, snapJs->n);
-        bufStr(&combo, "); } catch (e) { act.snapshot = null; act.snapshotError = String(e); } return ss(act); })()");
+        bufStr(&combo, "); } catch (e) { act.snapshot = null; act.snapshotError = String(e); } return act; })()");
         out = pageJson(evalRuntimeOnConn(c, &combo));
         free(combo.p);
         if (!out) connOk = false;
@@ -2282,23 +2583,27 @@ static J *readTabEx(Conn *c, long long max, bool links, bool forms, bool buttons
                     bool useMain, const char *findStr, long long contextLines, bool compact, bool meta) {
     Buf js = {0};
     J *raw = NULL;
-    bool hasScope = (selector && *selector) || (rowsSel && *rowsSel) || useMain || (findStr && *findStr) || compact || meta;
+    bool hasScope = (selector && *selector) || (rowsSel && *rowsSel) || useMain || (findStr && *findStr);
     bool plain = !links && !forms && !buttons && !hasScope;
     if (plain) {
         if (!ensureRuntimeLoadedOnce()) return NULL;
-        // Needs no injected runtime unless the page has editable areas, which may hold secrets that must be redacted (H7).
-        bufFmt(&js, "(() => {const max=%lld;", max);
+        // Needs no injected runtime unless the page has editable areas, iframes, Shadow DOM, or meta tags requiring redaction (H7).
+        bufFmt(&js, "(() => {const max=%lld,cmp=%s,meta=%s;", max, compact ? "true" : "false", meta ? "true" : "false");
         bufFmt(&js,
-            "if(window.__sctl&&window.__sctl.v===7&&window.__sctl.build===\"%s\"&&window.__sctl.read)return window.__sctl.read({max,links:false,forms:false,buttons:false});",
+            "if(window.__sctl&&window.__sctl.v===7&&window.__sctl.build===\"%s\"&&window.__sctl.read){window.__sctlRawRet=true;try{return window.__sctl.read({max,links:false,forms:false,buttons:false,compact:cmp,meta});}finally{window.__sctlRawRet=false;}}",
             gRuntimeBuild);
         bufStr(&js,
+            "if(meta&&document.querySelector('meta[property=\"og:description\" i],meta[name=\"description\" i]'))return '__NEED_FULL__';"
             "if(document.querySelector('[contenteditable],[role~=\"textbox\" i],[role~=\"searchbox\" i],[role~=\"spinbutton\" i],select,iframe'))return '__NEED_FULL__';"
             "if(document.documentElement){const tw=document.createTreeWalker(document.documentElement,1);for(let n=tw.currentNode;n;n=tw.nextNode()){if(n.shadowRoot)return '__NEED_FULL__';}}"
-            "const fix=(s)=>{let o='',l=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF){if(i+1<s.length){const n=s.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF){i++;continue;}}o+=s.slice(l,i)+'\\uFFFD';l=i+1;}else if(c>=0xDC00&&c<=0xDFFF){o+=s.slice(l,i)+'\\uFFFD';l=i+1;}}return l?o+s.slice(l):s;};"
+            "const fix=(s)=>{if(typeof s.toWellFormed==='function')return s.toWellFormed();let o='',l=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF){if(i+1<s.length){const n=s.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF){i++;continue;}}o+=s.slice(l,i)+'\\uFFFD';l=i+1;}else if(c>=0xDC00&&c<=0xDFFF){o+=s.slice(l,i)+'\\uFFFD';l=i+1;}}return l?o+s.slice(l):s;};"
             "const cut=(s,m)=>{if(m<=0)return '';if(s.length<=m)return fix(s);let e=m;if(e>0){const c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}return fix(s.slice(0,e));};"
             "const raw=document.body?(document.body.innerText||''):'';"
             "const text=raw.replace(/\\n{3,}/g,'\\n\\n').trim();"
-            "return JSON.stringify(Object.assign(Object.create(null),{ok:true,url:location.href,title:fix(document.title||''),readyState:document.readyState,textLength:text.length,text:cut(text,max),truncated:text.length>max}));"
+            "const title=fix(document.title||''),sliced=cut(text,max),trunc=text.length>max;"
+            "const out={ok:true,url:location.href,title,readyState:document.readyState,textLength:text.length,text:sliced,truncated:trunc};"
+            "if(cmp){const hdr='# '+title+' | '+location.href+(trunc?' [trunc]':'');out.compact=sliced?(hdr+'\\n'+sliced):hdr;}"
+            "return out;"
             "})()");
         raw = evalJs(c, js.p, js.n);
         if (!raw || !jEq(raw, "__NEED_FULL__")) { free(js.p); return pageJson(raw); }
@@ -2399,6 +2704,367 @@ static void spliceArenaChain(Chunk *head) {
     gArena = head;
 }
 
+// Non-blocking WebSocket frame decoder over c->buf[c->off .. c->have].
+// Returns 1 when a full text message is ready in `msg`, 0 if more bytes are needed, -1 on close/protocol error.
+static int wsTryPopFrame(Conn *c, Buf *msg, int *fragState) {
+    for (;;) {
+        size_t avail = c->have - c->off;
+        if (avail < 2) return 0;
+        const unsigned char *h = (const unsigned char *)(c->buf + c->off);
+        if (h[0] & 0x70) { setErr("CDP WebSocket set reserved RSV bits"); return -1; }
+        bool fin = (h[0] & 0x80) != 0;
+        int op = h[0] & 0x0F;
+        if (h[1] & 0x80) { setErr("CDP WebSocket sent a masked frame"); return -1; }
+        uint64_t rawLen = h[1] & 0x7F;
+        size_t hdrLen = 2;
+        uint64_t len = rawLen;
+        if (rawLen >= 126) {
+            size_t bytes = rawLen == 126 ? 2 : 8;
+            if (avail < 2 + bytes) return 0;
+            len = 0;
+            for (size_t i = 0; i < bytes; i++) len = (len << 8) | h[2 + i];
+            if ((rawLen == 126 && len < 126) || (rawLen == 127 && (len < 65536 || (len >> 63)))) {
+                setErr("Invalid CDP WebSocket length encoding");
+                return -1;
+            }
+            hdrLen = 2 + bytes;
+        }
+        if (op != 0x0 && op != 0x1 && op != 0x2 && op != 0x8 && op != 0x9 && op != 0xA) {
+            setErr("Unsupported CDP WebSocket opcode: %d", op);
+            return -1;
+        }
+        if (op >= 0x8 && (!fin || len > 125)) { setErr("Invalid CDP WebSocket control frame"); return -1; }
+        if ((op == 0x1 || op == 0x2) && *fragState != 0) {
+            setErr("Unexpected CDP WebSocket data frame during fragmented message");
+            return -1;
+        }
+        if (op == 0x0 && *fragState == 0) {
+            setErr("Unexpected CDP WebSocket continuation frame");
+            return -1;
+        }
+        size_t curUsed = (op == 0x0 && *fragState == 1) ? msg->n : 0;
+        if (len > MAX_MESSAGE_BYTES - curUsed) { setErr("CDP message too large"); return -1; }
+        if (avail - hdrLen < len) return 0;
+        const char *data = c->buf + c->off + hdrLen;
+        c->off += hdrLen + (size_t)len;
+        if (c->off == c->have) c->off = c->have = 0;
+        if (op == 0x8) { setErr("CDP WebSocket received close"); return -1; }
+        if (op == 0x9) {
+            if (!wsSendFrame(c, 0xA, data, (size_t)len)) gErr[0] = '\0';
+            continue;
+        }
+        if (op == 0xA) continue;
+        if (op == 0x1 || op == 0x2) {
+            msg->n = 0;
+            if (op == 0x1) {
+                bufAdd(msg, data, (size_t)len);
+                if (fin) return 1;
+                *fragState = 1;
+            } else {
+                *fragState = fin ? 0 : 2;
+            }
+        } else {
+            if (*fragState == 2) {
+                if (fin) *fragState = 0;
+                continue;
+            }
+            bufAdd(msg, data, (size_t)len);
+            if (fin) { *fragState = 0; return 1; }
+        }
+    }
+}
+
+static int connRecvNonBlock(Conn *c) {
+    if (c->off == c->have) c->off = c->have = 0;
+    const size_t room = 65536;
+    if (c->cap - c->have < room) {
+        if (c->off) { memmove(c->buf, c->buf + c->off, c->have - c->off); c->have -= c->off; c->off = 0; }
+        if (c->cap - c->have < room) { c->cap = c->have + room; c->buf = must(realloc(c->buf, c->cap)); }
+    }
+    for (;;) {
+        ssize_t r = recv(c->fd, c->buf + c->have, c->cap - c->have, MSG_DONTWAIT);
+        if (r > 0) { c->have += (size_t)r; return 1; }
+        if (r == 0) { setErr("CDP connection closed"); return 0; }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+        setErrno();
+        return -1;
+    }
+}
+
+// Single-threaded scatter-gather multiplexer over N open CDP WebSockets using poll().
+// Eliminates pthread_create/pthread_join overhead on warm multi-tab snapshots, reads, and evals.
+static void multiTabEvalMux(
+    int n, Conn **conns, const Buf *calls, const bool *isRuntime, const bool *enablePage,
+    double deadline, J **valsOut, const char **errsOut, bool *connOkOut) {
+    int *expectedIds = alloc(sizeof(int) * (size_t)n);
+    int *fragStates = alloc(sizeof(int) * (size_t)n);
+    int *dialogCounts = alloc(sizeof(int) * (size_t)n);
+    bool *done = alloc(sizeof(bool) * (size_t)n);
+    bool *reinjected = alloc(sizeof(bool) * (size_t)n);
+    Buf *msgBufs = must(calloc((size_t)n, sizeof(Buf)));
+    struct pollfd *pfds = alloc(sizeof(struct pollfd) * (size_t)n);
+    int *pfdMap = alloc(sizeof(int) * (size_t)n);
+    memset(fragStates, 0, sizeof(int) * (size_t)n);
+    memset(dialogCounts, 0, sizeof(int) * (size_t)n);
+    memset(done, 0, sizeof(bool) * (size_t)n);
+    memset(reinjected, 0, sizeof(bool) * (size_t)n);
+
+    // Cache the JSON-escaped Runtime.evaluate params when all tabs share an identical call expression (snapshot-all/read-all).
+    Buf sharedParams = {0};
+    bool canShare = (n > 1);
+    for (int i = 1; i < n && canShare; i++) {
+        if (isRuntime[i] != isRuntime[0] || calls[i].n != calls[0].n ||
+            (calls[i].n > 0 && memcmp(calls[i].p, calls[0].p, calls[0].n) != 0)) {
+            canShare = false;
+        }
+    }
+    if (canShare) {
+        Buf expr = {0};
+        if (isRuntime[0]) {
+            bufFmt(&expr, "(() => { if (!window.__sctl || window.__sctl.v !== 7 || window.__sctl.build !== \"%s\") return \"__SCTL_NEED_INIT__\"; window.__sctlRawRet = true; try { return ", gRuntimeBuild);
+            bufAdd(&expr, calls[0].p, calls[0].n);
+            bufStr(&expr, "; } finally { window.__sctlRawRet = false; } })()");
+        } else {
+            bufAdd(&expr, calls[0].p, calls[0].n);
+        }
+        bufStr(&sharedParams, "{\"expression\": ");
+        jsonString(&sharedParams, expr.p, expr.n);
+        bufStr(&sharedParams, ", \"returnByValue\": true, \"awaitPromise\": true}");
+        free(expr.p);
+    }
+
+    int remaining = 0;
+    Buf sendBuf = {0};
+    for (int i = 0; i < n; i++) {
+        valsOut[i] = NULL;
+        errsOut[i] = NULL;
+        connOkOut[i] = true;
+        Conn *c = conns[i];
+        clearDismissedDialogs(c);
+        if (enablePage && enablePage[i]) ensurePageEnabledPipelined(c);
+        int id = ++c->nextId;
+        expectedIds[i] = id;
+        sendBuf.n = 0;
+        if (canShare) {
+            bufFmt(&sendBuf, "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": ", id);
+            bufAdd(&sendBuf, sharedParams.p, sharedParams.n);
+            bufStr(&sendBuf, "}");
+        } else {
+            Buf expr = {0};
+            if (isRuntime[i]) {
+                bufFmt(&expr, "(() => { if (!window.__sctl || window.__sctl.v !== 7 || window.__sctl.build !== \"%s\") return \"__SCTL_NEED_INIT__\"; window.__sctlRawRet = true; try { return ", gRuntimeBuild);
+                bufAdd(&expr, calls[i].p, calls[i].n);
+                bufStr(&expr, "; } finally { window.__sctlRawRet = false; } })()");
+            } else {
+                bufAdd(&expr, calls[i].p, calls[i].n);
+            }
+            bufFmt(&sendBuf, "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": ", id);
+            jsonString(&sendBuf, expr.p, expr.n);
+            bufStr(&sendBuf, ", \"returnByValue\": true, \"awaitPromise\": true}}");
+            free(expr.p);
+        }
+        double prevDl = c->deadline;
+        c->deadline = deadline;
+        bool ok = wsSend(c, sendBuf.p, sendBuf.n);
+        c->deadline = prevDl;
+        if (!ok) {
+            errsOut[i] = gErr ? jStr(gErr)->s : "CDP send failed";
+            free(gErr); gErr = NULL;
+            connOkOut[i] = false;
+            done[i] = true;
+        } else {
+            remaining++;
+        }
+    }
+    free(sharedParams.p);
+
+    while (remaining > 0) {
+        // 1. Drain any already-buffered complete frames across all pending connections.
+        for (int i = 0; i < n && remaining > 0; i++) {
+            if (done[i]) continue;
+            Conn *c = conns[i];
+            while (!done[i] && c->have > c->off) {
+                int fr = wsTryPopFrame(c, &msgBufs[i], &fragStates[i]);
+                if (fr == 0) break;
+                if (fr < 0) {
+                    errsOut[i] = gErr ? jStr(gErr)->s : "CDP WebSocket error";
+                    free(gErr); gErr = NULL;
+                    connOkOut[i] = false;
+                    done[i] = true;
+                    remaining--;
+                    break;
+                }
+                J *msg = jParse(msgBufs[i].p, msgBufs[i].n);
+                if (!msg) {
+                    errsOut[i] = gErr ? jStr(gErr)->s : "Invalid CDP JSON";
+                    free(gErr); gErr = NULL;
+                    connOkOut[i] = false;
+                    done[i] = true;
+                    remaining--;
+                    break;
+                }
+                J *mid = jGet(msg, "id");
+                long long midVal = 0;
+                if (!mid || mid->type != J_NUM || !parseInt(mid->s, &midVal) || midVal != expectedIds[i]) {
+                    J *ev = jGet(msg, "method");
+                    if (ev && ev->type == J_STR && !strcmp(ev->s, "Page.javascriptDialogOpening")) {
+                        c->dismissedDialogs++;
+                        J *prms = jGet(msg, "params");
+                        const char *dt = jText(jGet(prms, "type"));
+                        const char *dm = jText(jGet(prms, "message"));
+                        snprintf(c->lastDialogType, sizeof c->lastDialogType, "%s", (dt && *dt) ? dt : "alert");
+                        snprintf(c->lastDialogMsg, sizeof c->lastDialogMsg, "%s", dm ? dm : "");
+                        int did = ++c->nextId;
+                        char dmsg[128];
+                        int dn = snprintf(dmsg, sizeof dmsg,
+                                          "{\"id\": %d, \"method\": \"Page.handleJavaScriptDialog\", \"params\": {\"accept\": false}}",
+                                          did);
+                        if (dn > 0 && (size_t)dn < sizeof dmsg) (void)wsSend(c, dmsg, (size_t)dn);
+                        if (++dialogCounts[i] > 3) {
+                            setErr("JS dialog loop blocked Runtime.evaluate after %d dismissed dialogs (action may have executed)", c->dismissedDialogs);
+                            errsOut[i] = jStr(gErr)->s;
+                            free(gErr); gErr = NULL;
+                            connOkOut[i] = false;
+                            done[i] = true;
+                            remaining--;
+                        }
+                    }
+                    continue;
+                }
+                J *err = jGet(msg, "error");
+                if (err) {
+                    Buf eb = {0};
+                    jDump(&eb, err, -1);
+                    setErr("CDP Runtime.evaluate error: %s", eb.p);
+                    free(eb.p);
+                    errsOut[i] = jStr(gErr)->s;
+                    free(gErr); gErr = NULL;
+                    connOkOut[i] = false;
+                    done[i] = true;
+                    remaining--;
+                    break;
+                }
+                J *res = jGet(msg, "result");
+                if (!res) {
+                    errsOut[i] = "CDP Runtime.evaluate reply missing result and error";
+                    connOkOut[i] = false;
+                    done[i] = true;
+                    remaining--;
+                    break;
+                }
+                J *ex = jGet(res, "exceptionDetails");
+                if (ex) {
+                    J *desc = jGet(jGet(ex, "exception"), "description");
+                    setErr("JS exception: %s", jText(jTruthy(desc) ? desc : jGet(ex, "text")));
+                    errsOut[i] = jStr(gErr)->s;
+                    free(gErr); gErr = NULL;
+                    connOkOut[i] = false;
+                    done[i] = true;
+                    remaining--;
+                    break;
+                }
+                J *v = jGet(jGet(res, "result"), "value");
+                if (!v) v = jNew(J_NULL);
+                if (isRuntime[i] && !reinjected[i] && jEq(v, "__SCTL_NEED_INIT__")) {
+                    reinjected[i] = true;
+                    ensureRuntimeBootEscapedOnce();
+                    Buf tail = {0};
+                    bufStr(&tail, "(() => { window.__sctlRawRet = true; try { return ");
+                    bufAdd(&tail, calls[i].p, calls[i].n);
+                    bufStr(&tail, "; } finally { window.__sctlRawRet = false; } })()");
+                    Buf tailQuoted = {0};
+                    jsonString(&tailQuoted, tail.p, tail.n);
+                    free(tail.p);
+                    int id2 = ++c->nextId;
+                    expectedIds[i] = id2;
+                    sendBuf.n = 0;
+                    bufReserve(&sendBuf, gRuntimeBootEscaped.n + tailQuoted.n + 128);
+                    bufFmt(&sendBuf, "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"", id2);
+                    bufAdd(&sendBuf, gRuntimeBootEscaped.p, gRuntimeBootEscaped.n);
+                    if (tailQuoted.n >= 2) bufAdd(&sendBuf, tailQuoted.p + 1, tailQuoted.n - 2);
+                    bufStr(&sendBuf, "\", \"returnByValue\": true, \"awaitPromise\": true}}");
+                    free(tailQuoted.p);
+                    double prevDl = c->deadline;
+                    c->deadline = deadline;
+                    bool ok2 = wsSend(c, sendBuf.p, sendBuf.n);
+                    c->deadline = prevDl;
+                    if (!ok2) {
+                        errsOut[i] = gErr ? jStr(gErr)->s : "CDP inject send failed";
+                        free(gErr); gErr = NULL;
+                        connOkOut[i] = false;
+                        done[i] = true;
+                        remaining--;
+                    }
+                    continue;
+                }
+                valsOut[i] = v;
+                done[i] = true;
+                remaining--;
+            }
+        }
+        if (remaining == 0) break;
+
+        double rem = deadline - now();
+        if (rem <= 0) {
+            for (int i = 0; i < n; i++) {
+                if (!done[i]) {
+                    errsOut[i] = "timed out";
+                    connOkOut[i] = false;
+                    done[i] = true;
+                }
+            }
+            break;
+        }
+        int nActive = 0;
+        for (int i = 0; i < n; i++) {
+            if (!done[i]) {
+                pfds[nActive] = (struct pollfd){.fd = conns[i]->fd, .events = POLLIN, .revents = 0};
+                pfdMap[nActive] = i;
+                nActive++;
+            }
+        }
+        int waitMs = (int)(rem * 1000.0);
+        if (waitMs < 1) waitMs = 1;
+        int pr = poll(pfds, (nfds_t)nActive, waitMs);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            setErrno();
+            const char *pe = jStr(gErr)->s;
+            free(gErr); gErr = NULL;
+            for (int i = 0; i < n; i++) {
+                if (!done[i]) { errsOut[i] = pe; connOkOut[i] = false; done[i] = true; }
+            }
+            break;
+        }
+        if (pr == 0) {
+            if (now() >= deadline) {
+                for (int i = 0; i < n; i++) {
+                    if (!done[i]) { errsOut[i] = "timed out"; connOkOut[i] = false; done[i] = true; }
+                }
+                break;
+            }
+            continue;
+        }
+        for (int k = 0; k < nActive; k++) {
+            if (!(pfds[k].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
+            int idx = pfdMap[k];
+            int rr = connRecvNonBlock(conns[idx]);
+            if (rr <= 0) {
+                errsOut[idx] = gErr ? jStr(gErr)->s : "CDP connection closed";
+                free(gErr); gErr = NULL;
+                connOkOut[idx] = false;
+                done[idx] = true;
+                remaining--;
+            }
+        }
+    }
+
+    free(sendBuf.p);
+    for (int i = 0; i < n; i++) free(msgBufs[i].p);
+    free(msgBufs);
+}
+
 static J *runMultiTab(const Client *cl, const char *needle, bool isSnap, long long max, long long maxRefs, bool interactive, bool compact) {
     // Always fetch authoritative /json/list ordering so `1:N` tab indices and `active` flags match
     // subsequent positional commands even after external opens or focus switches, while still reusing
@@ -2414,6 +3080,7 @@ static J *runMultiTab(const Client *cl, const char *needle, bool isSnap, long lo
     r.results = alloc(sizeof(J *) * (size_t)(r.count + 1));
     int i = 0;
     for (J *t = tabs->first; t; t = t->next) r.tabs[i++] = t;
+    bool allPooled = (gPipeMode && r.count > 0);
     if (gPipeMode && r.count > 0) {
         r.pooledSlots = alloc(sizeof(PipeSlot *) * (size_t)(r.count + 1));
         r.pooledOk = alloc(sizeof(bool) * (size_t)(r.count + 1));
@@ -2422,21 +3089,57 @@ static J *runMultiTab(const Client *cl, const char *needle, bool isSnap, long lo
         for (i = 0; i < r.count; i++) {
             PipeSlot *slot = poolAttachPinned(r.tabs[i], r.timeout, r.pooledSlots, i);
             if (slot) r.pooledSlots[i] = slot;
-            else { free(gErr); gErr = NULL; }
+            else { allPooled = false; free(gErr); gErr = NULL; }
         }
     }
-    pthread_t threads[READ_ALL_WORKERS];
-    WorkerArg wargs[READ_ALL_WORKERS];
-    int started = 0;
-    while (started < READ_ALL_WORKERS && started < r.count - 1) {
-        wargs[started] = (WorkerArg){&r, started};
-        if (pthread_create(&threads[started], NULL, multiTabWorker, &wargs[started]) != 0) break;
-        started++;
-    }
-    multiTabRunLoop(&r);
-    for (int s = 0; s < started; s++) {
-        pthread_join(threads[s], NULL);
-        spliceArenaChain(r.workerArenas[s]);
+    if (allPooled && r.count > 1 && ensureRuntimeLoadedOnce()) {
+        Buf sharedCall = {0};
+        if (r.isSnap) buildSnapshotExpr(&sharedCall, r.interactive, false, r.compact, "1", r.max, "1", r.maxRefs);
+        else buildReadExpr(&sharedCall, r.max, false, false, false, NULL, NULL, 0, false, NULL, 2, false, false);
+        Conn **conns = alloc(sizeof(Conn *) * (size_t)r.count);
+        Buf *calls = alloc(sizeof(Buf) * (size_t)r.count);
+        bool *isRt = alloc(sizeof(bool) * (size_t)r.count);
+        J **vals = alloc(sizeof(J *) * (size_t)r.count);
+        const char **errs = alloc(sizeof(const char *) * (size_t)r.count);
+        for (i = 0; i < r.count; i++) {
+            conns[i] = &r.pooledSlots[i]->conn;
+            calls[i] = sharedCall;
+            isRt[i] = true;
+        }
+        multiTabEvalMux(r.count, conns, calls, isRt, NULL, now() + r.timeout, vals, errs, r.pooledOk);
+        free(sharedCall.p);
+        for (i = 0; i < r.count; i++) {
+            J *tab = r.tabs[i];
+            J *data = NULL;
+            if (vals[i]) {
+                data = withTab(pageJson(vals[i]), tab);
+                if (!data) r.pooledOk[i] = false;
+            }
+            if (data) {
+                jSet(data, "active", jCopy(jGet(tab, "active")));
+            } else {
+                data = jNew(J_OBJ);
+                const char *keys[] = {"window", "tab", "active", "url", "title"};
+                for (int k = 0; k < 5; k++) jSet(data, keys[k], jCopy(jGet(tab, keys[k])));
+                jSet(data, "error", jStr(errs[i] ? errs[i] : (gErr ? gErr : "unknown error")));
+                free(gErr); gErr = NULL;
+            }
+            r.results[i] = data;
+        }
+    } else {
+        pthread_t threads[READ_ALL_WORKERS];
+        WorkerArg wargs[READ_ALL_WORKERS];
+        int started = 0;
+        while (started < READ_ALL_WORKERS && started < r.count - 1) {
+            wargs[started] = (WorkerArg){&r, started};
+            if (pthread_create(&threads[started], NULL, multiTabWorker, &wargs[started]) != 0) break;
+            started++;
+        }
+        multiTabRunLoop(&r);
+        for (int s = 0; s < started; s++) {
+            pthread_join(threads[s], NULL);
+            spliceArenaChain(r.workerArenas[s]);
+        }
     }
     if (r.pooledSlots) {
         for (i = 0; i < r.count; i++) {
@@ -5349,8 +6052,34 @@ static int cmdParallel(const Client *cl, const Args *a, const char *timeoutStr) 
     double tStart = now();
     double deadline = tStart + timeout;
     Client parCl = {cl->port, timeout};
-    J *tabs = needTabList ? listTabs(&parCl, "") : NULL;
-    if (needTabList && !tabs) return fail();
+    bool compactMode = flag(a, "--compact");
+    bool usedLiveTabs = false;
+    J *tabs = NULL;
+    if (needTabList && gPipeMode && compactMode) {
+        bool allNonPos = true;
+        for (i = 0; i < count; i++) {
+            if (!strcmp(jText(jGet(tasks[i], "op")), "open")) continue;
+            J *tgtN = jGet(tasks[i], "target");
+            const char *tgt = (tgtN && tgtN->type == J_STR) ? tgtN->s : "active";
+            if (isPositionalTarget(tgt)) { allNonPos = false; break; }
+        }
+        if (allNonPos && browserEnsureReadyDl(&parCl, deadline)) {
+            J *live = liveTabsToJson("");
+            bool allHit = true;
+            for (i = 0; i < count; i++) {
+                if (!strcmp(jText(jGet(tasks[i], "op")), "open")) continue;
+                J *tgtN = jGet(tasks[i], "target");
+                const char *tgt = (tgtN && tgtN->type == J_STR) ? tgtN->s : "active";
+                if (!pickTabFromList(live, tgt, cl->port)) { allHit = false; free(gErr); gErr = NULL; break; }
+            }
+            if (allHit) { tabs = live; usedLiveTabs = true; }
+        }
+    }
+    if (needTabList && !tabs) {
+        tabs = listTabs(&parCl, "");
+        if (!tabs) return fail();
+        if (gPipeMode && gBrowserReady && gBrowserPort == cl->port) liveTabsSyncFromList(tabs);
+    }
     if (now() >= deadline) { setErr("PARALLEL_TIMEOUT"); return fail(); }
 
     // Group tasks by resolved tab ID so distinct tabs run in parallel while same-tab tasks stay strictly ordered.
@@ -5388,34 +6117,102 @@ static int cmdParallel(const Client *cl, const Args *a, const char *timeoutStr) 
     ParallelJob job = {
         .cl = cl, .tasks = tasks, .results = alloc(sizeof(J *) * (size_t)count),
         .groups = groups, .groupCount = nGroups, .allowSubmit = flag(a, "--allow-submit"),
-        .compact = flag(a, "--compact"), .timeout = timeout, .deadline = deadline,
+        .compact = compactMode, .timeout = timeout, .deadline = deadline,
     };
+    bool allPooled = (gPipeMode && nGroups > 0);
     if (gPipeMode && nGroups > 0) {
-        if (tabs) poolSyncTabs(tabs);
+        if (tabs && !usedLiveTabs) poolSyncTabs(tabs);
         job.pooledSlots = alloc(sizeof(PipeSlot *) * (size_t)nGroups);
         job.pooledOk = alloc(sizeof(bool) * (size_t)nGroups);
         memset(job.pooledSlots, 0, sizeof(PipeSlot *) * (size_t)nGroups);
         memset(job.pooledOk, 0, sizeof(bool) * (size_t)nGroups);
         for (int g = 0; g < nGroups; g++) {
-            if (groups[g].isOpen || !groups[g].tab) continue;
-            if (now() >= deadline) break;
+            if (groups[g].isOpen || !groups[g].tab) { allPooled = false; continue; }
+            if (now() >= deadline) { allPooled = false; break; }
             PipeSlot *slot = poolAttachPinnedDl(groups[g].tab, timeout, deadline, job.pooledSlots, g);
             if (slot) job.pooledSlots[g] = slot;
-            else { free(gErr); gErr = NULL; }
+            else { allPooled = false; free(gErr); gErr = NULL; }
         }
     }
-    pthread_t threads[READ_ALL_WORKERS];
-    ParallelWorkerArg wargs[READ_ALL_WORKERS];
-    int started = 0;
-    while (started < READ_ALL_WORKERS && started < nGroups - 1) {
-        wargs[started] = (ParallelWorkerArg){&job, started};
-        if (pthread_create(&threads[started], NULL, parallelWorker, &wargs[started]) != 0) break;
-        started++;
+    bool canMux = allPooled && nGroups > 1;
+    for (int g = 0; g < nGroups && canMux; g++) {
+        if (groups[g].count != 1) { canMux = false; break; }
+        const char *op = jText(jGet(tasks[groups[g].indices[0]], "op"));
+        if (strcmp(op, "snapshot") && strcmp(op, "read") && strcmp(op, "eval")) canMux = false;
     }
-    parallelRunLoop(&job);
-    for (int s = 0; s < started; s++) {
-        pthread_join(threads[s], NULL);
-        spliceArenaChain(job.workerArenas[s]);
+    if (canMux) {
+        Conn **conns = alloc(sizeof(Conn *) * (size_t)nGroups);
+        Buf *calls = must(calloc((size_t)nGroups, sizeof(Buf)));
+        bool *isRt = alloc(sizeof(bool) * (size_t)nGroups);
+        bool *enPage = alloc(sizeof(bool) * (size_t)nGroups);
+        J **vals = alloc(sizeof(J *) * (size_t)nGroups);
+        const char **errs = alloc(sizeof(const char *) * (size_t)nGroups);
+        for (int g = 0; g < nGroups; g++) {
+            int idx = groups[g].indices[0];
+            J *task = tasks[idx];
+            const char *op = jText(jGet(task, "op"));
+            conns[g] = &job.pooledSlots[g]->conn;
+            if (!strcmp(op, "snapshot")) {
+                buildTaskSnapExpr(task, &calls[g], true, job.compact);
+                isRt[g] = true;
+                enPage[g] = false;
+            } else if (!strcmp(op, "read")) {
+                buildTaskReadExpr(task, &calls[g], job.compact);
+                isRt[g] = true;
+                enPage[g] = false;
+            } else {
+                J *jsNode = jGet(task, "js");
+                bufAdd(&calls[g], jsNode->s, jsNode->n);
+                isRt[g] = false;
+                enPage[g] = true;
+            }
+        }
+        multiTabEvalMux(nGroups, conns, calls, isRt, enPage, deadline, vals, errs, job.pooledOk);
+        long long elapsedMs = msSince(tStart);
+        for (int g = 0; g < nGroups; g++) {
+            free(calls[g].p);
+            int idx = groups[g].indices[0];
+            J *task = tasks[idx];
+            J *tab = groups[g].tab;
+            const char *op = jText(jGet(task, "op"));
+            J *res = NULL;
+            if (vals[g]) {
+                if (!strcmp(op, "eval")) {
+                    res = withTab(jSet(jNew(J_OBJ), "ok", jBool(true)), tab);
+                    jSet(res, "value", jCopy(vals[g]));
+                    attachDismissedDialogs(conns[g], res);
+                } else {
+                    res = withTab(pageJson(vals[g]), tab);
+                    if (!res) job.pooledOk[g] = false;
+                }
+            }
+            if (!res) {
+                res = jNew(J_OBJ);
+                jSet(res, "ok", jBool(false));
+                if (tab) { jSet(res, "window", jCopy(jGet(tab, "window"))); jSet(res, "tab", jCopy(jGet(tab, "tab"))); }
+                jSet(res, "error", jStr(errs[g] ? errs[g] : (gErr ? gErr : "Task failed")));
+                free(gErr); gErr = NULL;
+            }
+            jSet(res, "index", jInt(idx));
+            jSet(res, "op", jStr(op));
+            jSet(res, "ms", jInt(elapsedMs));
+            job.results[idx] = res;
+        }
+        free(calls);
+    } else {
+        pthread_t threads[READ_ALL_WORKERS];
+        ParallelWorkerArg wargs[READ_ALL_WORKERS];
+        int started = 0;
+        while (started < READ_ALL_WORKERS && started < nGroups - 1) {
+            wargs[started] = (ParallelWorkerArg){&job, started};
+            if (pthread_create(&threads[started], NULL, parallelWorker, &wargs[started]) != 0) break;
+            started++;
+        }
+        parallelRunLoop(&job);
+        for (int s = 0; s < started; s++) {
+            pthread_join(threads[s], NULL);
+            spliceArenaChain(job.workerArenas[s]);
+        }
     }
     if (job.pooledSlots) {
         for (int g = 0; g < nGroups; g++) {
@@ -6831,6 +7628,7 @@ static int runPipe(int port) {
     char *line = NULL;
     size_t cap = 0;
     ssize_t nread;
+    Buf capOut = {0}, capErr = {0}, reply = {0};
     while ((nread = getline(&line, &cap, stdin)) >= 0) {
         size_t len = (size_t)nread;
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
@@ -6839,7 +7637,8 @@ static int runPipe(int port) {
         if (s == len) continue;
 
         Mark m = arenaMark();
-        Buf capOut = {0}, capErr = {0};
+        capOut.n = 0;
+        capErr.n = 0;
         gCapOut = &capOut;
         gCapErr = &capErr;
         gPipeStdin = NULL;
@@ -6892,7 +7691,7 @@ static int runPipe(int port) {
 
         gCapOut = NULL;
         gCapErr = NULL;
-        Buf reply = {0};
+        reply.n = 0;
         bufFmt(&reply, "{\"exit\":%d,\"stdout\":", rc);
         jsonString(&reply, capOut.p ? capOut.p : "", capOut.n);
         bufStr(&reply, ",\"stderr\":");
@@ -6900,9 +7699,13 @@ static int runPipe(int port) {
         bufStr(&reply, "}\n");
         fwrite(reply.p, 1, reply.n, stdout);
         fflush(stdout);
-        free(reply.p); free(capOut.p); free(capErr.p);
+        // Keep buffers warm across requests, but release oversized buffers (>1 MiB) to bound RSS.
+        if (reply.cap > (1u << 20)) { free(reply.p); reply = (Buf){0}; }
+        if (capOut.cap > (1u << 20)) { free(capOut.p); capOut = (Buf){0}; }
+        if (capErr.cap > (1u << 20)) { free(capErr.p); capErr = (Buf){0}; }
         arenaReset(m);
     }
+    free(reply.p); free(capOut.p); free(capErr.p);
     free(line);
     poolClearAll();
     gPipeMode = false;

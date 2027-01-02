@@ -2218,6 +2218,16 @@
     if (isInert(el, mctx)) return { ok: false, error: 'INERT', mode: 'input' };
     if (isDisabledControl(el)) return { ok: false, error: 'DISABLED', mode: 'input' };
     if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+      const roleLow = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
+      if (roleLow === 'slider' || Boolean(el.classList && el.classList.contains('ui-slider-handle'))) {
+        return {
+          ok: false,
+          error: 'NOT_FILLABLE',
+          mode: 'slider',
+          tag: tag.toLowerCase(),
+          hint: 'Custom slider handle cannot be filled; click it and press ArrowLeft/ArrowRight/ArrowUp/ArrowDown with --count N (or batch click + press)',
+        };
+      }
       return { ok: false, error: 'NOT_FILLABLE', mode: 'input', tag: tag.toLowerCase() };
     }
     const proto = tag === 'TEXTAREA'
@@ -3917,8 +3927,8 @@
     const allowHeal = Boolean(o.heal);
     const isDouble = Boolean(o.doubleClick);
     const rawCount = o.count !== undefined && o.count !== null ? Number(o.count) : 1;
-    if (!Number.isFinite(rawCount) || rawCount < 1 || rawCount > 50 || Math.floor(rawCount) !== rawCount) {
-      return safeStringify({ ok: false, error: 'INVALID_COUNT', message: 'count must be an integer between 1 and 50' });
+    if (!Number.isFinite(rawCount) || rawCount < 1 || rawCount > 200 || Math.floor(rawCount) !== rawCount) {
+      return safeStringify({ ok: false, error: 'INVALID_COUNT', message: 'count must be an integer between 1 and 200' });
     }
     const clickCount = rawCount;
     if (clickCount > 1 && allowSubmit === true) {
@@ -4620,8 +4630,8 @@
 
   const press = (key, selector, modifiers, allowSubmit, count) => {
     const rawCount = count !== undefined && count !== null ? Number(count) : 1;
-    if (!Number.isFinite(rawCount) || rawCount < 1 || rawCount > 50 || Math.floor(rawCount) !== rawCount) {
-      return safeStringify({ ok: false, error: 'INVALID_COUNT', message: 'count must be an integer between 1 and 50' });
+    if (!Number.isFinite(rawCount) || rawCount < 1 || rawCount > 200 || Math.floor(rawCount) !== rawCount) {
+      return safeStringify({ ok: false, error: 'INVALID_COUNT', message: 'count must be an integer between 1 and 200' });
     }
     if (rawCount > 1 && allowSubmit === true) {
       return safeStringify({ ok: false, error: 'INVALID_ARGS', message: 'count > 1 cannot be combined with --allow-submit' });

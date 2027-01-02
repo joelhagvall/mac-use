@@ -4138,8 +4138,8 @@ static bool validateCmdFlags(const char *cmd, const Args *a, const char *const *
     static const char *const fParallel[] = {"--allow-submit", "--compact", "--timeout", NULL};
     static const char *const fWait[] = {"--ms", "--timeout", NULL};
     static const char *const fScreenshot[] = {"--selector", "--full-page", "--timeout", NULL};
-    static const char *const fClickXY[] = {"--selector", "--double", "--right", "--hold-ms", "--allow-submit", "--timeout", NULL};
-    static const char *const fDragXY[] = {"--selector", "--steps", "--allow-submit", "--timeout", NULL};
+    static const char *const fClickXY[] = {"--selector", "--double", "--right", "--hold-ms", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--timeout", NULL};
+    static const char *const fDragXY[] = {"--selector", "--steps", "--allow-submit", "--snapshot", "--compact", "--diff", "--interactive", "--interactive-only", "--max", "--max-text", "--max-refs", "--timeout", NULL};
     static const char *const fObstacles[] = {"--timeout", NULL};
     static const char *const fDismiss[] = {"--allow-submit", "--timeout", NULL};
 
@@ -4547,7 +4547,7 @@ static bool validateBatchSteps(const J *st, const char *ctxPrefix, bool allowEmp
         {"x", -100000.0, 100000.0}, {"y", -100000.0, 100000.0},
         {"x1", -100000.0, 100000.0}, {"y1", -100000.0, 100000.0},
         {"x2", -100000.0, 100000.0}, {"y2", -100000.0, 100000.0},
-        {"steps", 1.0, 60.0}, {"count", 1.0, 50.0}, {NULL, 0, 0}
+        {"steps", 1.0, 60.0}, {"count", 1.0, 200.0}, {NULL, 0, 0}
     };
     int si = 0;
     for (J *step = st->first; step; step = step->next, si++) {
@@ -4581,7 +4581,7 @@ static bool validateBatchSteps(const J *st, const char *ctxPrefix, bool allowEmp
             J *cntN = jGet(step, "count");
             if (cntN) {
                 double cv = strtod(cntN->s, NULL);
-                if (floor(cv) != cv) { setErr("%s step %d (%s) 'count' must be an integer between 1 and 50", ctxPrefix, si, sop); return false; }
+                if (floor(cv) != cv) { setErr("%s step %d (%s) 'count' must be an integer between 1 and 200", ctxPrefix, si, sop); return false; }
                 if (cv > 1.0 && jTruthy(jGet(step, "allowSubmit"))) { setErr("%s step %d (%s) count > 1 cannot be combined with allowSubmit", ctxPrefix, si, sop); return false; }
             }
         } else if (!strcmp(sop, "select")) {
@@ -4619,7 +4619,7 @@ static bool validateBatchSteps(const J *st, const char *ctxPrefix, bool allowEmp
             J *cntN = jGet(step, "count");
             if (cntN) {
                 double cv = strtod(cntN->s, NULL);
-                if (floor(cv) != cv) { setErr("%s step %d (press) 'count' must be an integer between 1 and 50", ctxPrefix, si); return false; }
+                if (floor(cv) != cv) { setErr("%s step %d (press) 'count' must be an integer between 1 and 200", ctxPrefix, si); return false; }
                 if (cv > 1.0 && jTruthy(jGet(step, "allowSubmit"))) { setErr("%s step %d (press) count > 1 cannot be combined with allowSubmit", ctxPrefix, si); return false; }
             }
             J *mod = jGet(step, "modifiers");
@@ -6630,7 +6630,7 @@ static J *execScreenshotOnConn(Conn *c, const char *outPath, const char *selecto
         double px = jNumVal(rect, "px"), py = jNumVal(rect, "py");
         double rw = jNumVal(rect, "width"), rh = jNumVal(rect, "height");
         const char *rtag = jText(jGet(rect, "tag"));
-        int scale = (rtag && !strcmp(rtag, "IMG") && rw < 200.0 && rh < 200.0) ? 3 : 1;
+        int scale = (rtag && !strcmp(rtag, "IMG") && rw < 200.0 && rh < 200.0) ? 4 : 1;
         bufFmt(&params, "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":%.2f,\"y\":%.2f,\"width\":%.2f,\"height\":%.2f,\"scale\":%d}}", px, py, rw, rh, scale);
     } else {
         static const char kShotMetaJs[] =
@@ -6644,7 +6644,11 @@ static J *execScreenshotOnConn(Conn *c, const char *outPath, const char *selecto
             "const bw = x2 - x1, bh = y2 - y1;"
             "if (vis.length > 0 && bw > 0 && bh > 0 && bw < 400 && bh < 400 && bw < vw * 0.35 && bh < vh * 0.5) {"
             "for (let i = 0; i < vis.length; i++) { const id = vis[i].el.id || ''; if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(id)) {"
-            "small = { selector: '#' + id, width: Math.round(vis[i].r.width), height: Math.round(vis[i].r.height) }; break; } } } }"
+            "small = { selector: '#' + id, width: Math.round(vis[i].r.width), height: Math.round(vis[i].r.height) }; break; } }"
+            "if (small) { const imgs = document.querySelectorAll('img'); for (let i = 0; i < imgs.length && i < 32; i++) {"
+            "const im = imgs[i]; const st = getComputedStyle(im); if (st.display === 'none' || st.visibility === 'hidden') continue;"
+            "const ir = im.getBoundingClientRect(); if (ir.width > 0 && ir.height > 0 && ir.width < 200 && ir.height < 200) {"
+            "small.imgSelector = 'img'; small.imgWidth = Math.round(ir.width); small.imgHeight = Math.round(ir.height); break; } } } } }"
             "return { dpr, small }; })()";
         J *meta = evalJs(c, kShotMetaJs, sizeof(kShotMetaJs) - 1);
         if (meta && meta->type == J_OBJ) {
@@ -6876,7 +6880,8 @@ static J *execClickXYOnConn(Conn *c, double x, double y, const char *selector, b
     return out;
 }
 
-static int cmdClickXY(const Client *cl, const char *target, double x, double y, const char *selector, bool isDouble, bool isRight, long long holdMs, bool allowSubmit, double timeout) {
+static int cmdClickXY(const Client *cl, const char *target, double x, double y, const char *selector, bool isDouble, bool isRight, long long holdMs, bool allowSubmit,
+                      const Buf *snapJs, bool wantSnap, bool compact, double timeout) {
     double dl = now() + timeout;
     Conn c; bool borrowed = false;
     J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
@@ -6886,10 +6891,20 @@ static int cmdClickXY(const Client *cl, const char *target, double x, double y, 
     ensurePageEnabledPipelined(&c);
     int fc = 2; bool connOk = true;
     J *out = execClickXYOnConn(&c, x, y, selector, isDouble, isRight, holdMs, allowSubmit, &fc, &connOk);
+    if (out && jTruthy(jGet(out, "ok")) && wantSnap && snapJs && snapJs->n > 0) {
+        nap(0.03);
+        J *snap = evalRuntimeJsonOnConn(&c, snapJs);
+        if (snap && snap->type == J_OBJ) jSet(out, "snapshot", snap);
+        else jSet(out, "snapshotError", jStr(gErr ? gErr : "snapshot failed"));
+    }
     if (out) attachDismissedDialogs(&c, out);
     finishTabConn(cl, tab, &c, borrowed, connOk);
     if (!out) return failCode(fc);
+    if (wantSnap) enforceRequestedSnapshot(out);
     if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+    if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        return showCompactActionSnap(out, "clicked-xy");
+    }
     return show(out);
 }
 
@@ -6961,7 +6976,8 @@ static J *execDragXYOnConn(Conn *c, double x1, double y1, double x2, double y2, 
     return out;
 }
 
-static int cmdDragXY(const Client *cl, const char *target, double x1, double y1, double x2, double y2, const char *selector, int steps, bool allowSubmit, double timeout) {
+static int cmdDragXY(const Client *cl, const char *target, double x1, double y1, double x2, double y2, const char *selector, int steps, bool allowSubmit,
+                     const Buf *snapJs, bool wantSnap, bool compact, double timeout) {
     double dl = now() + timeout;
     Conn c; bool borrowed = false;
     J *tab = openTabDl(cl, target, &c, &borrowed, false, dl);
@@ -6971,10 +6987,20 @@ static int cmdDragXY(const Client *cl, const char *target, double x1, double y1,
     ensurePageEnabledPipelined(&c);
     int fc = 2; bool connOk = true;
     J *out = execDragXYOnConn(&c, x1, y1, x2, y2, selector, steps, allowSubmit, &fc, &connOk);
+    if (out && jTruthy(jGet(out, "ok")) && wantSnap && snapJs && snapJs->n > 0) {
+        nap(0.03);
+        J *snap = evalRuntimeJsonOnConn(&c, snapJs);
+        if (snap && snap->type == J_OBJ) jSet(out, "snapshot", snap);
+        else jSet(out, "snapshotError", jStr(gErr ? gErr : "snapshot failed"));
+    }
     if (out) attachDismissedDialogs(&c, out);
     finishTabConn(cl, tab, &c, borrowed, connOk);
     if (!out) return failCode(fc);
+    if (wantSnap) enforceRequestedSnapshot(out);
     if (!jTruthy(jGet(out, "ok"))) { printJson(out); return 3; }
+    if (wantSnap && compact && jGet(out, "snapshot") && jGet(out, "snapshot")->type == J_OBJ) {
+        return showCompactActionSnap(out, "dragged-xy");
+    }
     return show(out);
 }
 
@@ -7594,7 +7620,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
         if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         if (countStr && !intArg("--count", countStr, &clickCount)) return usageFail();
-        if (clickCount < 1 || clickCount > 50) { setErr("--count must be 1..50, got %lld", clickCount); return usageFail(); }
+        if (clickCount < 1 || clickCount > 200) { setErr("--count must be 1..200, got %lld", clickCount); return usageFail(); }
         if (holdMsStr && !intArg("--hold-ms", holdMsStr, &holdMs)) return usageFail();
         if (holdMs < 0 || holdMs > 15000) { setErr("--hold-ms must be 0..15000, got %lld", holdMs); return usageFail(); }
         if (clickCount > 1 && flag(&a, "--allow-submit")) { setErr("--count > 1 cannot be combined with --allow-submit"); return usageFail(); }
@@ -8184,7 +8210,7 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
         if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         if (countStr && !intArg("--count", countStr, &pressCount)) return usageFail();
-        if (pressCount < 1 || pressCount > 50) { setErr("--count must be 1..50, got %lld", pressCount); return usageFail(); }
+        if (pressCount < 1 || pressCount > 200) { setErr("--count must be 1..200, got %lld", pressCount); return usageFail(); }
         if (holdMsStr && !intArg("--hold-ms", holdMsStr, &holdMs)) return usageFail();
         if (holdMs < 0 || holdMs > 15000) { setErr("--hold-ms must be 0..15000, got %lld", holdMs); return usageFail(); }
         if (pressCount > 1 && flag(&a, "--allow-submit")) { setErr("--count > 1 cannot be combined with --allow-submit"); return usageFail(); }
@@ -8368,26 +8394,40 @@ static int run(int port, const char *cmd, int argc, char **argv) {
         return cmdScreenshot(cl, target, a.pos[1], selectorStr, flag(&a, "--full-page"), cmdTimeout);
     }
     if (!strcmp(cmd, "click-xy")) {
-        if (a.npos < 3) return usageErr("click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--hold-ms MS] [--allow-submit]");
+        if (a.npos < 3) return usageErr("click-xy <target> <x> <y> [--selector CSS] [--double] [--right] [--hold-ms MS] [--allow-submit] [--snapshot [--compact] [--diff]]");
         double x = 0, y = 0;
-        long long holdMs = 0;
+        long long holdMs = 0, max = 0, refs = 0;
         if (!doubleArg("x", a.pos[1], &x) || !doubleArg("y", a.pos[2], &y)) return usageFail();
         if (holdMsStr && !intArg("--hold-ms", holdMsStr, &holdMs)) return usageFail();
         if (holdMs < 0 || holdMs > 15000) { setErr("--hold-ms must be 0..15000, got %lld", holdMs); return usageFail(); }
         if (holdMs > 0 && flag(&a, "--double")) { setErr("--hold-ms cannot be combined with --double"); return usageFail(); }
+        if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
         double effTimeout = cmdTimeout;
         if (!timeoutStr && (double)holdMs / 1000.0 + 5.0 > effTimeout) effTimeout = (double)holdMs / 1000.0 + 5.0;
-        return cmdClickXY(cl, target, x, y, selectorStr, flag(&a, "--double"), flag(&a, "--right"), holdMs, flag(&a, "--allow-submit"), effTimeout);
+        Buf postJs = {0};
+        if (wantSnap) buildSnapshotExpr(&postJs, interactive, diff, compact, maxStr, max, refsStr, refs);
+        int rc = cmdClickXY(cl, target, x, y, selectorStr, flag(&a, "--double"), flag(&a, "--right"), holdMs, flag(&a, "--allow-submit"), wantSnap ? &postJs : NULL, wantSnap, compact, effTimeout);
+        free(postJs.p);
+        return rc;
     }
     if (!strcmp(cmd, "drag-xy")) {
-        if (a.npos < 5) return usageErr("drag-xy <target> <x1> <y1> <x2> <y2> [--selector CSS] [--steps 10] [--allow-submit]");
+        if (a.npos < 5) return usageErr("drag-xy <target> <x1> <y1> <x2> <y2> [--selector CSS] [--steps 10] [--allow-submit] [--snapshot [--compact] [--diff]]");
         double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-        long long steps = 10;
+        long long steps = 10, max = 0, refs = 0;
         if (!doubleArg("x1", a.pos[1], &x1) || !doubleArg("y1", a.pos[2], &y1) ||
             !doubleArg("x2", a.pos[3], &x2) || !doubleArg("y2", a.pos[4], &y2)) return usageFail();
         if (stepsStr && !intArg("--steps", stepsStr, &steps)) return usageFail();
         if (steps < 1 || steps > 60) { setErr("--steps must be 1..60, got %lld", steps); return usageFail(); }
-        return cmdDragXY(cl, target, x1, y1, x2, y2, selectorStr, (int)steps, flag(&a, "--allow-submit"), cmdTimeout);
+        if (wantSnap && (!intArg("--max", maxStr, &max) || !intArg("--max-refs", refsStr, &refs))) return fail();
+        if (wantSnap && maxStr && max < 0) { setErr("--max must be >= 0, got %lld", max); return usageFail(); }
+        if (wantSnap && refsStr && refs < 1) { setErr("--max-refs must be >= 1, got %lld", refs); return usageFail(); }
+        Buf postJs = {0};
+        if (wantSnap) buildSnapshotExpr(&postJs, interactive, diff, compact, maxStr, max, refsStr, refs);
+        int rc = cmdDragXY(cl, target, x1, y1, x2, y2, selectorStr, (int)steps, flag(&a, "--allow-submit"), wantSnap ? &postJs : NULL, wantSnap, compact, cmdTimeout);
+        free(postJs.p);
+        return rc;
     }
     if (!strcmp(cmd, "obstacles")) {
         bufStr(&js, "window.__sctl.obstacles()");

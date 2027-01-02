@@ -10616,7 +10616,7 @@ def test_v0116_ergonomics_and_calendar_fast_path():
       <div id="out">Init</div>
     </body></html>"""
 
-    small_html = """<!doctype html><html><head><title>pkg · PyPI</title></head><body style="margin:0"><div id="wrap" style="width:160px;height:200px;background:#eef"><h1>pkg 2.0</h1><h1>Readme</h1></div></body></html>"""
+    small_html = """<!doctype html><html><head><title>pkg · PyPI</title></head><body style="margin:0"><div id="wrap" style="width:160px;height:200px;background:#eef"><h1>pkg 2.0</h1><h1>Readme</h1><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="60" height="100"></div></body></html>"""
 
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -10770,7 +10770,7 @@ def test_v0127_interaction_precision_and_timing():
       </script>
     </body></html>"""
 
-    small_html = """<!doctype html><html><head><title>pkg · PyPI</title></head><body style="margin:0"><div id="wrap" style="width:160px;height:200px;background:#eef"><h1>pkg 2.0</h1><h1>Readme</h1></div></body></html>"""
+    small_html = """<!doctype html><html><head><title>pkg · PyPI</title></head><body style="margin:0"><div id="wrap" style="width:160px;height:200px;background:#eef"><h1>pkg 2.0</h1><h1>Readme</h1><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="60" height="100"></div></body></html>"""
 
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -10836,7 +10836,9 @@ def test_v0127_interaction_precision_and_timing():
             assert cc("click", "active", "SubItem").returncode == 0
             assert cc("eval", "active", "document.getElementById('mstat').textContent").stdout.strip() == "SUB_OK"
 
-            # 5. press --count and click --count + guard rejections
+            # 5. press --count and click --count + guard rejections + helpful custom-slider fill hint
+            p_sl_fill = cc("fill", "active", '{"#sl":"50"}')
+            assert p_sl_fill.returncode == 3 and "ArrowLeft" in p_sl_fill.stdout, p_sl_fill.stdout
             assert cc("press", "active", "ArrowDown", "#sl", "--count", "4").returncode == 0
             assert cc("eval", "active", "document.getElementById('sval').textContent").stdout.strip() == "6"
             assert cc("click", "active", ".ui-spinner-up", "--css", "--count", "3").returncode == 0
@@ -10888,10 +10890,12 @@ def test_v0127_interaction_precision_and_timing():
             assert sh_full.get("ok") is True and "smallContent" not in sh_full, sh_full
             assert cc("navigate", "active", f"http://127.0.0.1:{srv_port}/small", "--wait").returncode == 0
             sh_sm = json.loads(cc("screenshot", "active", full_path).stdout)
-            assert sh_sm.get("ok") is True and sh_sm.get("smallContent", {}).get("selector") == "#wrap", sh_sm
+            assert sh_sm.get("ok") is True and sh_sm.get("smallContent", {}).get("selector") == "#wrap" and sh_sm.get("smallContent", {}).get("imgSelector") == "img", sh_sm
             r_sm = json.loads(cc("read", "active", "--max", "2000").stdout)
             assert r_sm.get("h1") == "pkg 2.0", r_sm
             assert cc("navigate", "active", f"http://127.0.0.1:{srv_port}/", "--wait").returncode == 0
+            p_cxy_snap = cc("click-xy", "active", "5", "5", "--snapshot", "--compact")
+            assert p_cxy_snap.returncode == 0 and "clicked-xy" in p_cxy_snap.stdout and "[gen=" in p_cxy_snap.stdout, p_cxy_snap.stdout
 
             # 9. scroll auto-detects overflow-x container and supports right/end
             p_sc = cc("scroll", "active", "right", "350")
